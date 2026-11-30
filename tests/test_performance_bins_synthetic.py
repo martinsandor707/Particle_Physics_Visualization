@@ -47,7 +47,9 @@ def rmse_interval(r: np.ndarray, seed) -> tuple[float, float]:
     if n < 20:
         return (rmse * math.sqrt(n / chi2.ppf(0.975, n)), rmse * math.sqrt(n / chi2.ppf(0.025, n)))
     rng = np.random.default_rng(np.random.SeedSequence(list(seed)))
-    sq = r ** 2
+    # E2 resamples the squared residuals sorted (stats/rmse.py), so its interval does not
+    # depend on the order the event table returned them in.
+    sq = np.sort(r ** 2)
     means = sq[rng.integers(0, n, size=(2000, n))].mean(axis=1)
     lo, hi = np.quantile(np.sqrt(means), [0.025, 0.975])
     return float(lo), float(hi)
