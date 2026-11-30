@@ -75,7 +75,10 @@ def worker(ingested, monkeypatch, tmp_path):
 
     monkeypatch.setattr(warming, "warm", lambda *a, **k: None)
     monkeypatch.setattr(modelruns_jobs, "after_ready", lambda name: None)
-    settings = dataclasses.replace(ingested["settings"], ingest_log_dir=tmp_path / "logs")
+    # The database's own settings: ``ingested`` reuses the process-wide Database when an
+    # earlier fixture created it, and then its own settings name a data folder whose
+    # DuckDB file does not exist, so the file size the log reports would read 0.
+    settings = dataclasses.replace(ingested["database"].settings, ingest_log_dir=tmp_path / "logs")
     database = type("Db", (), {
         "settings": settings,
         "write_lock": staticmethod(ingested["database"].write_lock),
