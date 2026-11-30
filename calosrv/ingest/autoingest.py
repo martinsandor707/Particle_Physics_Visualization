@@ -28,6 +28,11 @@ of its listed size, which is how a folder still downloading looks. Only the
 listed parts count: a stale part left by an earlier packaging is ignored. A
 sub-folder without a manifest is reported as ``not_dataset`` rather than passed
 over in silence, and a folder is never deleted, whatever its ingest does.
+
+**Read in place.** A Parquet file or a dataset folder found here is archived by
+reference (``archive.should_reference``): the archive keeps no copy, so the
+free-space check (``space.check``) leaves the copy out, and the job's
+``source_meta`` says ``referenced``. A CSV is copied into the archive as always.
 """
 
 from __future__ import annotations
@@ -43,7 +48,7 @@ from typing import Any
 from ..config import Settings
 from ..db import archive, catalog, naming, registry
 from ..errors import IngestError, InsufficientStorageError, ValidationError
-from . import dataset_folder, formats, source_state, stream
+from . import dataset_folder, formats, load, source_state, space
 from .load import MODE_CREATE_NEW
 from .stream import StagedFile
 
@@ -106,6 +111,9 @@ def _unsettled(label: str, age: float, settle_s: float) -> ScanEntry:
         f"{settle_s:.0f} s, by a scan that then runs by itself, or with Scan now.",
     )
 
+
+#: What a submitted entry adds when its source is read in place.
+READ_IN_PLACE = " It is read in place: the archive keeps no copy."
 
 #: What a sub-folder without a manifest is told.
 NOT_DATASET = (f"A folder without {dataset_folder.MANIFEST_NAME}. Only a dataset folder written "
@@ -373,8 +381,9 @@ def _consider(database, settings: Settings, store, path: Path,
         fmt = formats.detect_format(path)
         with database.read_cursor() as con:
             check = formats.validate(con, path, fmt)
-        stream.check_free_space(settings.data_dir, size,
-                                formats.headroom_factor(settings, fmt, staged=False))
+        referenced = load.is_referenced(settings, path, fmt, check)
+        space.check(settings, path, fmt, copied=not referenced, size=size, name=name,
+                    source_check=check)
     except InsufficientStorageError as exc:
         return ScanEntry(path.name, name, "no_space", exc.detail)
     except IngestError as exc:
@@ -390,11 +399,13 @@ def _consider(database, settings: Settings, store, path: Path,
         kind=check.schema.kind,
         schema=check.schema.label,
         origin=source_state.ORIGIN_DROP_FOLDER,
+        source_meta={"referenced": referenced},
     )
     rows = f", {check.rows:,} rows" if check.rows is not None else ""
     return ScanEntry(path.name, name, "submitted",
                      f"Queued as a {fmt.upper()} ingest ({size:,} bytes{rows}, "
-                     f"{check.schema.label}).", job_id=job.job_id)
+                     f"{check.schema.label}).{READ_IN_PLACE if referenced else ''}",
+                     job_id=job.job_id)
 
 
 def _consider_folder(database, settings: Settings, store, path: Path, name: str) -> ScanEntry:
@@ -403,7 +414,8 @@ def _consider_folder(database, settings: Settings, store, path: Path, name: str)
     The twin is the same manifest already archived under another name; its
     digest (which covers every part's SHA-256) decides, never the folder's name.
     The free-space check takes the listed parts' total size, and the folder is
-    submitted to be read in place and never deleted.
+    submitted to be read in place and never deleted: referenced, unless a
+    listed part is a link leading out of the drop folder, which is copied.
     """
     label = f"{path.name}/"
     try:
@@ -418,8 +430,9 @@ def _consider_folder(database, settings: Settings, store, path: Path, name: str)
     try:
         with database.read_cursor() as con:
             check = formats.validate(con, path, formats.DATASET)
-        stream.check_free_space(settings.data_dir, check.dataset.total_bytes,
-                                formats.headroom_factor(settings, formats.DATASET, staged=False))
+        referenced = load.is_referenced(settings, path, formats.DATASET, check)
+        space.check(settings, path, formats.DATASET, copied=not referenced, name=name,
+                    source_check=check)
     except InsufficientStorageError as exc:
         return ScanEntry(label, name, "no_space", exc.detail)
     except IngestError as exc:
@@ -437,8 +450,9 @@ def _consider_folder(database, settings: Settings, store, path: Path, name: str)
         kind=check.schema.kind,
         schema=check.schema.label,
         origin=source_state.ORIGIN_DROP_FOLDER,
-        source_meta=checked.job_meta(),
+        source_meta={**checked.job_meta(), "referenced": referenced},
     )
     return ScanEntry(label, name, "submitted",
                      f"Queued as a dataset folder ingest ({checked.describe()}, "
-                     f"{checked.total_bytes:,} bytes, {checked.rows:,} rows).", job_id=job.job_id)
+                     f"{checked.total_bytes:,} bytes, {checked.rows:,} rows)."
+                     f"{READ_IN_PLACE if referenced else ''}", job_id=job.job_id)

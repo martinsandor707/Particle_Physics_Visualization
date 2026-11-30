@@ -129,11 +129,8 @@ def bootstrap(
 
         # The hot path never reads the archive, so a missing one does not stop
         # serving; it does stop append and rebuild, which say so themselves.
-        if settings is not None and not archive.part_paths(settings, name):
-            log.warning(
-                "Experiment %r has no Parquet archive under %s; it can be served but "
-                "not appended to or rebuilt.", name, archive.archive_path(settings, name),
-            )
+        if settings is not None:
+            _warn_about_archive(settings, name)
 
     ready = registry.list_experiments(con, ready_only=True)
     log.info(
@@ -142,6 +139,28 @@ def bootstrap(
         (": " + ", ".join(r.table_name for r in ready)) if ready else "",
     )
     return ready
+
+
+def _warn_about_archive(settings: Settings, name: str) -> None:
+    """Say once, at start-up, when a ready experiment cannot be appended to or rebuilt.
+
+    Either it has no archive, or a source its archive references in place has
+    changed or vanished since the ingest. Either way it is served from its
+    tables as they are; the Admin row says the same (``reference``).
+    """
+    try:
+        manifest = archive.read_manifest(settings, name)
+    except (OSError, ValueError, TypeError, KeyError):
+        manifest = None
+    if manifest is None or not archive.read_paths(settings, name, manifest):
+        log.warning(
+            "Experiment %r has no Parquet archive under %s; it can be served but "
+            "not appended to or rebuilt.", name, archive.archive_path(settings, name),
+        )
+        return
+    problems = archive.reference_problems(settings, manifest)
+    if problems:
+        log.warning("Experiment %r: %s", name, archive.reference_sentence(problems))
 
 
 def is_empty(con: duckdb.DuckDBPyConnection) -> bool:

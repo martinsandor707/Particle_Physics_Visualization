@@ -121,8 +121,12 @@ class DeriveContext:
 
     @property
     def stored_relation(self) -> str:
-        """The archive's stored columns, exactly as written: for the steps that read no other."""
-        return archive.relation_sql(archive.part_paths(self.settings, self.name, self.manifest))
+        """The archive's stored columns, exactly as written: for the steps that read no other.
+
+        Copied parts as written, referenced ones through the projection a copy
+        would have written (``archive.read_relation``).
+        """
+        return archive.read_relation(self.settings, self.name, self.manifest)
 
     @property
     def relation(self) -> str:
@@ -130,8 +134,8 @@ class DeriveContext:
         ``hits_all_models`` v2 file leaves out - its derivable columns and, once
         the P0 table exists, its rebuilt per-shower frames."""
         frame_sql = frames.frame_columns(self.p0_table) if self.p0_table is not None else None
-        return archive.relation_sql(archive.part_paths(self.settings, self.name, self.manifest),
-                                    derived=self.schema.derived_on_read, frames=frame_sql)
+        return archive.read_relation(self.settings, self.name, self.manifest,
+                                     derived=self.schema.derived_on_read, frames=frame_sql)
 
     def stage(self, key: str, detail: str | None = None, fraction: float | None = None) -> None:
         """Report a stage; ``detail`` says where in it ("part 3 of 16"), ``fraction`` how far."""

@@ -256,10 +256,14 @@ def test_the_scan_is_off_without_a_folder_and_says_why(ingested, tmp_path):
 def test_a_dataset_folder_is_one_candidate_named_after_the_folder(ingested, drop, monkeypatch):
     copy_fixture(drop / "Pion-10x (v2)")
     sizes = []
-    real = autoingest.stream.check_free_space
-    monkeypatch.setattr(autoingest.stream, "check_free_space",
-                        lambda directory, size, factor: (sizes.append((size, factor)),
-                                                         real(directory, size, factor))[1])
+    real = autoingest.space.check
+
+    def counted(settings, source, fmt, **kwargs):
+        need = real(settings, source, fmt, **kwargs)
+        sizes.append((need.source_bytes, fmt, need.copied, need.name))
+        return need
+
+    monkeypatch.setattr(autoingest.space, "check", counted)
     report, store, entries = _scan(ingested, drop)
     entry = entries["Pion-10x (v2)/"]
     assert [e.file for e in report.entries] == ["Pion-10x (v2)/"]
@@ -276,10 +280,21 @@ def test_a_dataset_folder_is_one_candidate_named_after_the_folder(ingested, drop
     assert submitted["staged"].original_name == "Pion-10x (v2)/"
     assert submitted["staged"].size_bytes == total
     assert submitted["source_meta"] == {"kind": "dataset", "parts": 2, "bytes": total,
-                                        "schema": "hits_all_models v2"}
+                                        "schema": "hits_all_models v2", "referenced": True}
     assert (submitted["kind"], submitted["schema"]) == ("two_shower_hits", "hits_all_models v2")
-    assert sizes == [(total, ingested["settings"].parquet_headroom_factor)], \
-        "the free-space check takes the listed parts' total"
+    assert sizes == [(total, "dataset", False, "pion_10x_v2")], \
+        "the free-space check takes the listed parts' total, read in place: no archive copy"
+    assert entry.detail.endswith(autoingest.READ_IN_PLACE)
+
+
+def test_a_parquet_file_is_queued_to_be_read_in_place_and_a_csv_to_be_copied(ingested, drop):
+    _put(drop, "in_place.parquet", source=SEED_FILE)
+    _put(drop, "copied.csv")
+    _, store, entries = _scan(ingested, drop)
+    meta = {s["table_name"]: s["source_meta"] for s in store.submitted}
+    assert meta == {"in_place": {"referenced": True}, "copied": {"referenced": False}}
+    assert entries["in_place.parquet"].detail.endswith(autoingest.READ_IN_PLACE)
+    assert not entries["copied.csv"].detail.endswith(autoingest.READ_IN_PLACE)
 
 
 def test_a_folder_settles_on_its_newest_listed_file(ingested, drop):

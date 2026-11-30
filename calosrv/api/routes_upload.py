@@ -9,6 +9,10 @@ Before a job is queued, the staged file's input schema is recognised (one of
 there and then with a 400 naming the expected and the found columns, rather
 than accepted and failed later as a job.
 
+Free space is checked by ``ingest/space.py`` before the transfer and again
+once the file is staged: an upload is always copied into the archive, and its
+staged copy counts until the job has run.
+
 The response returns as soon as the file is on disk and checked, carrying a job
 identifier. The ingest itself runs on a background worker and is polled through
 ``GET /api/upload/{job_id}``, because it takes minutes on a large file and holds
@@ -31,8 +35,8 @@ from ..ingest.source_check import SourceCheck
 from ..ingest import jobs as jobs_mod
 from ..ingest import local as local_ingest
 from ..ingest import source_state
-from ..ingest import stream
-from ..ingest.stream import StagedFile, check_free_space
+from ..ingest import space, stream
+from ..ingest.stream import StagedFile
 from ..models.upload import UploadMode
 from ..query import cache as cache_mod
 from .deps import SettingsDep
@@ -131,19 +135,20 @@ async def upload(
 
     # FastAPI has already spooled the whole multipart body by the time this
     # handler runs, and the spool sits on the staging volume (``TMPDIR``), so
-    # both checks credit it: it is released when the request ends, before the
-    # ingest's own writes. Here the spool is one of the ``factor`` copies the
-    # rule budgets for; after staging, the staged file is another.
+    # both checks credit it (``held_bytes``): it is released when the request
+    # ends, before the ingest's own writes. Before staging the staged copy is
+    # still to come (``staged``), and the spool is held: today's ``factor - 1``.
+    # After staging the staged file is held too: ``factor - 2``. An upload is
+    # always copied into the archive: it is staged in data/staging, never in
+    # the drop folder, and deleted after its job.
     # Before the transfer only the name hints at the format; the staged file's
     # content decides it below, and the headroom is checked again for that.
     original = file.filename or "upload.csv"
     implied = formats.format_of_name(original) or formats.CSV
     declared = request.headers.get("content-length")
     if declared and declared.isdigit():
-        stream.check_free_space(
-            settings.staging_dir, int(declared),
-            formats.headroom_factor(settings, implied, staged=True) - 1,
-        )
+        space.check(settings, None, implied, copied=True, staged=True, size=int(declared),
+                    held_bytes=int(declared), name=name, directory=settings.staging_dir)
 
     destination = stream.staged_path(settings.staging_dir, original)
     staged = await stream.stream_to_disk(stream.iter_upload(file), destination, original)
@@ -154,10 +159,8 @@ async def upload(
     # A file of no accepted schema is refused here, with the columns it has.
     try:
         fmt = formats.detect_format(staged.path)
-        stream.check_free_space(
-            settings.staging_dir, staged.size_bytes,
-            formats.headroom_factor(settings, fmt, staged=True) - 2,
-        )
+        space.check(settings, staged.path, fmt, copied=True, staged=True, size=staged.size_bytes,
+                    held_bytes=2 * staged.size_bytes, name=name, directory=settings.staging_dir)
         check = await run_in_threadpool(_check_source, database, settings, name, mode,
                                         staged.path, fmt)
     except Exception:
@@ -177,6 +180,7 @@ async def upload(
         kind=check.schema.kind,
         schema=check.schema.label,
         origin=source_state.ORIGIN_UPLOAD,
+        source_meta={"referenced": False},
     )
 
     return {
@@ -215,7 +219,10 @@ def ingest_local(
 
     A dataset folder is one source: every listed part is checked against its
     footer here, before a job is queued, and the free-space check takes the
-    listed parts' total size. It is read in place and never deleted.
+    listed parts' total size. It is read in place and never deleted. A Parquet
+    file or a dataset folder that lies in the drop folder is archived by
+    reference, with no copy (``load.is_referenced``); anything else is copied,
+    and the free-space check counts the copy.
     """
     name = naming.validate_experiment_name(table_name)
     if mode not in (m.value for m in UploadMode):
@@ -226,19 +233,19 @@ def ingest_local(
     source = local_ingest.resolve_local_path(settings, path)
     database = request.app.state.database
     _check_target(database, settings, name, mode, force_reingest)
-    # The file is read in place, so no staging copy: the archive (about 0.12x a
-    # CSV, near 1x a Parquet file or a folder's parts), the derived tables and
-    # DuckDB spill still need room.
+    # The file is read in place, so no staging copy: the derived tables, DuckDB
+    # spill and - unless the source is referenced - the archive copy need room.
     fmt = formats.detect_format(source)
     if fmt == formats.DATASET and event_offset:
         raise ValidationError(
             "A dataset folder keeps the event numbers its parts carry; event_offset must be 0.",
             field="event_offset")
     size = formats.source_bytes(source, fmt)
-    check_free_space(
-        settings.data_dir, size, formats.headroom_factor(settings, fmt, staged=False),
-    )
+    # Checked first, so a folder's listed parts are known to the reference rule.
     check = _check_source(database, settings, name, mode, source, fmt)
+    referenced = load.is_referenced(settings, source, fmt, check)
+    space.check(settings, source, fmt, copied=not referenced, size=size, name=name,
+                source_check=check)
 
     cache_mod.invalidate_all(name)
 
@@ -261,7 +268,8 @@ def ingest_local(
         kind=check.schema.kind,
         schema=check.schema.label,
         origin=source_state.ORIGIN_LOCAL,
-        source_meta=check.dataset.job_meta() if check.dataset is not None else None,
+        source_meta={**(check.dataset.job_meta() if check.dataset is not None else {}),
+                     "referenced": referenced},
     )
     return {"job": job.as_dict(), "poll": f"/api/upload/{job.job_id}"}
 
@@ -300,8 +308,11 @@ def upload_info(settings: SettingsDep):
     import shutil
 
     free = shutil.disk_usage(settings.staging_dir).free
+    # The worst case of the server's rule (``space.advertised_factor``): the form's estimate
+    # never promises less than the checks before and after staging will require.
     upload_factors = {
-        fmt: formats.headroom_factor(settings, fmt, staged=True) for fmt in formats.FORMATS
+        fmt: space.advertised_factor(settings, fmt, copied=True, staged=True)
+        for fmt in formats.FORMATS
     }
     return {
         "modes": [m.value for m in UploadMode],
@@ -313,8 +324,11 @@ def upload_info(settings: SettingsDep):
         "max_practical_bytes": int(free / settings.disk_headroom_factor),
         "large_upload_warn_bytes": settings.large_upload_warn_bytes,
         "local_headroom_factor": settings.local_headroom_factor,
+        # A file already on the server: copied unless it lies in the drop folder, so the
+        # copy is counted - the worst case again.
         "local_headroom_factors": {
-            fmt: formats.headroom_factor(settings, fmt, staged=False) for fmt in formats.FORMATS
+            fmt: space.advertised_factor(settings, fmt, copied=True, staged=False)
+            for fmt in formats.FORMATS
         },
         "data_free_bytes": shutil.disk_usage(settings.data_dir).free,
         "warning": (

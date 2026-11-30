@@ -236,17 +236,60 @@ def select_sql(path: Path, event_offset: int = 0, check: SourceCheck | None = No
     projected = []
     for name, sql_type in schema.columns:
         column = quote(name)
-        if name == schema.event_key and event_offset:
-            value = f"CAST({column} + {int(event_offset)} AS {sql_type})"
-        elif name in schema.empty_is_null:
-            value = f"NULLIF(CAST({column} AS VARCHAR), '')"
-        elif schema.normalise_zero and sql_type in FLOAT_TARGETS:
-            value = f"CAST({column} + 0.0 AS {sql_type})"
-        else:
-            value = f"CAST({column} AS {sql_type})"
+        value = _typed(name, sql_type, schema, event_offset)
         if name in to_null:
             value = f"CASE WHEN isnan({column}) THEN NULL ELSE {value} END"
         projected.append(f"{value} AS {column}")
-    order = (" ORDER BY " + ", ".join(quote(c) for c in schema.archive_order)
-             if schema.archive_order else "")
-    return f"SELECT {', '.join(projected)} FROM {_relation(path)}{order}"
+    return f"SELECT {', '.join(projected)} FROM {_relation(path)}{_order(schema)}"
+
+
+def _typed(name: str, sql_type: str, schema: InputSchema, event_offset: int) -> str:
+    """One column cast to its pinned type, as the archive stores it (see :func:`select_sql`)."""
+    column = quote(name)
+    if name == schema.event_key and event_offset:
+        return f"CAST({column} + {int(event_offset)} AS {sql_type})"
+    if name in schema.empty_is_null:
+        return f"NULLIF(CAST({column} AS VARCHAR), '')"
+    if schema.normalise_zero and sql_type in FLOAT_TARGETS:
+        return f"CAST({column} + 0.0 AS {sql_type})"
+    return f"CAST({column} AS {sql_type})"
+
+
+def _order(schema: InputSchema) -> str:
+    return (" ORDER BY " + ", ".join(quote(c) for c in schema.archive_order)
+            if schema.archive_order else "")
+
+
+def read_projection(paths: list[Path], schema: InputSchema, event_offset: int = 0, *,
+                    ordered: bool = True) -> str:
+    """The SELECT that reads referenced source files as the archive would have stored them.
+
+    A part referenced in place (``archive.read_relation``) is read through the
+    projection :func:`select_sql` writes into a copied part, so every reader
+    sees the same rows of the same types whichever way the part was archived:
+    every column in the schema's order, cast to its pinned type; the event
+    offset on the event key; ``''`` as NULL in ``empty_is_null``; ``value +
+    0.0`` under ``normalise_zero``; and the schema's ``archive_order``, so a
+    standalone file reads in the order its copy would have been written
+    (``ordered=False`` drops it, for an aggregate such as the event range). The
+    two-shower layouts have no order, so their read streams.
+
+    NaN is read as NULL in every ``nan_as_null`` column, tested on the value
+    cast to DOUBLE. A copy tests only the columns its check found NaN in, so on
+    every other column - an integer one, or a float one without NaN - the two
+    agree, and the test costs one comparison per row of a handful of columns.
+    The paths are one source's parts, read by one scan: one file, or one
+    dataset folder's parts at one event offset.
+    """
+    if not paths:
+        raise ValueError("no source files to read")
+    projected = []
+    for name, sql_type in schema.columns:
+        column = quote(name)
+        value = _typed(name, sql_type, schema, event_offset)
+        if name in schema.nan_as_null:
+            value = f"CASE WHEN isnan(CAST({column} AS DOUBLE)) THEN NULL ELSE {value} END"
+        projected.append(f"{value} AS {column}")
+    listed = ", ".join(_literal(p) for p in paths)
+    scan = f"read_parquet([{listed}], hive_partitioning = false, union_by_name = false)"
+    return f"SELECT {', '.join(projected)} FROM {scan}{_order(schema) if ordered else ''}"

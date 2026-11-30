@@ -236,14 +236,23 @@ def _filled(values: Any) -> np.ndarray:
 
 def archive_increasing(con: duckdb.DuckDBPyConnection, settings: Settings,
                        record: ExperimentRecord) -> bool | None:
-    """Whether the archived file's event ids rise strictly in file order; ``None`` without one."""
+    """Whether the archived file's event ids rise strictly in file order; ``None`` without one.
+
+    A part referenced in place is read through the projection its copy would have
+    been written with (``archive.read_relation``), in the same order; a broken
+    reference reads as no archive.
+    """
     schema = record.schema
     manifest = archive.read_manifest(settings, record.table_name)
     if schema is None or manifest is None or not manifest.parts:
         return None
-    parts = archive.part_paths(settings, record.table_name, manifest)
+    # A referenced source that changed or vanished since its ingest is not the file the
+    # tables were derived from, so its order says nothing about them.
+    if archive.reference_problems(settings, manifest):
+        return None
     key = quote(schema.event_key)
-    ids = con.execute(f"SELECT {key} FROM {archive.relation_sql(parts)}").fetchnumpy()[schema.event_key]
+    relation = archive.read_relation(settings, record.table_name, manifest)
+    ids = con.execute(f"SELECT {key} FROM {relation}").fetchnumpy()[schema.event_key]
     ids = _filled(ids)
     return bool(ids.size < 2 or np.all(np.diff(ids) > 0))
 

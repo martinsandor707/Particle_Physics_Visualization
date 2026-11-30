@@ -508,11 +508,11 @@ def test_a_failure_part_way_leaves_no_part_behind(ingested, tmp_path, monkeypatc
     real = load._archive_dataset_part
     seen = []
 
-    def second_fails(con, part, dataset, listed, check):
+    def second_fails(con, part, dataset, listed, check, **kwargs):
         seen.append(part.name)
         if len(seen) == 2:
             raise OSError(28, "No space left on device")
-        return real(con, part, dataset, listed, check)
+        return real(con, part, dataset, listed, check, **kwargs)
 
     monkeypatch.setattr(load, "_archive_dataset_part", second_fails)
     with pytest.raises(OSError):

@@ -67,8 +67,6 @@ that is incomplete, still settling or unreadable changes nothing.
 from __future__ import annotations
 
 import datetime as dt
-import hashlib
-import os
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -98,7 +96,7 @@ BASIS_LEGACY = "legacy"
 BASIS_NONE = "none"
 
 #: The first and the last this many bytes of a file are what its digest covers.
-SAMPLE_BYTES = 1 << 20
+SAMPLE_BYTES = archive.SAMPLE_BYTES
 
 #: The application's own demonstration experiment (``app.BASELINE_TABLE``). It
 #: is always described as the seed, whatever its row says: it is rebuilt from
@@ -142,17 +140,9 @@ def fingerprint(path: Path) -> dict[str, Any]:
     """
     if path.is_dir():
         return dataset_folder.fingerprint(path)
-    with path.open("rb") as handle:
-        status = os.fstat(handle.fileno())
-        size = status.st_size
-        window = min(SAMPLE_BYTES, size)
-        hasher = hashlib.blake2b(digest_size=16)
-        hasher.update(size.to_bytes(8, "little"))
-        hasher.update(handle.read(window))
-        if size > SAMPLE_BYTES:
-            handle.seek(size - window)
-            hasher.update(handle.read(window))
-    return {"bytes": size, "mtime_ns": status.st_mtime_ns, "digest": hasher.hexdigest()}
+    # The archive's digest of a referenced part is this one, so the Source files check
+    # and the reference check can never disagree about a file.
+    return archive.sample_fingerprint(path)
 
 
 def _now_iso() -> str:

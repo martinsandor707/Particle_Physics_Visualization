@@ -7,6 +7,13 @@ tables, ``manifest.json``, the archive files and ``config.json`` exactly as they
 These tests prove that, the crash windows ``archive.reconcile`` settles at boot, the
 job and the route around it, and that neither a boot nor Scan now ever re-ingests a
 file by itself.
+
+The ``swap`` and ``fswap`` experiments come from a drop folder that lies inside the
+data directory (:func:`copied_drop`), where a Parquet source is *copied* into the
+archive (``archive.should_reference``): they hold the copied archive's mechanics -
+its part files, their crash windows, the old part's deletion. A drop folder outside
+the data directory is referenced in place; ``tests/test_archive_reference.py`` holds
+the same steps for that case.
 """
 
 from __future__ import annotations
@@ -14,6 +21,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import shutil
+import tempfile
 import time
 from pathlib import Path
 
@@ -97,11 +105,15 @@ class Swap:
         }
 
 
+def copied_drop(settings) -> Path:
+    """A drop folder inside the data directory: a Parquet source there is copied, not referenced."""
+    return Path(tempfile.mkdtemp(prefix="copied-drop-", dir=settings.data_dir))
+
+
 @pytest.fixture
 def swap(ingested, tmp_path):
-    drop = tmp_path / "drop"
-    drop.mkdir()
     base = ingested["settings"]
+    drop = copied_drop(base)
     ns = Swap(ingested["database"], base, drop)
     settled(rewrite_parquet(SEED_FILE, ns.source, compression="zstd"))
     base.config_path.write_text('{"default_model": "angle"}\n', encoding="utf-8")
@@ -114,6 +126,7 @@ def swap(ingested, tmp_path):
     with ns.database.write_lock() as con:
         drop_experiment(con, NAME, ns.settings)
     base.config_path.unlink(missing_ok=True)
+    shutil.rmtree(drop, ignore_errors=True)
 
 
 # ------------------------------------------------------- the swap succeeds --
@@ -748,7 +761,7 @@ def test_the_route_says_why_with_the_right_status(source_client, monkeypatch):
         registry.set_status(con, name, registry.STATUS_READY)
 
     _change(source_client, name)
-    monkeypatch.setattr("calosrv.ingest.stream.check_free_space",
+    monkeypatch.setattr("calosrv.ingest.space.check",
                         lambda *a, **k: (_ for _ in ()).throw(
                             InsufficientStorageError("Ingesting needs 9.0 GB.", required_bytes=9)))
     full = _post(source_client, name)
@@ -1068,7 +1081,8 @@ def test_the_route_refuses_a_rebuild_and_a_re_ingest_of_a_half_finished_experime
         rows = registry.list_experiments(con)
     archive.reconcile(settings, rows)
     assert not archive.next_pending(settings, name)
-    assert [p.file for p in archive.read_manifest(settings, name).parts] == ["part-00001.parquet"]
+    # The source client's drop folder lies outside its data directory: the file is referenced.
+    assert [p.file for p in archive.read_manifest(settings, name).parts] == ["ref-00001"]
     assert client.post(f"/api/admin/experiments/{name}/rebuild").status_code == 202
     end = time.time() + 120
     while jobs_mod.get_job_store(database).active_names() and time.time() < end:
@@ -1280,8 +1294,7 @@ class FolderSwap:
 
 @pytest.fixture
 def fswap(ingested, tmp_path):
-    drop = tmp_path / "drop"
-    drop.mkdir()
+    drop = copied_drop(ingested["settings"])
     ns = FolderSwap(ingested["database"], ingested["settings"], drop)
     copy_fixture(ns.source)
     with ns.database.write_lock() as con:
@@ -1292,6 +1305,7 @@ def fswap(ingested, tmp_path):
     yield ns
     with ns.database.write_lock() as con:
         drop_experiment(con, FOLD, ns.settings)
+    shutil.rmtree(drop, ignore_errors=True)
 
 
 def test_a_re_packaged_folder_is_changed_and_re_ingested_with_all_its_parts(fswap, monkeypatch):
@@ -1340,11 +1354,11 @@ def test_a_failure_while_staging_the_parts_leaves_nothing_new(fswap, monkeypatch
     real = load._archive_dataset_part
     calls = []
 
-    def second_fails(con, part, dataset, listed, check):
+    def second_fails(con, part, dataset, listed, check, **kwargs):
         calls.append(part.name)
         if len(calls) == 2:
             raise OSError(28, "No space left on device")
-        return real(con, part, dataset, listed, check)
+        return real(con, part, dataset, listed, check, **kwargs)
 
     monkeypatch.setattr(load, "_archive_dataset_part", second_fails)
     with pytest.raises(OSError):

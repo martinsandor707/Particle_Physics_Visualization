@@ -5,23 +5,20 @@ FastAPI route hands this module an async stream and it writes through to the
 staging directory in fixed-size chunks, so peak memory is one chunk regardless
 of whether the file is 300 KB or 8 GB.
 
-Free space is checked *before* the write begins. Peak disk usage during an
-ingest is the staging CSV plus the hit table plus the projection table plus the
-write-ahead log, so the default headroom factor is three times the incoming
-size. Discovering the shortfall after spending twenty minutes on the transfer
-would be a poor trade.
+Free space is checked *before* the write begins, by ``ingest/space.py`` (the
+one preflight every queue point and the worker share): discovering the
+shortfall after spending twenty minutes on the transfer would be a poor trade.
 """
 
 from __future__ import annotations
 
 import logging
-import shutil
 import uuid
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from pathlib import Path
 
-from ..errors import IngestError, InsufficientStorageError
+from ..errors import IngestError
 
 log = logging.getLogger(__name__)
 
@@ -51,23 +48,6 @@ class StagedFile:
             self.path.unlink(missing_ok=True)
         except OSError as exc:  # pragma: no cover - best-effort cleanup
             log.warning("Could not remove staged file %s: %s", self.path, exc)
-
-
-def check_free_space(
-    directory: Path, needed_bytes: int, factor: float = 3.0
-) -> None:
-    """Raise unless the filesystem can hold ``needed_bytes * factor``."""
-    required = int(needed_bytes * factor)
-    free = shutil.disk_usage(directory).free
-    if free < required:
-        raise InsufficientStorageError(
-            f"Ingesting this file needs about {required / 1e9:.1f} GB of free "
-            f"space (the source file itself plus the archive, the derived tables "
-            f"and the write-ahead log), but only {free / 1e9:.1f} GB is available on the data "
-            "volume.",
-            required_bytes=required,
-            free_bytes=free,
-        )
 
 
 def staged_path(staging_dir: Path, original_name: str) -> Path:

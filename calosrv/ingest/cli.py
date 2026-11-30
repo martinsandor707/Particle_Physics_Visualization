@@ -45,12 +45,12 @@ from pathlib import Path
 import duckdb
 
 from ..config import load_settings
-from ..db import naming
+from ..db import archive, naming
 from ..db.bootstrap import bootstrap
 from ..db.connection import get_database
 from ..errors import ApiError
 from ..logging_setup import configure_logging
-from . import dataset_folder, formats, load, pipeline, source_state
+from . import dataset_folder, formats, load, pipeline, source_state, space
 
 log = logging.getLogger("calosrv.ingest.cli")
 
@@ -310,7 +310,18 @@ def run(args: argparse.Namespace) -> int:
     # and this process cannot open it at all. Delegate rather than fail.
     base_url = (args.server_url or settings.server_url).rstrip("/")
     if not args.direct and _server_is_running(base_url):
+        # The server checks the free space on its own volume (/api/ingest-local).
         return run_delegated(args, base_url, source)
+
+    # The preflight, before the database is opened: a refusal is an answer, not a
+    # half-started ingest. run_ingest repeats it before its first write.
+    fmt = formats.detect_format(source)
+    members = [part.path for part in dataset_folder.read(source).parts] if folder else []
+    referenced = archive.should_reference(settings, source, fmt, members)
+    space.check(settings, source, fmt, copied=not referenced, size=size, name=name)
+    if referenced:
+        log.info("%s lies in the drop folder: it is read in place, and the archive keeps no "
+                 "copy", source_name)
 
     database = get_database(settings)
     started = time.monotonic()

@@ -341,6 +341,7 @@
     "source_changed",
     "archive_parts",
     "source",
+    "reference",
     "actions",
     "job"
    ],
@@ -376,17 +377,31 @@
     "source": {
      "$ref": "#/$defs/source"
     },
+    "reference": {
+     "anyOf": [
+      {
+       "type": "null"
+      },
+      {
+       "$ref": "#/$defs/reference"
+      }
+     ]
+    },
     "actions": {
      "type": "object",
      "required": [
       "reingest",
-      "retry"
+      "retry",
+      "rebuild"
      ],
      "properties": {
       "reingest": {
        "$ref": "#/$defs/action"
       },
       "retry": {
+       "$ref": "#/$defs/action"
+      },
+      "rebuild": {
        "$ref": "#/$defs/action"
       }
      }
@@ -426,6 +441,30 @@
      ]
     },
     "poll": {
+     "type": "string"
+    }
+   }
+  },
+  "reference": {
+   "type": "object",
+   "required": [
+    "parts",
+    "state",
+    "detail"
+   ],
+   "properties": {
+    "parts": {
+     "type": "integer",
+     "minimum": 1
+    },
+    "state": {
+     "enum": [
+      "ok",
+      "changed",
+      "missing"
+     ]
+    },
+    "detail": {
      "type": "string"
     }
    }

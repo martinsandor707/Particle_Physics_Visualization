@@ -28,7 +28,7 @@ from ..errors import (
     CapabilityError, ConflictError, IngestError, InsufficientStorageError, UnknownTableError,
     ValidationError,
 )
-from ..ingest import autoingest, formats, pipeline, source_state, stream
+from ..ingest import autoingest, formats, load, pipeline, source_state, space
 from ..ingest import jobs as jobs_mod
 from ..ingest.stream import StagedFile
 from ..modelruns import jobs as modelruns_jobs
@@ -108,7 +108,10 @@ def rebuild(table_name: str, request: Request, con: CursorDep, settings: Setting
     How an experiment derived by an earlier release gains the tables the new
     panels read. The rebuild runs in one transaction on the ingest worker:
     the experiment stays served from its old tables until the new ones have
-    verified, and a rebuild that fails verification is rolled back.
+    verified, and a rebuild that fails verification is rolled back. A part
+    its archive references in place that is missing or changed since the
+    ingest refuses it (409), with the sentence the Admin row's ``reference``
+    carries: the experiment stays served, and is re-ingested instead.
     """
     name = naming.validate_experiment_name(table_name)
     record = registry.get_experiment(con, name)
@@ -124,7 +127,9 @@ def rebuild(table_name: str, request: Request, con: CursorDep, settings: Setting
     manifest = archive.read_manifest(settings, name)
     if manifest is None or not manifest.parts:
         raise IngestError(f"Experiment {name!r} has no archive to rebuild from.", table_name=name)
-    job = store.submit_rebuild(name, size_bytes=manifest.bytes)
+    archive.refuse_if_references_broken(settings, name, manifest, "rebuild")
+    # What the rebuild reads: the copied parts and the referenced sources.
+    job = store.submit_rebuild(name, size_bytes=manifest.read_bytes)
     return {"job": job.as_dict(), "poll": f"/api/upload/{job.job_id}"}
 
 
@@ -155,11 +160,35 @@ def _parts(manifest) -> tuple[int, int]:
     return len(manifest.parts), manifest.source_count()
 
 
+#: Why Rebuild derived tables is not offered, when the reason is not a broken reference.
+REBUILD_NO_ARCHIVE = "It has no Parquet archive to rebuild from."
+REBUILD_HALF_FINISHED = "A re-ingest of it is half-finished; restart the server to complete it."
+
+
+def _rebuild_action(record, settings, manifest, problems, busy: bool) -> dict[str, Any]:
+    """``{available, reason}`` for Rebuild derived tables: the route's own refusals, in its order."""
+    reason = None
+    if busy:
+        reason = source_state.REASON_JOB_ACTIVE
+    elif archive.next_pending(settings, record.table_name):
+        reason = REBUILD_HALF_FINISHED
+    elif manifest is None or not manifest.parts:
+        reason = REBUILD_NO_ARCHIVE
+    elif problems:
+        reason = archive.reference_sentence(problems)
+    return {"available": reason is None, "reason": reason}
+
+
 def _experiment_view(record, settings, store, active: set[str]) -> dict[str, Any]:
     manifest = _manifest(settings, record.table_name)
     parts, sources = _parts(manifest)
     source = source_state.inspect(record, settings, manifest=manifest)
     busy = record.table_name in active
+    # One look at the referenced sources serves the block and the Rebuild action.
+    problems = archive.reference_problems(settings, manifest)
+    actions = source_state.actions(record, source, settings, parts=parts, job_active=busy,
+                                   sources=sources)
+    actions["rebuild"] = _rebuild_action(record, settings, manifest, problems, busy)
     return {
         "table_name": record.table_name,
         "display_name": record.display_name,
@@ -170,8 +199,9 @@ def _experiment_view(record, settings, store, active: set[str]) -> dict[str, Any
         "archive_parts": parts,
         # ``source.dataset``: a dataset folder's parts, size and completeness (null for a file).
         "source": source.as_dict(),
-        "actions": source_state.actions(record, source, settings, parts=parts, job_active=busy,
-                                        sources=sources),
+        # Parts read in place from the drop folder: {parts, state, detail}, null when none is.
+        "reference": archive.reference_state(settings, manifest, problems),
+        "actions": actions,
         "job": _job_view(store.latest_for(record.table_name)),
     }
 
@@ -184,9 +214,15 @@ def get_experiments(request: Request, con: CursorDep, settings: SettingsDep):
     keeps serving the data it was ingested from. This compares the record kept
     at ingest (size, modification time, a sampled digest) with the file now, in
     the order of ``GET /api/experiments``, with the newest ingest job of each
-    and the two actions - Re-ingest, Retry ingest - each offered or told why
-    not. Nothing is queued, and no file is read beyond its first and last
-    mebibyte, and that only when its size is unchanged and its time moved.
+    and the actions - Re-ingest, Retry ingest, Rebuild derived tables - each
+    offered or told why not. Nothing is queued, and no file is read beyond its
+    first and last mebibyte, and that only when its size is unchanged and its
+    time moved.
+
+    ``reference`` is the experiment's parts read in place from the drop folder
+    (``{parts, state, detail}``, null when none is): ``ok``, or ``changed`` /
+    ``missing`` with the sentence that also blocks Rebuild and Append. Each
+    referenced part's first and last mebibyte is read for it, whatever its time.
     """
     store = jobs_mod.get_job_store(request.app.state.database)
     active = store.active_names()
@@ -285,9 +321,10 @@ def reingest(
             refusal = pipeline.layout_refusal(name, source_name, held, check.schema)
             raise IngestError(refusal.detail, table_name=name, **refusal.extra)
     size = formats.source_bytes(path, fmt, check)
+    referenced = load.is_referenced(settings, path, fmt, check)
     try:
-        stream.check_free_space(settings.data_dir, size,
-                                formats.headroom_factor(settings, fmt, staged=False))
+        space.check(settings, path, fmt, copied=not referenced, size=size, name=name,
+                    source_check=check)
     except InsufficientStorageError as exc:
         if action != source_state.ACTION_REINGEST:
             raise
@@ -306,7 +343,8 @@ def reingest(
         kind=check.schema.kind, schema=check.schema.label,
         # What the row's source record says now; the worker refuses if it has changed by then.
         expected_job_id=(record.source_info or {}).get("job_id"),
-        source_meta=check.dataset.job_meta() if check.dataset is not None else None,
+        source_meta={**(check.dataset.job_meta() if check.dataset is not None else {}),
+                     "referenced": referenced},
     )
     return {"action": action, "job": job.as_dict(), "poll": f"/api/upload/{job.job_id}"}
 

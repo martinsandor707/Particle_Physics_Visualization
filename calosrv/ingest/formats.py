@@ -150,13 +150,15 @@ def count_rows(con: duckdb.DuckDBPyConnection, path: Path, fmt: str) -> int:
 
 
 def headroom_factor(settings: Settings, fmt: str, staged: bool) -> float:
-    """Free disk needed, as a multiple of the source's size.
+    """Free disk needed, as a multiple of the source's size: the CSV rule of the preflight.
 
     A CSV compresses about eightfold into the archive, so the derived data are
-    a fraction of it. A Parquet source is already compressed: the archive comes
-    out near its size and the database near it again. A staged upload adds one
-    more copy of the source for as long as the ingest runs. A dataset folder is
-    Parquet parts, sized by their sum, and is never staged.
+    a fraction of it; a staged upload adds its own copy. The preflight
+    (``space.required_bytes``) applies this factor to a CSV only. A Parquet file
+    or a dataset folder is sized there by its own rule - the tables, the spill
+    allowance and the archive copy unless it is referenced in place - and its
+    branch here, ``parquet_headroom_factor``, is kept for callers written
+    before that rule; a dataset folder is Parquet parts, sized by their sum.
     """
     if fmt in (PARQUET, DATASET):
         return settings.parquet_headroom_factor + (1.0 if staged else 0.0)
