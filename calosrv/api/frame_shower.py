@@ -312,7 +312,8 @@ def build_response(
             field="coord_system",
         )
     lattice = record.lattice
-    decision = sampling.decide(record, preview, settings.sample_percent)
+    decision = sampling.decide(record, preview, settings.sample_percent,
+                               cap_rows=settings.preview_cap_rows)
     footprint = canonical.cell_footprint(con, record)
     # Two showers per event, or one: what the notices may say about 'A+B'
     # hits, the separation D and the events without one.

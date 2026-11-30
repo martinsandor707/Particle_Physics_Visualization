@@ -299,7 +299,8 @@ def get_projections(
             depth_groups=counts,
         )
 
-    decision = sampling.decide(record, preview, settings.sample_percent)
+    decision = sampling.decide(record, preview, settings.sample_percent,
+                               cap_rows=settings.preview_cap_rows)
     plan = plan_resolution(record.lattice, display, resolution)
 
     cache = cache_mod.get_cache(settings.cache_entries)

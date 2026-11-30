@@ -258,7 +258,7 @@ def test_a_drag_preview_reads_the_sample_and_keeps_the_shower_cells_exact(cursor
     # The per-shower sums come from the event table, sampled or not.
     assert np.array_equal(b.shower_w.s, a.shower_w.s) and np.array_equal(b.shower_u.q, a.shower_u.q)
     assert preview["n_events"] == exact["n_events"]
-    assert any(note.startswith("Drag preview: the hit cells come from the 10% Bernoulli sample")
+    assert any(note.startswith("Drag preview: the hit cells come from the 10% hash sample")
                for note in preview["notes"])
     assert not any(note.startswith("Drag preview") for note in exact["notes"])
 

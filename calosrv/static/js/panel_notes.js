@@ -35,7 +35,7 @@ import { panelSymbols, CORE_SHIFT_Z_MM } from './axis_symbols.js';
 import {
   placeLine, matchLine, intervalText, ensembleLine, particleIsActive, poolLine,
 } from './event_picker.js';
-import { formatSigned } from './format.js';
+import { formatSigned, percentValueText } from './format.js';
 import {
   GROUP_COUNT, formatRanges, groupReach, axisEdges, intText, percentText, gevText,
 } from './layer_groups.js';
@@ -901,7 +901,7 @@ function metaDisclosures(payload) {
   const meta = payload?.meta ?? {};
   if (meta.exact === false) {
     out.push(Number.isFinite(meta.sample_percent)
-      ? `Sampled preview: computed on ${num(meta.sample_percent, 1)}% of the hits; the exact numbers follow.`
+      ? `Sampled preview: computed on ${percentValueText(meta.sample_percent)}% of the hits; the exact numbers follow.`
       : 'Sampled preview: the exact numbers follow.');
   }
   return out;

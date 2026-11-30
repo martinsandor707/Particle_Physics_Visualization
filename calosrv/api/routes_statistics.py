@@ -76,7 +76,8 @@ def get_statistics(
         )
     scope = showers.of(record, shower)
     statistics.require_frame(record, coord_system)
-    decision = sampling.decide(record, preview, settings.sample_percent)
+    decision = sampling.decide(record, preview, settings.sample_percent,
+                               cap_rows=settings.preview_cap_rows)
 
     scan, was_cached = statistics.describe_hits(
         con, record, spec, coord_system, scope, sampled=decision.sampled)

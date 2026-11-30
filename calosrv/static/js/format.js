@@ -29,3 +29,13 @@ export function formatSigned(value, digits = 2, { plus = false } = {}) {
   if (value < 0 && !zero) return `${MINUS}${text}`;
   return plus && !zero ? `+${text}` : text;
 }
+
+/**
+ * A share already in percent, for a sentence: whole percent from 10% up, two significant
+ * digits below, so the 10× preview's 0.45% is not printed as 0.5% or 0%. The
+ * server writes the same text (`query/sampling.py` `percent_text`).
+ */
+export function percentValueText(percent) {
+  if (!Number.isFinite(percent)) return '—';
+  return typographic(percent >= 10 ? percent.toFixed(0) : String(Number(percent.toPrecision(2))));
+}

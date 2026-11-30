@@ -71,6 +71,7 @@ from ..text import typographic
 from . import hit_sql, physics_cache
 from . import showers as showers_mod
 from .filters import FilterSpec
+from .sampling import percent_text
 from .showers import ShowerColumns
 
 #: The ``energy_scale`` request values: the notebook's linear GeV, or log10 GeV.
@@ -760,7 +761,7 @@ def _notes(a: Analysis) -> list[str]:
         notes.append(f"No spread in this selection, so no correlation: {', '.join(flat)}.")
     if a.sampled:
         notes.append(
-            f"Drag preview: the hit cells come from the {a.sample_percent:g}% Bernoulli sample "
+            f"Drag preview: the hit cells come from the {percent_text(a.sample_percent)}% hash sample "
             f"of hits ({a.n_hits:,} hits); the per-shower cells are exact. Release the slider "
             "for the exact matrix.")
     return [typographic(n) for n in notes]

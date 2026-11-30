@@ -211,7 +211,8 @@ class VoxelResponse:
         timer = timer or Timer()
         self.record, self.spec, self.frame, self.channel = record, spec, frame, channel
         self.model, self.anchor, self.coordinates, self.cap = model, anchor, coordinates, cap
-        self.decision = sampling.decide(record, preview, settings.sample_percent)
+        self.decision = sampling.decide(record, preview, settings.sample_percent,
+                                        cap_rows=settings.preview_cap_rows)
         self.footprint = canonical.cell_footprint(con, record)
         bundle, stats, grid, k, was_cached = voxels.bundle_for(
             con, record, spec, settings, frame, self.footprint, self.decision.sampled,

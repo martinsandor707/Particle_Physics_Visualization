@@ -54,7 +54,7 @@ MEMINFO_PATH = Path("/proc/meminfo")
 CGROUP_UNLIMITED_BYTES = 2 ** 50
 
 #: The drag preview's fixed-size sample: at most this many hits, whatever the
-#: experiment's size (``CALOSRV_PREVIEW_CAP_ROWS``). A Bernoulli 10% of a
+#: experiment's size (``CALOSRV_PREVIEW_CAP_ROWS``). A 10% sample of a
 #: 240 M-hit file is 24 M rows per drag, which no longer answers inside the
 #: debounce; below 100 M hits the cap is above 10% and changes nothing.
 DEFAULT_PREVIEW_CAP_ROWS = 10_000_000

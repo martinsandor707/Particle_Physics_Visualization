@@ -55,7 +55,8 @@ def get_correlations(
     ),
 ):
     timer = Timer()
-    decision = sampling.decide(record, preview, settings.sample_percent)
+    decision = sampling.decide(record, preview, settings.sample_percent,
+                               cap_rows=settings.preview_cap_rows)
     body, analysis = correlations.compute(
         con, record, spec, coord_system=coord_system, shower=shower, energy_scale=energy_scale,
         sampled=decision.sampled, sample_percent=decision.percent,

@@ -55,8 +55,9 @@ XGB_PREFIXES: dict[str, str] = {
 _PREFIXES = (PROFILES_PREFIX, LAYERS_PREFIX, HIT_PREFIX, PROJ_PREFIX, EVENT_PREFIX,
              *XGB_PREFIXES.values())
 
-#: Suffix of the Bernoulli-sampled companion to a projection table, used to
-#: serve the drag-preview tier described in the performance plan.
+#: Suffix of the drag-preview sample of a projection table: an order-independent
+#: hash sample of at most 10% (``ingest/derive_proj.build_sample``). The name
+#: keeps the 10% it was first built at.
 SAMPLE_SUFFIX = "_s10"
 
 #: The registry table itself. Not per-experiment, so it has no prefix.

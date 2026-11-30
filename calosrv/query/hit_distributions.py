@@ -519,7 +519,8 @@ def prepare(con: duckdb.DuckDBPyConnection, record: ExperimentRecord, spec: Filt
     """u, v, w or hit energy of the selection's hits, scanned (or cached) and ready to render."""
     require_hits(record, quantity)
     selected = showers_mod.of(record, shower)
-    decision = sampling.decide(record, preview, settings.sample_percent)
+    decision = sampling.decide(record, preview, settings.sample_percent,
+                               cap_rows=settings.preview_cap_rows)
     scale = 100.0 / decision.percent if decision.sampled else 1.0
     exact = not decision.sampled
     warnings = [decision.reason] if decision.sampled else []

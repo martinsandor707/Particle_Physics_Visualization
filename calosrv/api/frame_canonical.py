@@ -328,7 +328,8 @@ def build_response(
     assert record.lattice is not None
     frame_sql.check_anchor(anchor)
     lattice = record.lattice
-    decision = sampling.decide(record, preview, settings.sample_percent)
+    decision = sampling.decide(record, preview, settings.sample_percent,
+                               cap_rows=settings.preview_cap_rows)
     footprint = canonical.cell_footprint(con, record)
 
     bundle, stats, grid, k, was_cached = _bundle_for(
