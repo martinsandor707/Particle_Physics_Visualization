@@ -92,7 +92,8 @@ def ensure_unchanged_since(
         raise IngestError(CHANGED_SINCE.format(name=name), table_name=name)
 
 
-def _no_progress(_stage: str, _kind: str) -> None:
+def _no_progress(_stage: str, _kind: str | None, _detail: str | None = None,
+                 _fraction: float | None = None) -> None:
     return None
 
 

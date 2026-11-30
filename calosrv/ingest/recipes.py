@@ -43,10 +43,13 @@ from .source_check import SourceCheck
 log = logging.getLogger(__name__)
 
 #: Ordered stages per kind, as (key, label, weight). The weights are rough
-#: shares of wall time and only turn a stage into a percentage.
+#: shares of wall time and only turn a stage into a percentage. ``validate``
+#: (the source's checks, part by part for a dataset folder) and ``commit``
+#: (the transaction and the manifest) frame every kind's derive.
 STAGES_BY_KIND: dict[str, tuple[tuple[str, str, float], ...]] = {
     KIND_TWO_SHOWER: (
-        ("archive", "Writing the Parquet archive", 0.41),
+        ("validate", "Validating the source", 0.01),
+        ("archive", "Writing the Parquet archive", 0.40),
         # A v2 archive only: the entry points its read view rebuilds the frames from.
         ("frames", "Rebuilding the per-shower frames (P₀)", 0.01),
         ("lattice", "Measuring the detector lattice", 0.03),
@@ -55,32 +58,38 @@ STAGES_BY_KIND: dict[str, tuple[tuple[str, str, float], ...]] = {
         ("layers", "Building the per-layer table", 0.03),
         ("profiles", "Splatting the depth and radial profiles", 0.10),
         ("sample", "Building the preview sample", 0.03),
-        ("verify", "Verifying the ingested data", 0.08),
+        ("verify", "Verifying the ingested data", 0.07),
+        ("commit", "Committing", 0.01),
     ),
     KIND_SINGLE_HITS: (
-        ("archive", "Writing the Parquet archive (sorted by event)", 0.25),
+        ("validate", "Validating the source", 0.01),
+        ("archive", "Writing the Parquet archive (sorted by event)", 0.24),
         ("lattice", "Measuring the detector lattice", 0.02),
         ("projection", "Building the projection table", 0.10),
         ("events", "Building per-event statistics", 0.15),
         ("layers", "Building the per-layer table", 0.03),
         ("profiles", "Splatting the depth and radial profiles", 0.30),
         ("sample", "Building the preview sample", 0.02),
-        ("verify", "Verifying the ingested data", 0.13),
+        ("verify", "Verifying the ingested data", 0.12),
+        ("commit", "Committing", 0.01),
     ),
     KIND_SINGLE_EVENTS: (
-        ("archive", "Writing the Parquet archive", 0.50),
+        ("validate", "Validating the source", 0.01),
+        ("archive", "Writing the Parquet archive", 0.49),
         ("features", "Building the event feature table", 0.30),
-        ("verify", "Verifying the ingested data", 0.20),
+        ("verify", "Verifying the ingested data", 0.19),
+        ("commit", "Committing", 0.01),
     ),
 }
 
 
 def stages(kind: str | None, rebuild: bool = False) -> tuple[tuple[str, str, float], ...]:
-    """The stage table of ``kind``; a rebuild drops the archive stage and renormalises."""
+    """The stage table of ``kind``; a rebuild reads no source, so it drops the
+    validate and archive stages and renormalises."""
     table = STAGES_BY_KIND.get(kind or KIND_TWO_SHOWER, STAGES_BY_KIND[KIND_TWO_SHOWER])
     if not rebuild:
         return table
-    rest = tuple(s for s in table if s[0] != "archive")
+    rest = tuple(s for s in table if s[0] not in ("validate", "archive"))
     total = sum(weight for *_, weight in rest) or 1.0
     return tuple((key, label, weight / total) for key, label, weight in rest)
 
@@ -124,8 +133,9 @@ class DeriveContext:
         return archive.relation_sql(archive.part_paths(self.settings, self.name, self.manifest),
                                     derived=self.schema.derived_on_read, frames=frame_sql)
 
-    def stage(self, key: str) -> None:
-        self.progress(key, self.kind)
+    def stage(self, key: str, detail: str | None = None, fraction: float | None = None) -> None:
+        """Report a stage; ``detail`` says where in it ("part 3 of 16"), ``fraction`` how far."""
+        self.progress(key, self.kind, detail, fraction)
 
     @property
     def source_format(self) -> str:

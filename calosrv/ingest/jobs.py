@@ -76,6 +76,10 @@ class IngestJob:
     #: Where the source file came from (``source_state.ORIGINS``): what the
     #: registry row's source record says. Not in the payload.
     origin: str | None = None
+    #: What the submitter knew about the source (e.g. ``{"kind": "dataset",
+    #: "parts": 16, "bytes": ...}`` for a folder). Optional and free-form; the
+    #: telemetry log reads it. Not in the payload.
+    source_meta: dict[str, Any] | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -158,6 +162,7 @@ class JobStore:
         kind: str | None = None,
         schema: str | None = None,
         origin: str | None = None,
+        source_meta: dict[str, Any] | None = None,
     ) -> IngestJob:
         job = IngestJob(
             job_id=uuid.uuid4().hex[:16],
@@ -169,6 +174,7 @@ class JobStore:
             kind=kind,
             schema=schema,
             origin=origin,
+            source_meta=source_meta,
         )
         with self._lock:
             self._jobs[job.job_id] = job
@@ -188,6 +194,7 @@ class JobStore:
         kind: str | None = None,
         schema: str | None = None,
         expected_job_id: Any = pipeline.UNCHECKED,
+        source_meta: dict[str, Any] | None = None,
     ) -> IngestJob:
         """Re-ingest ``table_name`` from its source file on the ingest worker.
 
@@ -215,6 +222,7 @@ class JobStore:
             kind=kind,
             schema=schema,
             origin=provenance.get("origin"),
+            source_meta=source_meta,
         )
         with self._lock:
             if any(j.table_name == table_name and j.status in (JOB_QUEUED, JOB_RUNNING)
@@ -241,7 +249,10 @@ class JobStore:
         self._executor.submit(self._run_rebuild, job)
         return job
 
-    def _advance(self, job: IngestJob, stage_key: str, kind: str | None = None) -> None:
+    def _advance(self, job: IngestJob, stage_key: str, kind: str | None = None,
+                 detail: str | None = None, fraction: float | None = None) -> None:
+        """Move the job to ``stage_key``. ``detail`` and ``fraction`` (where in the stage) are
+        accepted from every caller; what the job shows of them is the telemetry's to add."""
         if kind:
             job.kind = kind
         completed = 0.0
@@ -279,7 +290,8 @@ class JobStore:
                     # before it was staged; ingest-local checks in its route.
                     check_space=False,
                     created_at=job.started_at.replace(tzinfo=None),
-                    progress=lambda stage, kind: self._advance(job, stage, kind),
+                    progress=lambda stage, kind, detail=None, fraction=None: self._advance(
+                        job, stage, kind, detail, fraction),
                     force_reingest=job.force_reingest,
                     provenance=self._provenance(job, staged),
                 )
@@ -383,7 +395,8 @@ class JobStore:
                         con, self._db.settings, name, staged.path,
                         source_name=staged.original_name, provenance=provenance,
                         job_id=job.job_id, expected_job_id=expected_job_id,
-                        progress=lambda stage, kind: self._advance(job, stage, kind),
+                        progress=lambda stage, kind, detail=None, fraction=None: self._advance(
+                            job, stage, kind, detail, fraction),
                     )
                 else:
                     pipeline.ensure_unchanged_since(
@@ -397,7 +410,8 @@ class JobStore:
                         display_name=display_name,
                         check_space=False,
                         created_at=job.started_at.replace(tzinfo=None),
-                        progress=lambda stage, kind: self._advance(job, stage, kind),
+                        progress=lambda stage, kind, detail=None, fraction=None: self._advance(
+                            job, stage, kind, detail, fraction),
                         force_reingest=True,
                         provenance={**provenance, "job_id": job.job_id},
                     )
@@ -435,7 +449,8 @@ class JobStore:
             with self._db.write_lock() as con:
                 result = pipeline.rebuild_atomic(
                     con, self._db.settings, name,
-                    progress=lambda stage, kind: self._advance(job, stage, kind),
+                    progress=lambda stage, kind, detail=None, fraction=None: self._advance(
+                        job, stage, kind, detail, fraction),
                 )
             from ..query import cache as cache_mod
 
