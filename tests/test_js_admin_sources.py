@@ -256,7 +256,9 @@ def test_the_recording_reads_into_one_row_per_experiment(out):
     for _table, _name, state, badge, actions in out["recorded"]:
         assert state in ("unchanged", "touched", "changed", "missing", "untracked")
         assert badge["kind"] in ("changed", "failed", "busy", "current", "muted")
-        assert set(actions) == {"reingest", "retry"}
+        # ``rebuild`` joined with archive references (Wave 3): its reason says when a broken
+        # reference blocks it.
+        assert set(actions) == {"reingest", "retry", "rebuild"}
 
 
 def test_a_missing_or_empty_payload_gives_no_rows(out):
