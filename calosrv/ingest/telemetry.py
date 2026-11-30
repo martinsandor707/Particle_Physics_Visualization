@@ -433,6 +433,15 @@ class _WorkerHandler(logging.Handler):
 # ------------------------------------------------------------- the telemetry --
 
 
+def _placement_text(referenced: Any) -> str:
+    """How the archive holds the source, as the header's source line says it (unknown: nothing)."""
+    if referenced is True:
+        return "; read in place, not copied"
+    if referenced is False:
+        return "; copied into the archive"
+    return ""
+
+
 class JobTelemetry:
     """The log of one job, around the worker's run of it.
 
@@ -755,7 +764,8 @@ class JobTelemetry:
             f"Submitted {_iso(getattr(job, 'submitted_at', None))}, started {_iso(self.started_at)}",
             f"Source: {src.get('path') or src.get('name')} ({src.get('kind') or 'unknown kind'}, "
             f"{human_bytes(src.get('bytes'))}, {src.get('parts') or 'unknown'} part(s); "
-            f"origin {src.get('origin') or 'not recorded'})",
+            f"origin {src.get('origin') or 'not recorded'}"
+            + _placement_text(src.get("referenced")) + ")",
             f"Schema: {_schema_text(schema) if schema else 'recognised during validation'}",
             f"DuckDB memory limit: {st.get('memory_gb')} GB ({st.get('memory_source')}); "
             f"container memory: {f'{container:g} GiB' if container is not None else 'no limit found'}",
@@ -850,7 +860,9 @@ class JobTelemetry:
             f"Kind: {doc.get('kind') or 'unknown'}; schema: {_schema_text(doc.get('schema'))}",
             f"Hits: {_count(res.get('n_hits'))}; events: {_count(res.get('n_events'))}",
             f"Archive: {_count(archive.get('parts'))} part(s), {_count(archive.get('rows'))} rows, "
-            f"{human_bytes(archive.get('bytes'))}",
+            f"{human_bytes(archive.get('bytes'))}"
+            + (" (the source is read in place; the archive keeps no copy)"
+               if self.source.get("referenced") is True else ""),
             f"DuckDB file: {human_bytes(res.get('db_file_bytes'))}; "
             f"WAL: {human_bytes(res.get('wal_bytes'))}",
             f"Peaks during the job: RSS {human_bytes(self.peak_rss_bytes)}, spill "

@@ -471,3 +471,12 @@ def test_details_are_rate_limited_within_a_stage_and_the_last_is_kept(unit_setti
     assert "lattice: first detail of a new stage" in text
     assert next(s for s in doc["stages"] if s["key"] == "archive")["detail"] == "row group 50 of 50"
     assert doc["status"] == "done" and doc["error"] is None
+
+
+def test_the_log_says_whether_the_source_is_read_in_place():
+    """The header's source line names the archive's placement when the submitter knew it."""
+    from calosrv.ingest import telemetry as telemetry_mod
+
+    assert telemetry_mod._placement_text(True) == "; read in place, not copied"
+    assert telemetry_mod._placement_text(False) == "; copied into the archive"
+    assert telemetry_mod._placement_text(None) == ""
