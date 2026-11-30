@@ -521,7 +521,7 @@ class VoxelResponse:
         def fits(c: int) -> bool:
             if c not in measured:
                 body = self.build(c, taken + [self.step_sentence(cap_now, c, size, limit)])
-                measured[c] = density.wire_size(body) < limit
+                measured[c] = density.budget_size(body) < limit
             return measured[c]
 
         guess = self.priced_cap(cap_now, size, limit)

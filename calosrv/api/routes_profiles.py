@@ -81,7 +81,7 @@ def get_profiles(
     # dataset-wide window, so there is nothing to coarsen: about 15 KB on
     # every selection. Measured as served all the same, and said if it misses.
     payload = respond([])
-    size = density.wire_size(payload)
+    size = density.budget_size(payload)
     if size >= density.RESPONSE_LIMIT:
         payload = respond([f"The profile response measured {size:,} bytes against the "
                            f"{density.RESPONSE_LIMIT:,}-byte contract and is served as it is."])

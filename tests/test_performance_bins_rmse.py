@@ -45,7 +45,7 @@ def test_from_twenty_the_interval_is_the_seeded_bootstrap_and_does_not_depend_on
     seed = [42, 1, 0, 7, 0]
     est = rmse.rmse_estimate(r, seed=seed)
     rng = np.random.default_rng(np.random.SeedSequence(seed))
-    means = (r ** 2)[rng.integers(0, r.size, size=(2000, r.size))].mean(axis=1)
+    means = np.sort(r ** 2)[rng.integers(0, r.size, size=(2000, r.size))].mean(axis=1)
     lo, hi = np.quantile(np.sqrt(means), [0.025, 0.975])
     assert (est.interval.lo, est.interval.hi) == pytest.approx((lo, hi))
     assert est.interval.method == metrics.METHOD_BOOTSTRAP and "42/1/0/7/0" in est.interval.label
@@ -123,3 +123,32 @@ def test_map_groups_keeps_task_order_and_never_exceeds_its_bound(monkeypatch):
     assert pb.map_groups(lambda i: i, tasks, workers=1) == list(range(50))
     # One pool per call, bounded by the workers and by the tasks; none for one worker.
     assert made == [6, 2]
+
+
+@pytest.mark.parametrize("n", [3, 19, 20, 57, 400])
+def test_the_estimate_does_not_depend_on_the_order_the_residuals_arrive_in(n):
+    """Two ingests of one file fetch the same residuals in two storage orders (C2).
+
+    The bootstrap resamples by position, so the order must not reach it: value,
+    interval and its label are identical for every permutation, down to the
+    last bit, for the χ² interval (N < 20) and the bootstrap (N >= 20) alike.
+    """
+    r = np.random.default_rng(n).standard_t(3, n) * 0.4
+    reference = rmse.rmse_estimate(r, seed=(7, 3, 5))
+    for k in range(3):
+        shuffled = np.random.default_rng(100 + k).permutation(r)
+        est = rmse.rmse_estimate(shuffled, seed=(7, 3, 5))
+        assert est.value == reference.value and est.se == reference.se
+        assert est.interval.lo == reference.interval.lo and est.interval.hi == reference.interval.hi
+        assert est.interval.method == reference.interval.method
+    if n >= 20:
+        a = rmse.bootstrap_interval(r, seed=11)
+        b = rmse.bootstrap_interval(r[::-1].copy(), seed=11)
+        assert (a.lo, a.hi) == (b.lo, b.hi)
+
+
+def test_non_finite_residuals_are_dropped_before_the_order_is_fixed():
+    r = np.random.default_rng(5).normal(0.0, 1.0, 60)
+    with_nan = np.concatenate([r[:20], [np.nan, np.inf], r[20:]])
+    a, b = rmse.rmse_estimate(r), rmse.rmse_estimate(with_nan)
+    assert (a.value, a.interval.lo, a.interval.hi) == (b.value, b.interval.lo, b.interval.hi)

@@ -128,7 +128,7 @@ def get_prediction_density(
     # dataset-wide range, and says so; a body still over the contract at the
     # coarsest step is served as it is, with that said too.
     body = respond(bins, [])
-    first = size = density.wire_size(body)
+    first = size = density.budget_size(body)
     granted = bins
     disclosed: list[str] = []
     while size >= density.RESPONSE_LIMIT:
@@ -142,7 +142,7 @@ def get_prediction_density(
             f"{bins}); the axis range and every count are unchanged in meaning."
         ]
         body = respond(granted, disclosed)
-        size = density.wire_size(body)
+        size = density.budget_size(body)
     if size >= density.RESPONSE_LIMIT:
         disclosed.append(
             f"Served as it is: {size:,} bytes against the {density.RESPONSE_LIMIT:,}-byte "

@@ -723,7 +723,7 @@ def serve_within_budget(assemble, render, rendered: dict[str, Any], display: str
     cached bundle at a guard state.
     """
     body = assemble(rendered, [])
-    size = density.wire_size(body)
+    size = density.budget_size(body)
     if size < density.RESPONSE_LIMIT:
         return body
 
@@ -731,7 +731,7 @@ def serve_within_budget(assemble, render, rendered: dict[str, Any], display: str
     # the same guard state again, and keep every later candidate trimmed.
     trimmed = layer_profile.trim_body(body)
     if trimmed:
-        size = density.wire_size(body)
+        size = density.budget_size(body)
         if size < density.RESPONSE_LIMIT:
             return body
 
@@ -742,7 +742,7 @@ def serve_within_budget(assemble, render, rendered: dict[str, Any], display: str
             layer_profile.trim_body(built, coarsened=coarsened)
         return built
 
-    bare = density.wire_size({**body, "panels": {}})
+    bare = density.budget_size({**body, "panels": {}})
     measured = (
         f"The whole response measured {size:,} bytes against the "
         f"{density.RESPONSE_LIMIT:,}-byte contract, {bare:,} of them the envelope around the panels"
@@ -794,7 +794,7 @@ def serve_within_budget(assemble, render, rendered: dict[str, Any], display: str
             )
         rendered["notices"] = [*notes, *rendered["notices"]]
         body = build(rendered, [], coarsened=True)
-        whole = density.wire_size(body)
+        whole = density.budget_size(body)
         if whole < density.RESPONSE_LIMIT:
             return body
     if rendered["guard"]["next"] is None:

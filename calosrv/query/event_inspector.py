@@ -1103,14 +1103,14 @@ def inspect(
             # Keep the blocks trimmed, and say whether the grids moved too.
             planes, _ = layer_profile.trim_layer_planes(full_planes, coarsened=pitch > start_pitch)
         body = measured(pitch, notes)
-        size = density.wire_size(body)
+        size = density.budget_size(body)
         if size >= limit and not trimmed:
             # The layer blocks yield before the grids (brief §9.1): trim them
             # and measure the same pitch again before coarsening.
             planes, trimmed = layer_profile.trim_layer_planes(full_planes)
             if trimmed:
                 body = measured(pitch, notes)
-                size = density.wire_size(body)
+                size = density.budget_size(body)
         if size < limit or pitch >= MAX_PITCH_MM:
             break
         notes.append(f"Grids coarsened from {pitch:.0f} mm to {2 * pitch:.0f} mm to keep the response under the "

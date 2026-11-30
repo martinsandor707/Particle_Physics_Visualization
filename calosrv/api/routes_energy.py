@@ -72,7 +72,7 @@ def within_budget(respond: Responder, remedy: str = REMEDY_D) -> dict:
        ``remedy`` says what would bring it under.
     """
     body = respond(histogram.CURVE_POINTS, None, [])
-    first = size = density.wire_size(body)
+    first = size = density.budget_size(body)
     points = histogram.CURVE_POINTS
     notes: list[str] = []
     for step in CURVE_POINT_STEPS:
@@ -86,7 +86,7 @@ def within_budget(respond: Responder, remedy: str = REMEDY_D) -> dict:
             "Gaussian."
         ]
         body = respond(points, None, notes)
-        size = density.wire_size(body)
+        size = density.budget_size(body)
     if size < density.RESPONSE_LIMIT:
         return body
 
@@ -102,7 +102,7 @@ def within_budget(respond: Responder, remedy: str = REMEDY_D) -> dict:
             f"{density.RESPONSE_LIMIT:,}-byte contract; every histogram keeps its range, "
             "and the fitted numbers do not depend on the bins."
         )])
-        size = density.wire_size(body)
+        size = density.budget_size(body)
     if size >= density.RESPONSE_LIMIT:
         warnings = body["meta"]["warnings"]
         # The sentence quotes the size of the body that carries it; its own

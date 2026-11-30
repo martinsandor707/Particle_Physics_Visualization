@@ -83,7 +83,7 @@ def get_correlations(
     # Seven variables make 49 cells whatever the selection, about 13 KB; measured
     # anyway, as served, so a future addition cannot pass the contract silently.
     payload = respond([])
-    size = density.wire_size(payload)
+    size = density.budget_size(payload)
     if size >= density.RESPONSE_LIMIT:
         payload = respond([f"The correlation response measured {size:,} bytes against the "
                            f"{density.RESPONSE_LIMIT:,}-byte contract and is served as it is."])

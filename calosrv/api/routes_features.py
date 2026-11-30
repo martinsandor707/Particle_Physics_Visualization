@@ -105,12 +105,19 @@ def _serve(build: Callable[[int], dict[str, Any]], levels: int) -> dict[str, Any
     Each level is a stated reduction the builder notes in the body itself; if
     even the last does not fit, the response says so rather than failing.
     ``meta.budget.bytes`` is the size of the body returned, warning included.
+    Whether a level fits is decided on :func:`density.budget_size` (timings at
+    their widest, the stamp's ``bytes`` at the limit's width), so two runs of
+    one request pick one level; the stamp itself quotes the exact size served.
     """
     body: dict[str, Any] = {}
     level = 0
     for level in range(levels):
         body = build(level)
-        if _stamp(body, level) < density.RESPONSE_LIMIT:
+        body["meta"]["budget"] = {"bytes": density.RESPONSE_LIMIT, "limit": density.RESPONSE_LIMIT,
+                                  "level": level}
+        fits = density.budget_size(body) < density.RESPONSE_LIMIT
+        _stamp(body, level)
+        if fits:
             return body
     body["meta"]["warnings"].append(
         f"The response is still over the {density.RESPONSE_LIMIT:,}-byte budget after every "

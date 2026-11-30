@@ -80,7 +80,7 @@ def _guarded(prepared: Prepared, make_meta: Callable[[list[str]], ApiMeta],
                 f"need not nest; every count conserved) to keep the response under {limit:,} "
                 "bytes.")
         payload = envelope(make_meta(warnings), **prepared.render(coarsen), **extra)
-        size = density.wire_size(payload)
+        size = density.budget_size(payload)
         if size < limit:
             return payload
     payload["meta"]["warnings"].append(

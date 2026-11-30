@@ -116,7 +116,7 @@ def get_statistics(
     # At most five rows of sixteen numbers, four splits and a dozen sentences, about
     # 6 KB whatever the selection. Measured as served all the same, and said if it misses.
     payload = respond([])
-    size = density.wire_size(payload)
+    size = density.budget_size(payload)
     if size >= density.RESPONSE_LIMIT:
         payload = respond([f"The statistics response measured {size:,} bytes against the "
                            f"{density.RESPONSE_LIMIT:,}-byte contract and is served as it is."])
