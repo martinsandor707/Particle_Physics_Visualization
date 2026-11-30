@@ -963,6 +963,8 @@ REGISTRY_SCHEMA: tuple[tuple[str, str], ...] = (
     ("capabilities", "VARCHAR"),      # JSON: what ingest measured that the API advertises
     # --- appended for source tracking ---------------------------------------
     ("source_info", "VARCHAR"),       # JSON: the file the current data came from, as it was then
+    # --- appended for the hash preview sample (10x round, C3) ---------------
+    ("sample_fraction", "DOUBLE"),    # the share of proj_ kept in proj_<name>_s10; NULL = legacy 10%
 )
 
 REGISTRY_COLUMNS: tuple[str, ...] = tuple(name for name, _ in REGISTRY_SCHEMA)

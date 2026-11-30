@@ -29,6 +29,7 @@ than silently smaller.
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import dataclass, asdict
 from typing import Any
 
@@ -357,28 +358,191 @@ def measure_color_anchors(
     return cell_max, cell_p999
 
 
+# ------------------------------------------------------ the preview sample --
+
+#: The largest share of a projection the drag preview keeps. Up to
+#: ``cap / PREVIEW_MAX_FRACTION`` hits (100 M at the default cap) the sample is
+#: today's 10%; above that it holds about ``cap`` rows, so a drag costs the same
+#: at any dataset size.
+PREVIEW_MAX_FRACTION = 0.10
+
+#: The hash's seed, mixed into the first word. Fixed, so two ingests of the same
+#: data keep the same hits.
+PREVIEW_HASH_SEED = 42
+
+_TWO_32 = 1 << 32
+_MASK_32 = _TWO_32 - 1
+_MASK_16 = 0xFFFF
+_FMIX_C1 = 0x85EBCA6B
+_FMIX_C2 = 0xC2B2AE35
+
+#: The column the staged hash is carried in while the sample is filtered; it is
+#: excluded again, so the sample keeps the projection's columns in their order.
+_HASH_COLUMN = "_preview_h"
+
+
+def preview_fraction(n_hits: int, cap: int) -> float:
+    """The share of ``n_hits`` projected hits the preview sample keeps.
+
+    ``min(0.10, cap / n_hits)``: every table up to ``cap / 0.10`` hits keeps
+    the historical 10%, and a larger one keeps about ``cap`` rows. An empty
+    table keeps the 10% nominally, so its record never carries a fraction that
+    divides by zero.
+    """
+    if n_hits <= 0:
+        return PREVIEW_MAX_FRACTION
+    return min(PREVIEW_MAX_FRACTION, max(1, int(cap)) / float(n_hits))
+
+
+def preview_threshold(fraction: float) -> int:
+    """The 32-bit cut a hash must fall below: ``floor(fraction * 2**32)``.
+
+    The realised inclusion probability is ``threshold / 2**32``, which differs
+    from ``fraction`` by less than 2**-32. The registry stores the nominal
+    fraction, so a 10% sample still reads exactly 10%; the difference is nine
+    orders of magnitude below any figure the preview quotes.
+    """
+    return int(math.floor(min(max(fraction, 0.0), 1.0) * _TWO_32))
+
+
+def _fmix32(h: int) -> int:
+    h ^= h >> 16
+    h = (h * _FMIX_C1) % _TWO_32
+    h ^= h >> 13
+    h = (h * _FMIX_C2) % _TWO_32
+    h ^= h >> 16
+    return h
+
+
+def _words(event_number: int, ix: int, iy: int, iz: int, org: int) -> tuple[int, int, int]:
+    w0 = (int(event_number) + (1 << 31)) % _TWO_32
+    w1 = (int(ix) & _MASK_16) | ((int(iy) & _MASK_16) << 16)
+    w2 = (int(iz) & _MASK_16) | ((int(org) & _MASK_16) << 16)
+    return w0, w1, w2
+
+
+def preview_hash(event_number: int, ix: int, iy: int, iz: int, org: int) -> int:
+    """The pure-Python twin of :func:`preview_hash_sql`, for known-answer tests."""
+    w0, w1, w2 = _words(event_number, ix, iy, iz, org)
+    h = _fmix32(w0 ^ PREVIEW_HASH_SEED)
+    h = _fmix32(h ^ w1)
+    return _fmix32(h ^ w2)
+
+
+def _word_sql(alias: str) -> tuple[str, str, str]:
+    """The three 32-bit key words as UBIGINT SQL, read from a projection row."""
+    a = f"{alias}." if alias else ""
+    w0 = (f"CAST((CAST({a}event_number AS BIGINT) + {1 << 31}) % {_TWO_32} AS UBIGINT)")
+    w1 = (f"((CAST({a}ix AS UBIGINT) & {_MASK_16}) | "
+          f"((CAST({a}iy AS UBIGINT) & {_MASK_16}) << 16))")
+    w2 = (f"((CAST({a}iz AS UBIGINT) & {_MASK_16}) | "
+          f"((CAST({a}org AS UBIGINT) & {_MASK_16}) << 16))")
+    return w0, w1, w2
+
+
+#: fmix32 as five steps, each a function of the previous value ``{h}``.
+_FMIX_STEPS = (
+    "xor({h}, {h} >> 16)",
+    f"(({{h}}) * {_FMIX_C1}) % {_TWO_32}",
+    "xor({h}, {h} >> 13)",
+    f"(({{h}}) * {_FMIX_C2}) % {_TWO_32}",
+    "xor({h}, {h} >> 16)",
+)
+
+
+def _hash_steps(alias: str = "") -> list[str]:
+    """Every step of the hash in order, each a function of the previous ``{h}``.
+
+    The first step reads the key; the others read only ``{h}``. Both SQL forms
+    below are built from this one list, so they cannot drift apart.
+    """
+    w0, w1, w2 = _word_sql(alias)
+    steps = [f"xor({w0}, CAST({PREVIEW_HASH_SEED} AS UBIGINT))", *_FMIX_STEPS,
+             f"xor({{h}}, {w1})", *_FMIX_STEPS,
+             f"xor({{h}}, {w2})", *_FMIX_STEPS]
+    return steps
+
+
+def preview_hash_sql(alias: str = "") -> str:
+    """The preview hash as one UBIGINT SQL expression over ``event_number, ix, iy, iz, org``.
+
+    It is order-independent by construction: a row's fate depends on its own
+    key alone, never on its position in a scan, so two ingests of the same data
+    (in any row order, under ``preserve_insertion_order = false``) keep the
+    same hits, which ``USING SAMPLE ... (bernoulli, 42)`` did not. The key is
+    the hit's event and lattice cell and its shower, which identify it and are
+    identical across re-ingests; ``proj_`` carries no ``cellID``.
+
+    The arithmetic is murmur3's ``fmix32`` chained over three 32-bit words,
+    written for DuckDB's checked ``UBIGINT``: an overflow there is an error,
+    not a wrap. So each word is masked to 32 bits (the 16-bit fields with
+    ``& 0xFFFF``, the event number shifted by 2**31 out of INT32's sign), and
+    every product is reduced ``% 2**32``, which keeps the value entering the
+    next multiply below 2**32 and every product below 2**64. No signed
+    arithmetic and no DuckDB ``hash()``, whose values may change between
+    versions.
+
+    The expression repeats its argument at every xor-shift (512 copies of the
+    first word): DuckDB evaluates a repeated subexpression once in a SELECT
+    list, but **not in a WHERE clause**, where the same expression measured
+    80× slower (25 s against 0.3 s for 20 M rows). Filter through
+    :func:`preview_hash_relation`, which stages the steps.
+    """
+    expr = ""
+    for index, step in enumerate(_hash_steps(alias)):
+        expr = step if index == 0 else step.format(h=f"({expr})")
+    return expr
+
+
+def preview_hash_relation(source: str) -> str:
+    """``source``'s rows with their preview hash in :data:`_HASH_COLUMN`, one subquery per step.
+
+    Each step reads the previous step's column, so no expression repeats and a
+    filter on the result is pushed down by at most one step (0.21 s for 20 M
+    rows, as fast as the hash in a SELECT list).
+    """
+    h = _HASH_COLUMN
+    steps = _hash_steps()
+    relation = f"(SELECT *, {steps[0]} AS {h} FROM {source})"
+    for step in steps[1:]:
+        relation = f"(SELECT * EXCLUDE ({h}), {step.format(h=h)} AS {h} FROM {relation})"
+    return relation
+
+
 def build_sample(
-    con: duckdb.DuckDBPyConnection, name: str, percent: float = 10.0
-) -> int:
-    """Build the Bernoulli-sampled companion used for drag preview.
+    con: duckdb.DuckDBPyConnection, name: str, cap_rows: int, n_hits: int
+) -> tuple[int, float]:
+    """Build the drag preview's companion table, ``proj_<name>_s10``; return (rows, fraction).
 
-    Every aggregate the projection endpoint computes is a sum, and a Bernoulli
-    sample is an unbiased estimator of a sum up to a known scale factor, so the
-    preview is a genuine statistical estimate rather than a crop. The relative
-    error on a cell holding ``k`` hits is about ``1/sqrt(0.1 * k)``, which is a
-    fraction of a percent in the bright cells that carry the structure and
-    invisible against 8-bit quantisation elsewhere.
+    Every aggregate the projection endpoint computes is a sum, and a sample in
+    which each hit is kept independently with probability ``p`` estimates a
+    sum without bias once scaled by ``1/p``, so the preview is a genuine
+    statistical estimate rather than a crop. The relative error on a cell
+    holding ``k`` hits is about ``1/sqrt(p * k)``.
 
-    A fixed seed makes the preview reproducible, so the image does not flicker
-    between two runs of the same query.
+    A hit is kept when its :func:`preview_hash_sql` falls below
+    ``floor(p * 2**32)``, with ``p = preview_fraction(n_hits, cap_rows)``. The
+    hash makes the sample a fixed function of the data, identical across
+    ingests and row orders, and the cap bounds its size: about ``cap_rows``
+    rows above ``cap_rows / 0.10`` hits, today's 10% below. ``p`` is at most
+    0.10, so every hit experiment still gets a sample, under its historical
+    name ``_s10``. Hits sharing one key (none is expected: one cell per
+    lattice position per shower) are kept or dropped together, which leaves
+    each hit's inclusion probability, and so the scaled sums, unbiased.
+
+    ``fraction`` is returned for the registry, from which the readers take
+    their ``1/p``.
     """
     source = naming.proj_table(name)
     target = naming.proj_table(name, sampled=True)
+    fraction = preview_fraction(n_hits, cap_rows)
+    threshold = preview_threshold(fraction)
     con.execute(drop_table(target))
     con.execute(
-        f"CREATE TABLE {quote(target)} AS SELECT * FROM {quote(source)} "
-        f"USING SAMPLE {percent} PERCENT (bernoulli, 42)"
+        f"CREATE TABLE {quote(target)} AS SELECT * EXCLUDE ({_HASH_COLUMN}) "
+        f"FROM {preview_hash_relation(quote(source))} WHERE {_HASH_COLUMN} < {threshold}"
     )
     rows = int(con.execute(f"SELECT count(*) FROM {quote(target)}").fetchone()[0])
-    log.info("%s holds %s rows (%.0f%% sample)", target, f"{rows:,}", percent)
-    return rows
+    log.info("%s holds %s rows (hash sample, p = %.6g of %s hits, cap %s)",
+             target, f"{rows:,}", fraction, f"{n_hits:,}", f"{cap_rows:,}")
+    return rows, fraction

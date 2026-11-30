@@ -61,7 +61,13 @@ def list_experiments(
             "threads": settings.threads,
             "cpu_cores": settings.cpu_cores,
             "debounce_ms": settings.debounce_ms,
+            # The legacy preview share: what a sample built before the hash
+            # sample holds. A newer experiment's share is its own,
+            # min(10%, preview_cap_rows / n_hits), and a preview payload
+            # carries it in meta.sample_percent.
             "sample_percent": settings.sample_percent,
+            # The drag preview's fixed-size sample, in hits.
+            "preview_cap_rows": settings.preview_cap_rows,
             "large_upload_warn_bytes": settings.large_upload_warn_bytes,
             "cache": cache.info(),
             "canonical_cache": canonical_cache.info(),

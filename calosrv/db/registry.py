@@ -65,6 +65,10 @@ class ExperimentRecord:
     cell_e_p999: float | None = None
     overlaps: list[int] = field(default_factory=list)
     has_sample: bool = False
+    #: The share of the projection kept in the preview sample
+    #: (``derive_proj.preview_fraction``). None for a row written before the
+    #: hash sample, whose ``_s10`` is the legacy 10% Bernoulli sample.
+    sample_fraction: float | None = None
 
     schema_name: str | None = None
     schema_version: int | None = None
@@ -185,6 +189,7 @@ def _row_to_record(row: tuple) -> ExperimentRecord:
         cell_e_p999=data["cell_e_p999"],
         overlaps=[int(o) for o in (data["overlap_classes"] or [])],
         has_sample=bool(data["has_sample"]),
+        sample_fraction=float(data["sample_fraction"]) if data["sample_fraction"] is not None else None,
         schema_name=data["schema_name"],
         schema_version=int(data["schema_version"]) if data["schema_version"] is not None else None,
         archive_dir=data["archive_dir"],
@@ -286,6 +291,7 @@ def upsert(con: duckdb.DuckDBPyConnection, record: ExperimentRecord) -> None:
         "cell_e_p999": record.cell_e_p999,
         "overlap_classes": record.overlaps,
         "has_sample": record.has_sample,
+        "sample_fraction": record.sample_fraction,
         "schema_name": record.schema_name,
         "schema_version": record.schema_version,
         "archive_dir": record.archive_dir,

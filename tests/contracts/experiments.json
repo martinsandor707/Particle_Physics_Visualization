@@ -49,7 +49,8 @@
     "temp_cap_bytes",
     "threads",
     "cpu_cores",
-    "debounce_ms"
+    "debounce_ms",
+    "preview_cap_rows"
    ],
    "properties": {
     "duckdb_memory_gb": {
@@ -86,6 +87,10 @@
     "debounce_ms": {
      "type": "integer",
      "minimum": 0
+    },
+    "preview_cap_rows": {
+     "type": "integer",
+     "minimum": 1
     }
    }
   }

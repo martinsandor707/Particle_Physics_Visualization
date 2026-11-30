@@ -180,11 +180,20 @@ def _layers_and_profiles(ctx: DeriveContext, pitch: float, footprint) -> dict[st
     return profiles
 
 
-def _sample(ctx: DeriveContext) -> int:
+def _sample(ctx: DeriveContext, n_hits: int) -> int:
+    """Build the preview sample of ``n_hits`` projected hits; record the share it keeps.
+
+    The fraction goes on the record, because the readers scale the preview by
+    the experiment's own ``1/p`` (``query/sampling.decide``). Without a sample
+    there is no fraction, so a stale one never outlives the table it described.
+    """
+    ctx.record.sample_fraction = None
     if not ctx.build_sample:
         return 0
     ctx.stage("sample")
-    rows = derive_proj.build_sample(ctx.con, ctx.name, ctx.settings.sample_percent)
+    rows, fraction = derive_proj.build_sample(ctx.con, ctx.name, ctx.settings.preview_cap_rows,
+                                              n_hits)
+    ctx.record.sample_fraction = fraction if rows > 0 else None
     ctx.watch.mark("sample")
     return rows
 
@@ -313,7 +322,7 @@ def _derive_two_shower(ctx: DeriveContext) -> IngestResult:
     ctx.watch.mark("events")
 
     profiles = _layers_and_profiles(ctx, pitch, footprint)
-    sample_rows = _sample(ctx)
+    sample_rows = _sample(ctx, sanitation.kept_rows)
 
     ctx.stage("verify")
     verification = verify_mod.verify(
@@ -370,7 +379,7 @@ def derive_single_hits(ctx: DeriveContext) -> IngestResult:
     ctx.watch.mark("events")
 
     profiles = _layers_and_profiles(ctx, pitch, footprint)
-    sample_rows = _sample(ctx)
+    sample_rows = _sample(ctx, sanitation.kept_rows)
 
     ctx.stage("verify")
     verification = verify_single.verify_single(
@@ -431,6 +440,7 @@ def derive_single_events(ctx: DeriveContext) -> IngestResult:
     record.lattice = None
     record.frame_bounds = None
     record.has_sample = False
+    record.sample_fraction = None
     record.cell_e_max = record.cell_e_p999 = None
     record.n_cells = record.n_split_cells = record.n_ab_rows = 0
     record.capabilities = {
