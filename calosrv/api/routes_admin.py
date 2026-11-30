@@ -23,12 +23,12 @@ from typing import Any
 from fastapi import APIRouter, Body, Request
 
 from ..admin.store import DefaultsStore
-from ..db import archive, naming, registry
+from ..db import archive, naming, registry, schemas
 from ..errors import (
     CapabilityError, ConflictError, IngestError, InsufficientStorageError, UnknownTableError,
     ValidationError,
 )
-from ..ingest import autoingest, formats, source_state, stream
+from ..ingest import autoingest, formats, pipeline, source_state, stream
 from ..ingest import jobs as jobs_mod
 from ..ingest.stream import StagedFile
 from ..modelruns import jobs as modelruns_jobs
@@ -148,9 +148,16 @@ def _manifest(settings, name: str):
         return None
 
 
+def _parts(manifest) -> tuple[int, int]:
+    """``(parts, sources)`` of a committed manifest: a dataset folder's parts are one source."""
+    if manifest is None:
+        return 0, 0
+    return len(manifest.parts), manifest.source_count()
+
+
 def _experiment_view(record, settings, store, active: set[str]) -> dict[str, Any]:
     manifest = _manifest(settings, record.table_name)
-    parts = len(manifest.parts) if manifest is not None else 0
+    parts, sources = _parts(manifest)
     source = source_state.inspect(record, settings, manifest=manifest)
     busy = record.table_name in active
     return {
@@ -161,8 +168,10 @@ def _experiment_view(record, settings, store, active: set[str]) -> dict[str, Any
         "error": record.error,
         "source_changed": source.state == source_state.CHANGED,
         "archive_parts": parts,
+        # ``source.dataset``: a dataset folder's parts, size and completeness (null for a file).
         "source": source.as_dict(),
-        "actions": source_state.actions(record, source, settings, parts=parts, job_active=busy),
+        "actions": source_state.actions(record, source, settings, parts=parts, job_active=busy,
+                                        sources=sources),
         "job": _job_view(store.latest_for(record.table_name)),
     }
 
@@ -219,7 +228,14 @@ def reingest(
     ingested again. Everything that can be refused is refused here, before a job
     is queued: the action unavailable (422, with ``reason``), a job active, the
     experiment still ingesting or a re-ingest of it half-finished (409), a file
-    that is not an accepted schema, or not the experiment's (400), too little disk for both copies (507).
+    that is not an accepted schema, or not a layout the experiment can take (400),
+    too little disk for both copies (507).
+
+    The source may be a dataset folder: its every listed part replaces the
+    experiment's parts, and a drop-folder file replaced by a dataset folder of
+    its name is re-ingested from the folder, which becomes the recorded source.
+    A two-shower experiment may change layout (``hits_all_models`` v1 to v2, or
+    back); another kind keeps its schema.
     """
     force = (body or {}).get("force", False)
     if not isinstance(force, bool):
@@ -243,13 +259,13 @@ def reingest(
     if action == source_state.ACTION_REINGEST:
         archive.refuse_if_half_finished(settings, name)
     manifest = _manifest(settings, name)
-    parts = len(manifest.parts) if manifest is not None else 0
+    parts, sources = _parts(manifest)
     source = source_state.inspect(record, settings, manifest=manifest)
     if action == source_state.ACTION_RETRY:
         reason = source_state.retry_reason(record, source, settings, job_active=False)
     else:
         reason = source_state.reingest_reason(record, source, settings, parts=parts,
-                                              job_active=False, force=force)
+                                              job_active=False, force=force, sources=sources)
     if reason is not None:
         reason = typographic(reason)
         label = "Retry ingest" if action == source_state.ACTION_RETRY else "Re-ingest"
@@ -262,19 +278,13 @@ def reingest(
     # Pre-flight, synchronously, so a refusal is an answer and not a failed job.
     fmt = formats.detect_format(path)
     check = formats.validate(con, path, fmt)
+    source_name = check.dataset.label if check.dataset is not None else path.name
     if action == source_state.ACTION_REINGEST and manifest is not None:
         held = (manifest.schema_name, manifest.schema_version)
-        if held != (check.schema.name, check.schema.version):
-            held_schema = record.schema
-            held_label = held_schema.label if held_schema else f"{held[0]} v{held[1]}"
-            raise IngestError(
-                f"{path.name} is a {check.schema.label} file, but experiment {name!r} holds "
-                f"the {held_label} schema; a re-ingest keeps the schema. Replace it from Upload "
-                "dataset instead.",
-                table_name=name,
-                expected={"name": held[0], "version": held[1]},
-                found={"name": check.schema.name, "version": check.schema.version})
-    size = path.stat().st_size
+        if not pipeline.reingest_layout_allowed(schemas.get(*held), check.schema):
+            refusal = pipeline.layout_refusal(name, source_name, held, check.schema)
+            raise IngestError(refusal.detail, table_name=name, **refusal.extra)
+    size = formats.source_bytes(path, fmt, check)
     try:
         stream.check_free_space(settings.data_dir, size,
                                 formats.headroom_factor(settings, fmt, staged=False))
@@ -287,14 +297,16 @@ def reingest(
             "Upload dataset with Replace ticked: it deletes the old copy first.",
             **exc.extra) from exc
 
-    event_offset = int(manifest.parts[0].event_offset or 0) if parts == 1 else 0
-    provenance = source_state.origin_spec(settings, source.origin, path, path.name)
+    event_offset = (int(manifest.parts[0].event_offset or 0)
+                    if parts == 1 and fmt != formats.DATASET else 0)
+    provenance = source_state.origin_spec(settings, source.origin, path, source_name)
     job = store.submit_reingest(
-        name, StagedFile(path=path, original_name=path.name, size_bytes=size), action,
+        name, StagedFile(path=path, original_name=source_name, size_bytes=size), action,
         record.display_name, event_offset, provenance,
         kind=check.schema.kind, schema=check.schema.label,
         # What the row's source record says now; the worker refuses if it has changed by then.
         expected_job_id=(record.source_info or {}).get("job_id"),
+        source_meta=check.dataset.job_meta() if check.dataset is not None else None,
     )
     return {"action": action, "job": job.as_dict(), "poll": f"/api/upload/{job.job_id}"}
 

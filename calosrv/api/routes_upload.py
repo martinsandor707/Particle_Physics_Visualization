@@ -192,12 +192,14 @@ async def upload(
 
 @router.post(
     "/api/ingest-local", status_code=202,
-    summary="Ingest a CSV or Parquet file already present on the server, by path",
+    summary="Ingest a CSV or Parquet file, or a dataset folder, already present on the server, by path",
 )
 def ingest_local(
     request: Request,
     settings: SettingsDep,
-    path: str = Form(..., description="Path to a CSV or Parquet file inside the allowed root."),
+    path: str = Form(..., description=(
+        "Path to a CSV or Parquet file, or to a dataset folder (part-NNNNN.parquet files and "
+        "their _manifest.json), inside the allowed root.")),
     table_name: str = Form(...),
     mode: str = Form(UploadMode.CREATE_NEW.value),
     display_name: str = Form(""),
@@ -210,6 +212,10 @@ def ingest_local(
     CLI process cannot open the database while the server is running. Delegating
     to the server is what keeps the single-writer rule intact while still
     letting a multi-gigabyte dataset be read in place rather than uploaded.
+
+    A dataset folder is one source: every listed part is checked against its
+    footer here, before a job is queued, and the free-space check takes the
+    listed parts' total size. It is read in place and never deleted.
     """
     name = naming.validate_experiment_name(table_name)
     if mode not in (m.value for m in UploadMode):
@@ -221,12 +227,16 @@ def ingest_local(
     database = request.app.state.database
     _check_target(database, settings, name, mode, force_reingest)
     # The file is read in place, so no staging copy: the archive (about 0.12x a
-    # CSV, near 1x a Parquet file), the derived tables and DuckDB spill still
-    # need room.
+    # CSV, near 1x a Parquet file or a folder's parts), the derived tables and
+    # DuckDB spill still need room.
     fmt = formats.detect_format(source)
+    if fmt == formats.DATASET and event_offset:
+        raise ValidationError(
+            "A dataset folder keeps the event numbers its parts carry; event_offset must be 0.",
+            field="event_offset")
+    size = formats.source_bytes(source, fmt)
     check_free_space(
-        settings.data_dir, source.stat().st_size,
-        formats.headroom_factor(settings, fmt, staged=False),
+        settings.data_dir, size, formats.headroom_factor(settings, fmt, staged=False),
     )
     check = _check_source(database, settings, name, mode, source, fmt)
 
@@ -234,8 +244,8 @@ def ingest_local(
 
     staged = StagedFile(
         path=source,
-        original_name=source.name,
-        size_bytes=source.stat().st_size,
+        original_name=check.dataset.label if check.dataset is not None else source.name,
+        size_bytes=size,
     )
     store = jobs_mod.get_job_store(database)
     job = store.submit(
@@ -251,12 +261,16 @@ def ingest_local(
         kind=check.schema.kind,
         schema=check.schema.label,
         origin=source_state.ORIGIN_LOCAL,
+        source_meta=check.dataset.job_meta() if check.dataset is not None else None,
     )
     return {"job": job.as_dict(), "poll": f"/api/upload/{job.job_id}"}
 
 
-@router.get("/api/local-files", summary="CSV and Parquet files available for server-side ingest")
+@router.get("/api/local-files",
+            summary="CSV and Parquet files, and dataset folders, available for server-side ingest")
 def local_files(settings: SettingsDep):
+    """Each file is one entry; a dataset folder is one entry for all of its parts
+    (``format`` ``dataset``, ``relative`` ending in ``/``, ``parts``)."""
     root = settings.local_ingest_dir
     return {
         "root": str(root) if root else None,

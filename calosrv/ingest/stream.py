@@ -37,7 +37,16 @@ class StagedFile:
     size_bytes: int
 
     def unlink(self) -> None:
-        """Delete the staged file. Safe to call more than once."""
+        """Delete the staged file. Safe to call more than once.
+
+        Never a directory, whatever the caller asked: a dataset folder is read
+        in place and belongs to whoever put it there, so a folder reaching this
+        is logged and left alone.
+        """
+        if self.path.is_dir():
+            log.warning("Not deleting %s: it is a folder, and a dataset folder is never "
+                        "deleted by an ingest", self.path)
+            return
         try:
             self.path.unlink(missing_ok=True)
         except OSError as exc:  # pragma: no cover - best-effort cleanup

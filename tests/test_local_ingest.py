@@ -8,13 +8,16 @@ rather than being covered incidentally.
 from __future__ import annotations
 
 import os
+import shutil
 from pathlib import Path
 
 import pytest
 
 from calosrv.config import load_settings
 from calosrv.errors import IngestError, NotFoundError, ValidationError
-from calosrv.ingest import local
+from calosrv.ingest import dataset_folder, local
+
+from test_dataset_folder import copy_fixture
 
 
 @pytest.fixture
@@ -97,8 +100,29 @@ def test_a_parquet_file_resolves_and_is_listed_as_one(rooted):
 
 def test_directory_is_refused(rooted):
     settings, _, _ = rooted
-    with pytest.raises(ValidationError):
+    with pytest.raises(ValidationError, match="is a folder without _manifest.json"):
         local.resolve_local_path(settings, "nested")
+
+
+def test_a_dataset_folder_resolves_by_path_and_is_listed_once(rooted):
+    settings, root, _ = rooted
+    folder = copy_fixture(root / "packed" / "pion_10x")
+    shutil.copyfile(folder / "part-00000.parquet", folder / "part-00009.parquet")  # unlisted
+    assert local.resolve_local_path(settings, "packed/pion_10x") == folder
+    listed = local.list_local_files(settings)
+    inside = [e for e in listed if e["relative"].startswith("packed/pion_10x")]
+    total = dataset_folder.read(folder).total_bytes
+    assert len(inside) == 1, "a folder is one entry; its parts, listed or not, are not entries"
+    assert {k: inside[0][k] for k in ("path", "relative", "size_bytes", "format", "parts")} == {
+        "path": str(folder), "relative": "packed/pion_10x/", "size_bytes": total,
+        "format": "dataset", "parts": 2}
+    assert "problem" not in inside[0]
+    (folder / "part-00001.parquet").unlink()
+    (entry,) = [e for e in local.list_local_files(settings) if e["format"] == "dataset"]
+    assert entry["problem"] == "The dataset folder is incomplete: 1 of 2 parts present."
+    hidden = copy_fixture(root / ".cache" / "hidden_fold")
+    assert all(not e["relative"].startswith(".cache") for e in local.list_local_files(settings))
+    assert hidden.is_dir()
 
 
 def test_listing_hides_vendor_directories(rooted):

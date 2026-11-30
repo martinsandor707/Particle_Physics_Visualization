@@ -187,18 +187,23 @@ def check_rows(
 ) -> int:
     """Every data row of the source reached the archive; returns the archive's rows.
 
-    The part just written holds the source's rows, and the manifest agrees
-    with the parts actually on disk (an append adds one part to several).
+    The parts just written hold the source's rows, and the manifest agrees
+    with the parts actually on disk (an append adds one part to several). A
+    dataset folder's rows are its listed parts' footers summed, which the
+    check before the load matched to its manifest, part by part.
     """
     n_parquet = int(con.execute(f"SELECT count(*) FROM {archive_source}").fetchone()[0])
     result.values["archive_rows"] = n_parquet
-    expected = (formats.count_rows(con, source, source_format)
-                if source is not None and source.is_file() else None)
+    folder = source_format == formats.DATASET
+    readable = source is not None and (source.is_dir() if folder else source.is_file())
+    expected = formats.count_rows(con, source, source_format) if readable else None
     if n_parquet != archive_rows:
         result.fail("archive_row_count",
                     f"The archive manifest lists {archive_rows:,} rows but its parts hold {n_parquet:,}.")
     elif expected is not None and part_rows is not None and expected != part_rows:
         result.fail("archive_row_count",
+                    f"The dataset folder's parts hold {expected:,} data rows but their archive "
+                    f"parts hold {part_rows:,}." if folder else
                     f"The source file holds {expected:,} data rows but its archive part holds "
                     f"{part_rows:,}.")
     else:

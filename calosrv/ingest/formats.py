@@ -10,22 +10,32 @@ The format is decided by the file's content, not its name. A staged upload used
 to be renamed ``.csv`` whatever it was, a Parquet export may be misnamed, and a
 Parquet file still being copied has no footer yet: the magic bytes tell these
 apart where a suffix cannot.
+
+A third source is not a file: a *dataset folder* (``dataset_folder.py``), the
+parts ``tools/pack_hits.py`` writes and the ``_manifest.json`` that lists them.
+It is ``DATASET`` here, checked part by part against its manifest, and loaded
+part by part (``load.load_dataset``); every part is a Parquet file, so it needs
+the disk a Parquet file of its total size would. ``FORMATS`` stays the two
+formats an upload can carry: a folder is never uploaded.
 """
 
 from __future__ import annotations
 
 import os
+from collections.abc import Callable
 from pathlib import Path
 
 import duckdb
 
 from ..config import Settings
 from ..errors import IngestError
-from . import csv_spec, parquet_spec
+from . import csv_spec, dataset_folder, parquet_spec
 from .source_check import SourceCheck
 
 CSV = "csv"
 PARQUET = "parquet"
+#: A dataset folder: never an upload, so not in :data:`FORMATS`.
+DATASET = dataset_folder.FORMAT
 FORMATS = (CSV, PARQUET)
 
 #: The suffixes a source may carry, lower-case, and the format each implies. An
@@ -44,12 +54,20 @@ def format_of_name(name: str) -> str | None:
 
 
 def detect_format(path: Path) -> str:
-    """``csv`` or ``parquet``, from the file's first and last bytes.
+    """``csv`` or ``parquet``, from the file's first and last bytes; ``dataset`` for a folder.
 
     Raises ``IngestError`` for a compressed file, a truncated Parquet file (the
-    footer is written last, so a file still being copied has none) and a file
-    named ``.parquet`` that is not one.
+    footer is written last, so a file still being copied has none), a file
+    named ``.parquet`` that is not one, and a folder without ``_manifest.json``.
     """
+    if path.is_dir():
+        if dataset_folder.is_dataset_folder(path):
+            return DATASET
+        raise IngestError(
+            f"{path.name}/ is a folder without {dataset_folder.MANIFEST_NAME}. Only a dataset "
+            "folder written by tools/pack_hits.py (part-NNNNN.parquet files and the manifest "
+            "that lists them) is ingested as a folder."
+        )
     try:
         size = path.stat().st_size
         with path.open("rb") as handle:
@@ -80,16 +98,41 @@ def detect_format(path: Path) -> str:
     return CSV
 
 
-def validate(con: duckdb.DuckDBPyConnection, path: Path, fmt: str) -> SourceCheck:
-    """Recognise a source's input schema; raises ``IngestError`` if it fits none."""
+def validate(con: duckdb.DuckDBPyConnection, path: Path, fmt: str,
+             progress: Callable[[int, int], None] | None = None) -> SourceCheck:
+    """Recognise a source's input schema; raises ``IngestError`` if it fits none.
+
+    ``progress(k, n)`` is called before each part of a dataset folder is checked;
+    a file is one step and never calls it.
+    """
+    if fmt == DATASET:
+        return dataset_folder.validate(con, path, progress)
     if fmt == PARQUET:
         return parquet_spec.validate(con, path)
     return SourceCheck(format=CSV, schema=csv_spec.validate_header(path))
 
 
+def source_bytes(path: Path, fmt: str, check: SourceCheck | None = None) -> int:
+    """The source's size: a file's own, or a dataset folder's listed parts summed.
+
+    What the free-space check is sized by. A folder's size comes from its
+    checked manifest when ``check`` carries it, else from the manifest on disk.
+    """
+    if fmt == DATASET:
+        dataset = check.dataset if check is not None and check.dataset is not None \
+            else dataset_folder.read(path)
+        return int(dataset.total_bytes)
+    return path.stat().st_size
+
+
 def select_sql(path: Path, fmt: str, event_offset: int = 0,
                check: SourceCheck | None = None) -> str:
-    """The SELECT that reads every column of the source, typed as the archive stores it."""
+    """The SELECT that reads every column of the source, typed as the archive stores it.
+
+    One file at a time: a dataset folder's parts are each read as ``parquet``.
+    """
+    if fmt == DATASET:
+        raise ValueError("a dataset folder is read part by part, each as parquet")
     if fmt == PARQUET:
         return parquet_spec.select_sql(path, event_offset, check)
     return csv_spec.select_sql(path, event_offset,
@@ -97,7 +140,10 @@ def select_sql(path: Path, fmt: str, event_offset: int = 0,
 
 
 def count_rows(con: duckdb.DuckDBPyConnection, path: Path, fmt: str) -> int:
-    """Data rows in the source: a newline count for a CSV, the footer for Parquet."""
+    """Data rows in the source: a newline count for a CSV, the footer for Parquet, and
+    the listed parts' footers summed for a dataset folder."""
+    if fmt == DATASET:
+        return dataset_folder.count_rows(con, path)
     if fmt == PARQUET:
         return parquet_spec.count_rows(con, path)
     return csv_spec.count_data_rows(path)
@@ -109,8 +155,9 @@ def headroom_factor(settings: Settings, fmt: str, staged: bool) -> float:
     A CSV compresses about eightfold into the archive, so the derived data are
     a fraction of it. A Parquet source is already compressed: the archive comes
     out near its size and the database near it again. A staged upload adds one
-    more copy of the source for as long as the ingest runs.
+    more copy of the source for as long as the ingest runs. A dataset folder is
+    Parquet parts, sized by their sum, and is never staged.
     """
-    if fmt == PARQUET:
+    if fmt in (PARQUET, DATASET):
         return settings.parquet_headroom_factor + (1.0 if staged else 0.0)
     return settings.disk_headroom_factor if staged else settings.local_headroom_factor

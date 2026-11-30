@@ -147,6 +147,32 @@
     }
    }
   },
+  "dataset": {
+   "type": "object",
+   "required": [
+    "parts",
+    "bytes",
+    "present",
+    "incomplete"
+   ],
+   "properties": {
+    "parts": {
+     "type": "integer",
+     "minimum": 1
+    },
+    "bytes": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "present": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "incomplete": {
+     "type": "boolean"
+    }
+   }
+  },
   "source": {
    "type": "object",
    "required": [
@@ -158,7 +184,8 @@
     "settling",
     "recorded",
     "current",
-    "detail"
+    "detail",
+    "dataset"
    ],
    "properties": {
     "origin": {
@@ -218,6 +245,16 @@
     },
     "detail": {
      "type": "string"
+    },
+    "dataset": {
+     "anyOf": [
+      {
+       "type": "null"
+      },
+      {
+       "$ref": "#/$defs/dataset"
+      }
+     ]
     }
    }
   },

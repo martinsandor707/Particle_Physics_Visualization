@@ -31,6 +31,12 @@ overwrite ``manifest.json`` before the database commits. It writes
 the file over the manifest; :func:`reconcile` finishes or abandons whatever a
 crash left between those steps, deciding by the ``job_id`` the registry row
 and the ``.next`` file both carry.
+
+A *dataset folder* (``ingest/dataset_folder.py``) becomes several parts of one
+experiment, one per listed part. Each records ``<dataset>/<part file>`` as its
+source name, which is how a manifest tells one source's parts from an
+experiment assembled by appending files (:meth:`Manifest.source_count`), and
+the manifest's ``source_dataset`` names the folder.
 """
 
 from __future__ import annotations
@@ -102,6 +108,17 @@ class Manifest:
     def rows(self) -> int:
         return sum(p.rows for p in self.parts)
 
+    def source_count(self) -> int:
+        """How many sources the parts came from: a dataset folder's parts count once.
+
+        Every part not from a dataset folder counts as a source of its own, even
+        one appended twice from a file of the same name: each such part was a
+        separate append, which is what a re-ingest refuses to collapse into one.
+        """
+        folders = {dataset_of(p.source_name) for p in self.parts} - {None}
+        files = sum(1 for p in self.parts if dataset_of(p.source_name) is None)
+        return len(folders) + files
+
     @property
     def bytes(self) -> int:
         return sum(p.bytes for p in self.parts)
@@ -126,6 +143,16 @@ class Manifest:
         if self.source_dataset is not None:
             data["source_dataset"] = self.source_dataset
         return data
+
+
+def dataset_of(source_name: str) -> str | None:
+    """The dataset folder a part came from (``pion_10x`` for ``pion_10x/part-00003.parquet``).
+
+    None for a part written from a single file, whose source name is a bare
+    file name.
+    """
+    head, sep, tail = source_name.partition("/")
+    return head if sep and head and tail else None
 
 
 def relative_dir(name: str) -> str:
@@ -247,21 +274,30 @@ def part_index(file: str) -> int | None:
     return int(found.group(1)) if found else None
 
 
-def next_part_path(settings: Settings, name: str) -> Path:
-    """The path of the next part: one past the largest index in the committed manifest.
+def next_part_index(settings: Settings, name: str) -> int:
+    """The index of the next part: one past the largest in the committed manifest.
 
     Not the part count. A re-ingest leaves a manifest whose one part is
     ``part-00001``, so counting would hand the next one ``part-00001`` again,
-    the file the committed manifest still lists.
+    the file the committed manifest still lists. A load of several parts takes
+    this index and the ones after it, so none of them can be a committed file.
     """
     manifest = read_manifest(settings, name)
     indices = [i for i in (part_index(p.file) for p in manifest.parts) if i is not None] \
         if manifest else []
     if indices:
-        index = max(indices) + 1
-    else:
-        index = len(manifest.parts) if manifest else 0
-    return archive_path(settings, name) / PART_PATTERN.format(index)
+        return max(indices) + 1
+    return len(manifest.parts) if manifest else 0
+
+
+def part_path(settings: Settings, name: str, index: int) -> Path:
+    """The archive path of part number ``index`` of ``name``."""
+    return archive_path(settings, name) / PART_PATTERN.format(int(index))
+
+
+def next_part_path(settings: Settings, name: str) -> Path:
+    """The path of the next part (:func:`next_part_index`)."""
+    return part_path(settings, name, next_part_index(settings, name))
 
 
 def _literal(path: Path) -> str:
@@ -365,11 +401,12 @@ def sweep_tmp(settings: Settings) -> int:
 def reconcile(settings: Settings, records: list) -> list[str]:
     """Finish or abandon what an interrupted re-ingest left in the archives; run at boot.
 
-    A re-ingest writes the new part, then ``manifest.json.next``, then commits
-    the database, then renames the manifest into place and deletes the old
-    parts. A crash between any two of those steps leaves one of three states,
-    told apart by the ``job_id`` that the ``.next`` file and the registry row
-    both carry:
+    A re-ingest writes the new parts (one for a file, one per listed part for a
+    dataset folder), then ``manifest.json.next``, then commits the database,
+    then renames the manifest into place and deletes the old parts. A crash
+    between any two of those steps - or between two of the new parts - leaves
+    one of three states, told apart by the ``job_id`` that the ``.next`` file
+    and the registry row both carry:
 
     * the ``.next`` names a job the registry does not (the transaction never
       committed): the ``.next`` is removed;
@@ -378,8 +415,9 @@ def reconcile(settings: Settings, records: list) -> list[str]:
     * the manifest is already the new one: the old part files are unlisted.
 
     Afterwards every ``part-*.parquet`` the committed manifest does not list is
-    removed, which also clears the new part of an abandoned re-ingest and the
-    provisional part of an append that crashed. A folder whose manifest cannot
+    removed, which also clears the new parts of an abandoned re-ingest, however
+    many it had written, and the provisional parts of an append that crashed
+    (a half-written ``.tmp`` is :func:`sweep_tmp`'s). A folder whose manifest cannot
     be read is never touched. Returns what was done, one line each, all logged
     at WARNING.
     """

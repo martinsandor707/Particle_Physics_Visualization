@@ -27,7 +27,10 @@ from calosrv.errors import IngestError, InsufficientStorageError
 from calosrv.ingest import autoingest, jobs as jobs_mod, load, pipeline
 from calosrv.ingest import source_state as ss
 
+from calosrv.ingest import dataset_folder
+
 from conftest import SEED_CSV, SEED_FILE, rewrite_parquet, settled
+from test_dataset_folder import V2, copy_fixture, one_file, repack
 
 NAME = "swap_run"
 
@@ -1209,3 +1212,338 @@ def test_the_route_passes_the_rows_source_job_to_the_worker(source_client, monke
     assert reply.status_code == 202
     assert _wait(source_client["client"], reply.json()["job"]["job_id"])["status"] == "done"
     assert seen == [wanted] and wanted
+
+
+# ================================================ dataset folders (10x round, A2) ==
+
+
+FOLD = "fold_swap"
+
+
+class FolderSwap:
+    """One experiment ingested from a dataset folder in the drop folder, and what a re-ingest needs."""
+
+    def __init__(self, database, base_settings, drop: Path) -> None:
+        self.database = database
+        self.drop = drop
+        self.settings = dataclasses.replace(base_settings, auto_ingest_dir=drop,
+                                            auto_ingest_settle_s=0)
+        self.source = drop / FOLD
+        self.name = FOLD
+
+    def spec(self, job_id: str | None = None, source: Path | None = None) -> dict:
+        source = source or self.source
+        label = f"{source.name}/" if source.is_dir() else source.name
+        return {**ss.origin_spec(self.settings, ss.ORIGIN_DROP_FOLDER, source, label),
+                "job_id": job_id}
+
+    def repackage(self, shift: int = 1000) -> Path:
+        """The folder as a fresh packaging of shifted data: new parts, a new manifest."""
+        shutil.rmtree(self.source)
+        return repack(V2, self.source, shift=shift)
+
+    def reingest(self, job_id: str = "job-new", con=None, source: Path | None = None, **kwargs):
+        source = source or self.source
+        label = f"{source.name}/" if source.is_dir() else source.name
+
+        def run(c):
+            return pipeline.reingest_atomic(
+                c, self.settings, self.name, source, source_name=label,
+                provenance=self.spec(source=source), job_id=job_id, build_sample=False, **kwargs)
+        if con is not None:
+            return run(con)
+        with self.database.write_lock() as c:
+            return run(c)
+
+    def record(self) -> registry.ExperimentRecord:
+        with self.database.read_cursor() as con:
+            return registry.get_experiment(con, self.name)
+
+    def archive_dir(self) -> Path:
+        return archive.archive_path(self.settings, self.name)
+
+    def parts(self) -> list[str]:
+        return sorted(p.name for p in self.archive_dir().glob("part-*"))
+
+    def snapshot(self) -> dict:
+        with self.database.read_cursor() as con:
+            row = con.execute('SELECT * FROM "experiment" WHERE table_name = ?',
+                              [self.name]).fetchall()
+            present = physical_tables(con)
+            counts = {t: con.execute(f'SELECT count(*) FROM "{t}"').fetchone()[0]
+                      for t in naming.all_tables(self.name) if t in present}
+        directory = self.archive_dir()
+        return {"row": row, "counts": counts,
+                "files": {p.name: p.stat().st_size for p in sorted(directory.iterdir())},
+                "manifest": (directory / "manifest.json").read_bytes()}
+
+
+@pytest.fixture
+def fswap(ingested, tmp_path):
+    drop = tmp_path / "drop"
+    drop.mkdir()
+    ns = FolderSwap(ingested["database"], ingested["settings"], drop)
+    copy_fixture(ns.source)
+    with ns.database.write_lock() as con:
+        result = pipeline.run_ingest(con, ns.settings, FOLD, ns.source, build_sample=False,
+                                     provenance=ns.spec("first-job"))
+    assert result.ok, result.warnings
+    assert ns.parts() == ["part-00000.parquet", "part-00001.parquet"]
+    yield ns
+    with ns.database.write_lock() as con:
+        drop_experiment(con, FOLD, ns.settings)
+
+
+def test_a_re_packaged_folder_is_changed_and_re_ingested_with_all_its_parts(fswap, monkeypatch):
+    from calosrv.ingest import recipes
+
+    old_digest = archive.read_manifest(fswap.settings, FOLD).source_dataset["manifest_digest"]
+    assert ss.inspect(fswap.record(), fswap.settings).state == "unchanged"
+    fswap.repackage(shift=1000)
+    source = ss.inspect(fswap.record(), fswap.settings)
+    assert source.state == "changed" and source.detail.startswith("Re-packaged: 2 parts, ")
+    derives = []
+    real = recipes.derive
+    monkeypatch.setattr(recipes, "derive", lambda ctx: (derives.append(ctx.name), real(ctx))[1])
+    result = fswap.reingest("job-folder")
+    assert result.ok, result.warnings
+    assert derives == [FOLD], "one derive over every new part"
+    assert _events(fswap.database, FOLD) == [1000, 1001]
+    assert fswap.parts() == ["part-00002.parquet", "part-00003.parquet"], "the old parts are gone"
+    manifest = archive.read_manifest(fswap.settings, FOLD)
+    assert [p.file for p in manifest.parts] == ["part-00002.parquet", "part-00003.parquet"]
+    assert [p.source_name for p in manifest.parts] == [f"{FOLD}/part-00000.parquet",
+                                                      f"{FOLD}/part-00001.parquet"]
+    assert manifest.job_id == "job-folder"
+    assert manifest.source_dataset["manifest_digest"] == dataset_folder.read(
+        fswap.source).manifest_digest != old_digest
+    record = fswap.record()
+    assert record.archive_parts == 2 and record.source_files == [f"{FOLD}/"]
+    assert record.source_info["job_id"] == "job-folder"
+    assert record.source_info["digest"] == dataset_folder.fingerprint(fswap.source)["digest"]
+    assert ss.inspect(record, fswap.settings).state == "unchanged"
+
+
+def test_a_folder_re_ingest_that_fails_verification_removes_every_new_part(fswap, monkeypatch):
+    before = fswap.snapshot()
+    fswap.repackage()
+    _fail_verification(monkeypatch)
+    result = fswap.reingest("job-new")
+    assert not result.ok and "served as it was" in result.warnings[-1]
+    assert fswap.snapshot() == before
+    assert _events(fswap.database, FOLD) == [0, 1]
+
+
+def test_a_failure_while_staging_the_parts_leaves_nothing_new(fswap, monkeypatch):
+    before = fswap.snapshot()
+    fswap.repackage()
+    real = load._archive_dataset_part
+    calls = []
+
+    def second_fails(con, part, dataset, listed, check):
+        calls.append(part.name)
+        if len(calls) == 2:
+            raise OSError(28, "No space left on device")
+        return real(con, part, dataset, listed, check)
+
+    monkeypatch.setattr(load, "_archive_dataset_part", second_fails)
+    with pytest.raises(OSError):
+        fswap.reingest("job-new")
+    assert calls == ["part-00002.parquet", "part-00003.parquet"]
+    assert fswap.snapshot() == before
+
+
+def _stage(fswap, job_id: str):
+    with fswap.database.write_lock() as con:
+        check = pipeline.formats.validate(con, fswap.source, "dataset")
+        return load.stage_replacement(con, fswap.settings, FOLD, fswap.source, fmt="dataset",
+                                      check=check, job_id=job_id)
+
+
+def test_a_crash_after_staging_the_parts_is_undone_at_boot(fswap):
+    before = fswap.snapshot()
+    fswap.repackage()
+    loaded = _stage(fswap, "job-never-committed")
+    assert [p.name for p in loaded.parts] == ["part-00002.parquet", "part-00003.parquet"]
+    assert loaded.part == loaded.parts[0] and loaded.rows == 1000
+    assert loaded.manifest.source_dataset["parts"] == 2
+    assert fswap.parts() == ["part-00000.parquet", "part-00001.parquet", "part-00002.parquet",
+                             "part-00003.parquet"]
+    with fswap.database.write_lock() as con:
+        bootstrap(con, fswap.settings)
+    assert fswap.snapshot() == before
+
+
+def test_a_crash_after_the_next_manifest_before_the_commit_is_undone_at_boot(fswap):
+    before = fswap.snapshot()
+    fswap.repackage()
+    loaded = _stage(fswap, "job-never-committed")
+    archive.write_next(fswap.settings, FOLD, loaded.manifest)
+    with fswap.database.write_lock() as con:
+        bootstrap(con, fswap.settings)
+    assert fswap.snapshot() == before
+    assert not (fswap.archive_dir() / "manifest.json.next").exists()
+    assert _events(fswap.database, FOLD) == [0, 1]
+
+
+def test_a_crash_between_the_commit_and_the_rename_rolls_every_new_part_forward(
+        fswap, monkeypatch):
+    fswap.repackage()
+
+    def killed(settings, name):
+        raise KeyboardInterrupt("the process died here")
+
+    monkeypatch.setattr(archive, "commit_next", killed)
+    with pytest.raises(KeyboardInterrupt):
+        fswap.reingest("job-committed")
+    monkeypatch.undo()
+    assert _events(fswap.database, FOLD) == [1000, 1001]
+    assert [p.file for p in archive.read_manifest(fswap.settings, FOLD).parts] == [
+        "part-00000.parquet", "part-00001.parquet"]
+    with fswap.database.write_lock() as con:
+        bootstrap(con, fswap.settings)
+    manifest = archive.read_manifest(fswap.settings, FOLD)
+    assert [p.file for p in manifest.parts] == ["part-00002.parquet", "part-00003.parquet"]
+    assert manifest.job_id == "job-committed"
+    assert fswap.parts() == ["part-00002.parquet", "part-00003.parquet"]
+    with fswap.database.write_lock() as con:
+        assert pipeline.rebuild_atomic(con, fswap.settings, FOLD, build_sample=False).ok
+    assert _events(fswap.database, FOLD) == [1000, 1001]
+
+
+def test_a_crash_after_the_rename_leaves_old_parts_that_boot_removes(fswap):
+    kept = {p.name: p.read_bytes() for p in fswap.archive_dir().glob("part-*")}
+    fswap.repackage()
+    assert fswap.reingest("job-1").ok
+    for name, data in kept.items():                 # the deletes the crash prevented
+        (fswap.archive_dir() / name).write_bytes(data)
+    with fswap.database.write_lock() as con:
+        bootstrap(con, fswap.settings)
+    assert fswap.parts() == ["part-00002.parquet", "part-00003.parquet"]
+    assert _events(fswap.database, FOLD) == [1000, 1001]
+
+
+def test_a_folder_experiment_with_a_file_appended_is_refused(fswap, tmp_path):
+    extra = settled(one_file(repack(V2, tmp_path / "extra", shift=500), tmp_path / "extra.parquet"))
+    with fswap.database.write_lock() as con:
+        assert pipeline.run_ingest(con, fswap.settings, FOLD, extra, mode="append",
+                                   build_sample=False).ok
+    manifest = archive.read_manifest(fswap.settings, FOLD)
+    assert len(manifest.parts) == 3 and manifest.source_count() == 2
+    before = fswap.snapshot()
+    fswap.repackage()
+    with pytest.raises(IngestError) as info:
+        fswap.reingest("job-new")
+    assert info.value.detail.startswith(
+        f"Experiment '{FOLD}' holds 3 archive part(s) from 2 sources, assembled by append; ")
+    assert fswap.snapshot() == before
+
+
+def test_a_v1_file_is_replaced_by_a_v2_file_in_place(swap, tmp_path):
+    """The layout may change within the two-shower kind; the old data are served until COMMIT."""
+    v2 = one_file(repack(V2, tmp_path / "v2_parts", shift=1000), tmp_path / "v2.parquet")
+    shutil.move(v2, swap.source)
+    settled(swap.source, 600)
+    assert swap.record().schema_version == 1
+    assert ss.inspect(swap.record(), swap.settings).state == "changed"
+    seen = {}
+
+    def look() -> None:
+        with swap.database.read_cursor() as other:
+            row = registry.get_experiment(other, NAME)
+            seen.update(version=row.schema_version, job=row.source_info["job_id"],
+                        events=[r[0] for r in other.execute(
+                            f'SELECT DISTINCT event_number FROM "{naming.event_table(NAME)}" '
+                            "ORDER BY 1").fetchall()])
+
+    with swap.database.write_lock() as con:
+        result = swap.reingest("job-v2", con=Spy(con, look))
+    assert result.ok, result.warnings
+    assert seen == {"version": 1, "job": "first-job", "events": [0, 1]}, \
+        "a concurrent reader sees the old row and tables until COMMIT"
+    record = swap.record()
+    assert (record.schema_name, record.schema_version) == ("hits_all_models", 2)
+    assert record.derived_version == 3 and record.is_ready
+    manifest = archive.read_manifest(swap.settings, NAME)
+    assert (manifest.schema_name, manifest.schema_version) == ("hits_all_models", 2)
+    assert [p.file for p in manifest.parts] == ["part-00001.parquet"]
+    assert sorted(p.name for p in swap.archive_dir().glob("part-*")) == ["part-00001.parquet"]
+    assert _events(swap.database, NAME) == [1000, 1001]
+
+
+@pytest.mark.parametrize("keep_file", [True, False])
+def test_a_file_is_replaced_by_the_dataset_folder_of_its_name_in_place(swap, keep_file):
+    folder = repack(V2, swap.drop / NAME, shift=1000)
+    if not keep_file:
+        swap.source.unlink()
+    source = ss.inspect(swap.record(), swap.settings)
+    assert source.state == "changed" and source.resolved == folder.resolve()
+    assert source.detail.startswith(f"Replaced by the dataset folder {NAME}/ (2 parts, ")
+    assert source.detail.endswith(", hits_all_models v2).")
+    spec = {**ss.origin_spec(swap.settings, ss.ORIGIN_DROP_FOLDER, folder, f"{NAME}/"),
+            "job_id": None}
+    with swap.database.write_lock() as con:
+        result = pipeline.reingest_atomic(
+            con, swap.settings, NAME, folder, source_name=f"{NAME}/", provenance=spec,
+            job_id="job-folder", build_sample=False)
+    assert result.ok, result.warnings
+    record = swap.record()
+    assert record.source_files == [f"{NAME}/"] and record.schema_version == 2
+    info = record.source_info
+    assert (info["origin"], info["name"], info["relpath"]) == ("drop_folder", f"{NAME}/", NAME)
+    assert record.archive_parts == 2
+    assert sorted(p.name for p in swap.archive_dir().glob("part-*")) == [
+        "part-00001.parquet", "part-00002.parquet"]
+    assert _events(swap.database, NAME) == [1000, 1001]
+    after = ss.inspect(record, swap.settings)
+    assert after.state == "unchanged" and after.resolved == folder.resolve()
+    assert after.dataset == {"parts": 2, "bytes": dataset_folder.read(folder).total_bytes,
+                             "present": 2, "incomplete": False}
+
+
+def test_an_incomplete_or_unsettled_folder_beside_the_file_is_not_offered(swap):
+    folder = repack(V2, swap.drop / NAME, shift=1000)
+    (folder / "part-00001.parquet").unlink()
+    source = ss.inspect(swap.record(), swap.settings)
+    assert source.state == "unchanged" and source.file == "swap_run.parquet"
+    shutil.rmtree(folder)
+    repack(V2, folder, shift=1000, age_s=1)
+    settings = dataclasses.replace(swap.settings, auto_ingest_settle_s=60)
+    source = ss.inspect(swap.record(), settings)
+    assert source.state == "unchanged" and source.file == "swap_run.parquet"
+    assert ss.reingest_reason(swap.record(), source, settings, parts=1, job_active=False) == (
+        "Its source file is unchanged since it was ingested.")
+
+
+def test_the_route_re_ingests_a_file_from_the_dataset_folder_that_replaced_it(source_client):
+    client, database, drop = source_client["client"], source_client["database"], source_client["drop"]
+    name = _dropped(source_client, "rt_fold")
+    folder = repack(V2, drop / name, shift=1000)
+    entry = _entry(source_client, name)
+    contract_check.check(client.get("/api/admin/experiments").json(), "admin_experiments")
+    assert entry["source"]["state"] == "changed" and entry["source"]["file"] == f"{name}/"
+    assert entry["source"]["dataset"]["parts"] == 2
+    assert entry["actions"]["reingest"] == {"available": True, "reason": None}
+
+    scan = {e["file"]: e for e in client.post("/api/admin/auto-ingest/scan").json()["entries"]}
+    assert scan[f"{name}/"]["action"] == "changed"
+    assert "Replaced by the dataset folder rt_fold/" in scan[f"{name}/"]["detail"]
+    assert scan[f"{name}.parquet"]["action"] == "name_collision"
+    assert scan[f"{name}/"]["job_id"] is None, "a scan never re-ingests"
+
+    reply = _post(source_client, name)
+    assert reply.status_code == 202, reply.text
+    body = reply.json()
+    assert body["job"]["source_name"] == f"{name}/"
+    job = _wait(client, body["job"]["job_id"])
+    assert job["status"] == "done", job
+    assert jobs_mod.get_job_store(database).get(job["job_id"]).source_meta["parts"] == 2
+    assert _events(database, name) == [1000, 1001]
+    with database.read_cursor() as con:
+        record = registry.get_experiment(con, name)
+    assert record.source_info["relpath"] == name and record.schema_version == 2
+    entry = _entry(source_client, name)
+    assert entry["source"]["state"] == "unchanged" and entry["archive_parts"] == 2
+    assert sorted(p.name for p in folder.iterdir()) == [
+        "_manifest.json", "part-00000.parquet", "part-00001.parquet"], "the folder is kept"
+

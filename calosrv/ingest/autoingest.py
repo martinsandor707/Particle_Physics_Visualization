@@ -18,6 +18,16 @@ ingest at a time. A file that fails its pre-flight check is reported and left
 alone, rather than becoming a failed experiment at every boot. An ingest that
 crashes leaves a registry row, which the next boot sees as existing, so a bad
 file cannot put a restarting container into a loop.
+
+**Dataset folders.** A sub-folder holding a ``_manifest.json`` (``tools/
+pack_hits.py``'s output, ``dataset_folder.py``) is one candidate, named after
+the folder, reported as ``<folder>/``. It is settled once the newest of its
+manifest and its listed parts is older than the settle window, and it is
+*incomplete* - reported, never queued - while a listed part is missing or not
+of its listed size, which is how a folder still downloading looks. Only the
+listed parts count: a stale part left by an earlier packaging is ignored. A
+sub-folder without a manifest is reported as ``not_dataset`` rather than passed
+over in silence, and a folder is never deleted, whatever its ingest does.
 """
 
 from __future__ import annotations
@@ -33,7 +43,7 @@ from typing import Any
 from ..config import Settings
 from ..db import archive, catalog, naming, registry
 from ..errors import IngestError, InsufficientStorageError, ValidationError
-from . import formats, source_state, stream
+from . import dataset_folder, formats, source_state, stream
 from .load import MODE_CREATE_NEW
 from .stream import StagedFile
 
@@ -56,6 +66,9 @@ class ScanEntry:
 
     ``changed`` is the one added for source tracking: the experiment exists and
     this file differs from what it was ingested from. It is a report, never a job.
+    ``incomplete`` (a dataset folder with a listed part missing or short) and
+    ``not_dataset`` (a sub-folder without a manifest) are reports too. A
+    folder's ``file`` is its name with a trailing ``/``.
     """
 
     file: str
@@ -85,19 +98,75 @@ class ScanReport:
                 "reason": self.reason, "entries": [e.as_dict() for e in self.entries]}
 
 
-def candidates(root: Path, settle_s: float, now: float) -> tuple[list[Path], list[ScanEntry]]:
-    """The files to consider, and entries for those that cannot be yet.
+def _unsettled(label: str, age: float, settle_s: float) -> ScanEntry:
+    return ScanEntry(
+        label, None, "unsettled",
+        # A clock ahead of the server's gives a negative age: "just now".
+        f"Modified {max(age, 0.0):.0f} s ago. It is picked up once it has been unchanged for "
+        f"{settle_s:.0f} s, by a scan that then runs by itself, or with Scan now.",
+    )
 
-    Only the folder's top level. Hidden and temporary names are passed over
-    silently; a file modified in the last ``settle_s`` seconds is reported as
-    still being written, and a link whose target the container cannot see is
-    reported rather than skipped without a word.
+
+#: What a sub-folder without a manifest is told.
+NOT_DATASET = (f"A folder without {dataset_folder.MANIFEST_NAME}. Only a dataset folder written "
+               "by tools/pack_hits.py (its part-NNNNN.parquet files and the manifest that lists "
+               "them) is ingested from a sub-folder; move a single file to the top level instead.")
+
+
+def _folder_candidate(path: Path, settle_s: float, now: float) -> ScanEntry | None:
+    """None when the folder is a complete, settled dataset; else the entry that says why not."""
+    label = f"{path.name}/"
+    if not dataset_folder.is_dataset_folder(path):
+        return ScanEntry(label, None, "not_dataset", NOT_DATASET)
+    try:
+        dataset = dataset_folder.read(path)
+    except IngestError as exc:
+        return ScanEntry(label, None, "rejected", exc.detail)
+    present, total, problems = dataset_folder.presence(dataset)
+    if present < total:
+        return ScanEntry(
+            label, None, "incomplete",
+            f"The dataset folder is {dataset_folder.incomplete_text(present, total)} "
+            f"({'; '.join(problems)}). It is ingested once every listed part is there, by "
+            "the next scan.")
+    age = now - dataset_folder.newest_mtime_ns(dataset) / 1e9
+    if age < settle_s:
+        return _unsettled(label, age, settle_s)
+    return None
+
+
+def candidates(root: Path, settle_s: float, now: float) -> tuple[list[Path], list[ScanEntry]]:
+    """The files and dataset folders to consider, and entries for those that cannot be yet.
+
+    Only the folder's top level, and its sub-folders as wholes. Hidden and
+    temporary names are passed over silently; a file modified in the last
+    ``settle_s`` seconds is reported as still being written, and a link whose
+    target the container cannot see is reported rather than skipped without a
+    word. A sub-folder is a candidate when it is a complete, settled dataset
+    folder; otherwise it is reported (``not_dataset``, ``incomplete``,
+    ``unsettled`` or ``rejected``). Folders come first, so that a folder and a
+    file deriving one name give the name to the folder.
     """
+    folders: list[Path] = []
     files: list[Path] = []
     waiting: list[ScanEntry] = []
     for path in sorted(root.iterdir()):
         name = path.name
         if name.startswith((".", "~")) or name.lower().endswith(_TEMPORARY_SUFFIXES):
+            continue
+        try:
+            is_folder = path.is_dir()
+        except OSError:
+            continue
+        if is_folder:
+            try:
+                entry = _folder_candidate(path, settle_s, now)
+            except OSError as exc:
+                entry = ScanEntry(f"{name}/", None, "rejected", f"Could not be read: {exc}")
+            if entry is None:
+                folders.append(path)
+            else:
+                waiting.append(entry)
             continue
         if path.suffix.lower() not in SCANNED_SUFFIXES:
             continue
@@ -113,15 +182,10 @@ def candidates(root: Path, settle_s: float, now: float) -> tuple[list[Path], lis
         except OSError:
             continue
         if age < settle_s:
-            waiting.append(ScanEntry(
-                name, None, "unsettled",
-                # A clock ahead of the server's gives a negative age: "just now".
-                f"Modified {max(age, 0.0):.0f} s ago. It is picked up once it has been unchanged for "
-                f"{settle_s:.0f} s, by a scan that then runs by itself, or with Scan now.",
-            ))
+            waiting.append(_unsettled(name, age, settle_s))
             continue
         files.append(path)
-    return files, waiting
+    return folders + files, waiting
 
 
 def scan(database, settings: Settings, store) -> ScanReport:
@@ -154,7 +218,7 @@ def scan(database, settings: Settings, store) -> ScanReport:
                 entry = _consider(database, settings, store, path, claimed, active)
             except Exception as exc:  # noqa: BLE001 - one file must never stop the scan
                 log.exception("Automatic ingest could not consider %s", path.name)
-                entry = ScanEntry(path.name, None, "rejected", f"Could not be examined: {exc}")
+                entry = ScanEntry(_label(path), None, "rejected", f"Could not be examined: {exc}")
             report.entries.append(entry)
         report.entries.sort(key=lambda e: e.file)
 
@@ -250,19 +314,27 @@ def _changed_detail(settings: Settings, record: registry.ExperimentRecord, path:
     return source.detail
 
 
+def _label(path: Path) -> str:
+    """How the report names a candidate: a file by its name, a folder as ``<name>/``."""
+    return f"{path.name}/" if path.is_dir() else path.name
+
+
 def _consider(database, settings: Settings, store, path: Path,
               claimed: dict[str, str], active: set[str]) -> ScanEntry:
-    """Decide what to do with one file, in order: name, collisions, existence, checks."""
+    """Decide what to do with one file or dataset folder: name, collisions, existence, checks."""
+    folder = path.is_dir()
+    label = _label(path)
     try:
-        name = naming.derive_experiment_name(path.stem)
+        # A folder's whole name: "pion_10x.v2/" is not a file with a suffix.
+        name = naming.derive_experiment_name(path.name if folder else path.stem)
     except ValidationError as exc:
-        return ScanEntry(path.name, None, "invalid_name",
-                         f"{exc.detail} Rename the file, or ingest it from the Upload dataset "
-                         "section of Admin Settings.")
+        hint = ("Rename the folder." if folder else
+                "Rename the file, or ingest it from the Upload dataset section of Admin Settings.")
+        return ScanEntry(label, None, "invalid_name", f"{exc.detail} {hint}")
     if name in claimed:
-        return ScanEntry(path.name, name, "name_collision",
+        return ScanEntry(label, name, "name_collision",
                          f"{claimed[name]} already takes the name {name!r} in this scan.")
-    claimed[name] = path.name
+    claimed[name] = label
 
     with database.read_cursor() as con:
         present = catalog.presence(con, settings, name)
@@ -278,15 +350,18 @@ def _consider(database, settings: Settings, store, path: Path,
         elif present.status == registry.STATUS_READY and record is not None:
             changed = _changed_detail(settings, record, path)
             if changed is not None:
+                what = ("this dataset folder is not what it was ingested from" if folder
+                        else "this file has changed since it was ingested")
                 return ScanEntry(
-                    path.name, name, "changed",
-                    f"Experiment {name!r} exists, and this file has changed since it was "
-                    f"ingested. {changed} It is never re-ingested by itself: use Re-ingest "
-                    "under Source files in Admin Settings.")
-        return ScanEntry(path.name, name, "exists", detail)
+                    label, name, "changed",
+                    f"Experiment {name!r} exists, and {what}. {changed} It is never re-ingested "
+                    "by itself: use Re-ingest under Source files in Admin Settings.")
+        return ScanEntry(label, name, "exists", detail)
     if name in active:
-        return ScanEntry(path.name, name, "queued",
+        return ScanEntry(label, name, "queued",
                          f"An ingest into {name!r} is already queued or running.")
+    if folder:
+        return _consider_folder(database, settings, store, path, name)
 
     size = path.stat().st_size
     twin = catalog.archived_as(settings, path.name, size)
@@ -320,3 +395,50 @@ def _consider(database, settings: Settings, store, path: Path,
     return ScanEntry(path.name, name, "submitted",
                      f"Queued as a {fmt.upper()} ingest ({size:,} bytes{rows}, "
                      f"{check.schema.label}).", job_id=job.job_id)
+
+
+def _consider_folder(database, settings: Settings, store, path: Path, name: str) -> ScanEntry:
+    """A complete, settled dataset folder whose name is free: the twin check, the checks, the job.
+
+    The twin is the same manifest already archived under another name; its
+    digest (which covers every part's SHA-256) decides, never the folder's name.
+    The free-space check takes the listed parts' total size, and the folder is
+    submitted to be read in place and never deleted.
+    """
+    label = f"{path.name}/"
+    try:
+        dataset = dataset_folder.read(path)
+    except IngestError as exc:
+        return ScanEntry(label, name, "rejected", exc.detail)
+    twin = catalog.dataset_archived_as(settings, dataset.manifest_digest)
+    if twin is not None:
+        return ScanEntry(label, name, "same_source",
+                         f"This dataset folder ({dataset.describe()}) is already archived as "
+                         f"experiment {twin!r}.")
+    try:
+        with database.read_cursor() as con:
+            check = formats.validate(con, path, formats.DATASET)
+        stream.check_free_space(settings.data_dir, check.dataset.total_bytes,
+                                formats.headroom_factor(settings, formats.DATASET, staged=False))
+    except InsufficientStorageError as exc:
+        return ScanEntry(label, name, "no_space", exc.detail)
+    except IngestError as exc:
+        return ScanEntry(label, name, "rejected", exc.detail)
+
+    checked = check.dataset
+    job = store.submit(
+        table_name=name,
+        staged=StagedFile(path=path, original_name=checked.label,
+                          size_bytes=int(checked.total_bytes)),
+        mode=MODE_CREATE_NEW,
+        display_name=path.name,
+        # The folder belongs to whoever (or whatever: hf-sync) put it there; it is read in place.
+        delete_source=False,
+        kind=check.schema.kind,
+        schema=check.schema.label,
+        origin=source_state.ORIGIN_DROP_FOLDER,
+        source_meta=checked.job_meta(),
+    )
+    return ScanEntry(label, name, "submitted",
+                     f"Queued as a dataset folder ingest ({checked.describe()}, "
+                     f"{checked.total_bytes:,} bytes, {checked.rows:,} rows).", job_id=job.job_id)

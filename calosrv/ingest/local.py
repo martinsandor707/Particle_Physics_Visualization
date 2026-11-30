@@ -15,7 +15,8 @@ Security. An endpoint that opens an arbitrary server-side path is a file
 disclosure primitive if left unconstrained. Every requested path is resolved -
 following symlinks and collapsing ``..`` - and then checked to be inside the one
 configured root. Nothing outside that directory can be reached, whatever the
-caller sends.
+caller sends. A dataset folder (``dataset_folder.py``) is accepted by path as
+one source; its manifest can name only plain part files inside it.
 """
 
 from __future__ import annotations
@@ -25,6 +26,7 @@ from pathlib import Path
 
 from ..config import Settings
 from ..errors import IngestError, NotFoundError, ValidationError
+from . import dataset_folder
 
 log = logging.getLogger(__name__)
 
@@ -79,6 +81,12 @@ def resolve_local_path(settings: Settings, raw: str) -> Path:
 
     if not resolved.exists():
         raise NotFoundError(f"No such file on the server: {resolved}")
+    if resolved.is_dir():
+        if dataset_folder.is_dataset_folder(resolved):
+            return resolved
+        raise ValidationError(
+            f"{resolved} is a folder without {dataset_folder.MANIFEST_NAME}: only a dataset "
+            "folder written by tools/pack_hits.py is ingested as a folder.", field="path")
     if not resolved.is_file():
         raise ValidationError(f"{resolved} is not a regular file.", field="path")
     if resolved.suffix.lower() not in LISTED_SUFFIXES + (".txt",):
@@ -89,25 +97,70 @@ def resolve_local_path(settings: Settings, raw: str) -> Path:
     return resolved
 
 
+def _hidden(parts: tuple[str, ...]) -> bool:
+    """Whether a path below the root runs through a directory never worth listing."""
+    return any(part.startswith(".") or part in _SKIP_DIRECTORIES for part in parts)
+
+
+def _dataset_entry(root: Path, folder: Path) -> dict:
+    """One listing entry for a whole dataset folder: its listed parts, never its files."""
+    entry = {"path": str(folder), "relative": f"{folder.relative_to(root).as_posix()}/",
+             "format": dataset_folder.FORMAT}
+    try:
+        dataset = dataset_folder.read(folder)
+    except IngestError as exc:
+        modified = (folder / dataset_folder.MANIFEST_NAME).stat().st_mtime
+        return {**entry, "size_bytes": 0, "modified": modified, "parts": None,
+                "problem": exc.detail}
+    present, total, _problems = dataset_folder.presence(dataset)
+    entry.update(size_bytes=int(dataset.total_bytes),
+                 modified=dataset_folder.newest_mtime_ns(dataset) / 1e9, parts=total)
+    if present < total:
+        entry["problem"] = (f"The dataset folder is "
+                            f"{dataset_folder.incomplete_text(present, total)}.")
+    return entry
+
+
 def list_local_files(settings: Settings, limit: int = 200) -> list[dict]:
-    """CSV and Parquet files available for server-side ingestion, newest first."""
+    """CSV and Parquet files, and dataset folders, available for server-side ingestion, newest first.
+
+    A dataset folder is one entry (``format`` ``dataset``, ``relative`` ending in
+    ``/``, the listed parts' total size and count); the files inside it are not
+    listed on their own.
+    """
     root = settings.local_ingest_dir
     if root is None:
         return []
 
     entries = []
     try:
-        candidates = (p for p in root.rglob("*") if p.suffix.lower() in LISTED_SUFFIXES)
+        # One walk of the tree, which may be a whole repository checkout: the
+        # manifests that make their folders datasets, and the candidate files.
+        walked = [p for p in root.rglob("*")
+                  if p.name == dataset_folder.MANIFEST_NAME or p.suffix.lower() in LISTED_SUFFIXES]
+        folders = sorted(
+            p.parent for p in walked
+            if p.name == dataset_folder.MANIFEST_NAME and p.is_file()
+            and not _hidden(p.parent.relative_to(root).parts))
+        for folder in folders:
+            try:
+                entries.append(_dataset_entry(root, folder))
+            except OSError:
+                continue
+        inside = set(folders)
+        candidates = (p for p in walked if p.suffix.lower() in LISTED_SUFFIXES)
         for path in sorted(candidates):
             relative = path.relative_to(root)
             # The ingest root is often a whole repository checkout, which
             # contains thousands of irrelevant CSVs inside virtual environments
             # and test fixtures. Listing those buries the datasets a physicist
             # is actually looking for.
-            if any(
-                part.startswith(".") or part in _SKIP_DIRECTORIES
-                for part in relative.parts[:-1]
-            ):
+            if _hidden(relative.parts[:-1]):
+                continue
+            # A dataset folder's parts are its entry, not entries of their own.
+            if any(parent in inside for parent in path.parents):
+                continue
+            if path.is_dir():
                 continue
             try:
                 stat = path.stat()

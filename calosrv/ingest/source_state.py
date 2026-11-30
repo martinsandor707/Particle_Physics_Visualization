@@ -48,6 +48,20 @@ never a ``touched``.
 
 :func:`actions` says which of Re-ingest and Retry ingest are offered, with the
 reason in a sentence when they are not.
+
+**Dataset folders** (``dataset_folder.py``) are sources too. Their fingerprint
+is O(1) in their size: the summed sizes of the listed parts, the newest time of
+the manifest and the parts, and a BLAKE2b over the manifest's bytes - which
+hold every part's SHA-256 - and the listed parts' names and sizes, so any
+re-packaging is exact. A folder with a listed part missing or short is
+``missing`` ("incomplete: k of n parts present") and is never offered.
+
+**A file replaced by a folder.** When an experiment's recorded drop-folder file
+``<stem>.parquet`` has a complete, settled dataset folder ``<stem>/`` beside it
+that derives the same experiment name, the folder is its source from then on:
+the state is ``changed``, whether or not the old file is still there, and a
+Re-ingest reads the folder (Martin's decision for the 10× tables). A folder
+that is incomplete, still settling or unreadable changes nothing.
 """
 
 from __future__ import annotations
@@ -62,8 +76,8 @@ from typing import Any
 
 from ..config import Settings
 from ..db import archive, naming, registry
-from ..errors import ValidationError
-from . import local
+from ..errors import IngestError, ValidationError
+from . import dataset_folder, local
 
 ORIGIN_DROP_FOLDER = "drop_folder"
 ORIGIN_LOCAL = "local"
@@ -121,7 +135,13 @@ def fingerprint(path: Path) -> dict[str, Any]:
     ``min(1 MiB, size)``. A file of 1 MiB or less is read once and fed once.
     The size and time come from the same handle the bytes are read through, so
     they describe exactly what was hashed.
+
+    A dataset folder is ``dataset_folder.fingerprint``: the listed parts' sizes
+    summed, the newest time of the manifest and the parts, and a digest over
+    the manifest's bytes and the listed parts' names and sizes. No part is read.
     """
+    if path.is_dir():
+        return dataset_folder.fingerprint(path)
     with path.open("rb") as handle:
         status = os.fstat(handle.fileno())
         size = status.st_size
@@ -212,14 +232,18 @@ class Source:
     relpath: str | None = None
     #: Seconds since the file was modified, when it can be read.
     age_s: float | None = None
-    #: Why an untracked source has nothing to compare, as a sentence.
+    #: Why an untracked or missing source cannot be offered, as a sentence.
     why: str = ""
+    #: For a dataset folder: ``{parts, bytes, present, incomplete}`` (listed
+    #: parts, their listed sizes summed, how many are on disk at that size,
+    #: whether any is not). None for a file.
+    dataset: dict[str, Any] | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
             "origin": self.origin, "file": self.file, "path": self.path, "state": self.state,
             "basis": self.basis, "settling": self.settling, "recorded": self.recorded,
-            "current": self.current, "detail": self.detail,
+            "current": self.current, "detail": self.detail, "dataset": self.dataset,
         }
 
 
@@ -240,7 +264,8 @@ def _stat_block(size: int, mtime_ns: int | None) -> dict[str, Any]:
 
 
 def _find(root: Path | None, relpath: str | None) -> tuple[Path | None, Path | None]:
-    """``(candidate, found)``: the path under ``root``, and it resolved when it is a file inside it.
+    """``(candidate, found)``: the path under ``root``, and it resolved when it is a file
+    or a dataset folder inside it.
 
     The containment rule is the local ingest's (``local.is_inside``): the path is
     resolved, so ``..`` and symlinks cannot lead out of the root.
@@ -250,11 +275,75 @@ def _find(root: Path | None, relpath: str | None) -> tuple[Path | None, Path | N
     candidate = root / relpath
     try:
         resolved = candidate.resolve()
-        if not local.is_inside(root.resolve(), resolved) or not resolved.is_file():
+        if not local.is_inside(root.resolve(), resolved) or not (
+                resolved.is_file() or dataset_folder.is_dataset_folder(resolved)):
             return candidate, None
     except OSError:
         return candidate, None
     return candidate, resolved
+
+
+def _dataset_block(dataset: dataset_folder.Dataset, present: int) -> dict[str, Any]:
+    total = len(dataset.parts)
+    return {"parts": total, "bytes": int(dataset.total_bytes), "present": int(present),
+            "incomplete": present < total}
+
+
+def _complete_folder(folder: Path) -> tuple[dataset_folder.Dataset | None, int, str | None]:
+    """``(dataset, present, why not)`` for a folder: why not is None when it is complete."""
+    try:
+        dataset = dataset_folder.read(folder)
+    except IngestError as exc:
+        return None, 0, exc.detail
+    present, total, _problems = dataset_folder.presence(dataset)
+    if present < total:
+        return dataset, present, (f"The dataset folder {dataset.label} is "
+                                  f"{dataset_folder.incomplete_text(present, total)}.")
+    return dataset, present, None
+
+
+def _replacing_folder(record: registry.ExperimentRecord, settings: Settings, root: Path | None,
+                      relpath: str | None, recorded: dict[str, Any] | None, basis: str,
+                      now: float) -> Source | None:
+    """The dataset folder that replaces a recorded drop-folder file, or None.
+
+    ``<stem>/`` beside the recorded ``<stem>.<suffix>``, inside the root, holding a
+    manifest, deriving this experiment's name, complete and settled. Anything
+    less leaves the file the source: a folder still arriving is not a reason to
+    offer a re-ingest.
+    """
+    if root is None or not relpath:
+        return None
+    file = Path(relpath)
+    folder = root / file.parent / file.stem
+    try:
+        if (root / relpath).is_dir() or not dataset_folder.is_dataset_folder(folder):
+            return None
+        resolved = folder.resolve()
+        if not local.is_inside(root.resolve(), resolved):
+            return None
+        if naming.derive_experiment_name(folder.name) != record.table_name:
+            return None
+    except (OSError, ValidationError):
+        return None
+    dataset, present, why_not = _complete_folder(resolved)
+    if dataset is None or why_not is not None:
+        return None
+    try:
+        current = dataset_folder.fingerprint(resolved)
+    except OSError:
+        return None
+    age = now - current["mtime_ns"] / 1e9
+    if age < settings.auto_ingest_settle_s:
+        return None
+    return Source(
+        origin=ORIGIN_DROP_FOLDER, file=dataset.label, path=str(folder), state=CHANGED,
+        basis=basis, settling=False, recorded=recorded,
+        current=_stat_block(current["bytes"], current["mtime_ns"]),
+        detail=(f"Replaced by the dataset folder {dataset.label} ({dataset.describe()})."),
+        resolved=resolved, root=root, relpath=resolved.relative_to(root.resolve()).as_posix(),
+        age_s=age, dataset=_dataset_block(dataset, present),
+    )
 
 
 def _folder_name(origin: str | None) -> str:
@@ -287,9 +376,61 @@ def _untracked(origin: str | None, file: str | None, why: str, detail: str | Non
     )
 
 
+def _compare_dataset(info: dict[str, Any], folder: Path, settings: Settings, now: float,
+                     origin: str | None, file: str | None, root: Path | None,
+                     relpath: str | None) -> Source:
+    """A recorded dataset folder against its record: by its O(1) fingerprint.
+
+    An unreadable manifest or an incomplete folder is ``missing``, with the
+    reason as its detail: there is nothing complete to compare, or to read.
+    Otherwise the digest decides: another digest is a re-packaging (or a part
+    rewritten in place), ``changed``; the same digest at another time is
+    ``touched``; the same digest and time ``unchanged``.
+    """
+    recorded_size = int(info.get("bytes") or 0)
+    recorded_ns = info.get("mtime_ns")
+    recorded_ns = int(recorded_ns) if recorded_ns is not None else None
+    recorded = _stat_block(recorded_size, recorded_ns)
+    dataset, present, why_not = _complete_folder(folder)
+    if why_not is not None:
+        return Source(
+            origin=origin, file=file, path=str(folder), state=MISSING, basis=BASIS_RECORDED,
+            settling=False, recorded=recorded, current=None, detail=why_not, root=root,
+            relpath=relpath, why=why_not,
+            dataset=_dataset_block(dataset, present) if dataset is not None else None,
+        )
+    current = dataset_folder.fingerprint(folder)
+    size, mtime_ns = int(current["bytes"]), int(current["mtime_ns"])
+    before, after = _when((recorded_ns or 0) / 1e9), _when(mtime_ns / 1e9)
+    digest = info.get("digest")
+    if size != recorded_size:
+        state = CHANGED
+        detail = (f"Re-packaged: {dataset.describe()}; size {recorded_size:,} → {size:,} bytes; "
+                  f"modified {before} → {after} UTC.")
+    elif not digest or current["digest"] != digest:
+        state = CHANGED
+        detail = (f"Re-packaged: the manifest or a listed part's size differs ({dataset.describe()}, "
+                  f"{size:,} bytes); modified {before} → {after} UTC.")
+    elif recorded_ns is not None and mtime_ns == recorded_ns:
+        state, detail = UNCHANGED, ""
+    else:
+        state = TOUCHED
+        detail = (f"Modified {before} → {after} UTC; the manifest and the parts' sizes are "
+                  "unchanged.")
+    age = now - mtime_ns / 1e9
+    return Source(
+        origin=origin, file=file, path=str(folder), state=state, basis=BASIS_RECORDED,
+        settling=age < settings.auto_ingest_settle_s, recorded=recorded,
+        current=_stat_block(size, mtime_ns), detail=detail, resolved=folder, root=root,
+        relpath=relpath, age_s=age, dataset=_dataset_block(dataset, present),
+    )
+
+
 def _compare_recorded(info: dict[str, Any], path: Path, settings: Settings, now: float,
                       origin: str | None, file: str | None, root: Path | None,
                       relpath: str | None) -> Source:
+    if path.is_dir():
+        return _compare_dataset(info, path, settings, now, origin, file, root, relpath)
     status = path.stat()
     size, mtime_ns = int(status.st_size), int(status.st_mtime_ns)
     recorded_size = int(info.get("bytes") or 0)
@@ -386,6 +527,11 @@ def _recorded(record: registry.ExperimentRecord, settings: Settings, now: float)
     if origin in (ORIGIN_DROP_FOLDER, ORIGIN_LOCAL):
         root = root_of(settings, origin)
         relpath = info.get("relpath") or None
+        if origin == ORIGIN_DROP_FOLDER:
+            replaced = _replacing_folder(record, settings, root, relpath, recorded,
+                                         BASIS_RECORDED, now)
+            if replaced is not None:
+                return replaced
         candidate, resolved = _find(root, relpath)
         if resolved is None:
             return _missing(origin, file, relpath, root, candidate, recorded, BASIS_RECORDED)
@@ -413,6 +559,9 @@ def _legacy(record: registry.ExperimentRecord, settings: Settings, manifest: Any
     part = matches[0]
     origin, file, root = ORIGIN_DROP_FOLDER, part.source_name, settings.auto_ingest_dir
     recorded = {"bytes": int(part.source_bytes), "modified": None}
+    replaced = _replacing_folder(record, settings, root, file, recorded, BASIS_LEGACY, now)
+    if replaced is not None:
+        return replaced
     candidate, resolved = _find(root, file)
     if resolved is None:
         return _missing(origin, file, file, root, candidate, recorded, BASIS_LEGACY)
@@ -470,12 +619,18 @@ def _not_in(source: Source) -> str:
 
 def reingest_reason(
     record: registry.ExperimentRecord, source: Source, settings: Settings, *,
-    parts: int, job_active: bool, force: bool = False,
+    parts: int, job_active: bool, force: bool = False, sources: int | None = None,
 ) -> str | None:
     """Why Re-ingest is not offered, the first reason that applies; None when it is.
 
     ``force`` lifts only the last reason, an unchanged or touched file: every
     other reason is a fact about the experiment that forcing does not alter.
+
+    ``parts`` is the committed archive's part count and ``sources`` how many
+    sources they came from (``Manifest.source_count``): a dataset folder's parts
+    are one source, so a folder's experiment is never "assembled by append".
+    Without ``sources``, every part of a file source counts as one append, and
+    a folder source as one.
     """
     if record.status == registry.STATUS_FAILED:
         return REASON_FAILED
@@ -490,11 +645,13 @@ def reingest_reason(
             return REASON_SEED
         return source.why or REASON_NO_RECORD
     if source.state == MISSING:
-        return _not_in(source)
+        return source.why or _not_in(source)
     if source.settling:
         return _settling_reason(source, settings)
-    if parts > 1:
-        return (f"It was assembled from {parts} files by append; replace it from Upload "
+    appended = sources if sources is not None else (
+        1 if source.dataset is not None and parts >= 1 else parts)
+    if appended > 1:
+        return (f"It was assembled from {appended} files by append; replace it from Upload "
                 "dataset instead.")
     if parts < 1:
         return REASON_NO_ARCHIVE
@@ -509,6 +666,8 @@ def retry_reason(
     """Why Retry ingest is not offered; None when it is."""
     if record.status != registry.STATUS_FAILED:
         return REASON_NOT_FAILED
+    if source.dataset is not None and source.dataset.get("incomplete"):
+        return f"{source.why} It can be retried once every listed part is present."
     if source.resolved is None:
         if source.state == MISSING or source.state == UNTRACKED and source.origin in (
                 ORIGIN_DROP_FOLDER, ORIGIN_LOCAL, None):
@@ -527,10 +686,11 @@ def retry_reason(
 
 def actions(
     record: registry.ExperimentRecord, source: Source, settings: Settings, *,
-    parts: int, job_active: bool,
+    parts: int, job_active: bool, sources: int | None = None,
 ) -> dict[str, dict[str, Any]]:
     """``{reingest: {available, reason}, retry: {available, reason}}``."""
-    again = reingest_reason(record, source, settings, parts=parts, job_active=job_active)
+    again = reingest_reason(record, source, settings, parts=parts, job_active=job_active,
+                            sources=sources)
     retry = retry_reason(record, source, settings, job_active=job_active)
     return {
         ACTION_REINGEST: {"available": again is None, "reason": again},

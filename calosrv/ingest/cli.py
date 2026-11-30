@@ -8,6 +8,10 @@ the normal in-house case - this reads the file in place.
         python -m calosrv.ingest --input /app/ingest/hits_all_models.parquet \\
                                  --table all_models
 
+``--input`` may also be a dataset folder (``tools/pack_hits.py``'s parts and
+their ``_manifest.json``): every listed part is checked, written to the archive
+and derived once, as one experiment.
+
 **How it reaches the database.** DuckDB holds its lock on the database file
 *across processes*, not merely within one, so a second process cannot open the
 database while the server has it - the attempt fails immediately with a lock
@@ -46,7 +50,7 @@ from ..db.bootstrap import bootstrap
 from ..db.connection import get_database
 from ..errors import ApiError
 from ..logging_setup import configure_logging
-from . import load, pipeline, source_state
+from . import dataset_folder, formats, load, pipeline, source_state
 
 log = logging.getLogger("calosrv.ingest.cli")
 
@@ -58,7 +62,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--input", "-i", type=Path, default=None,
-        help="Path to the CSV or Parquet file to ingest (not needed with --rebuild).",
+        help=("Path to the CSV or Parquet file, or the dataset folder, to ingest (not needed "
+              "with --rebuild)."),
     )
     parser.add_argument(
         "--rebuild", action="store_true",
@@ -285,13 +290,20 @@ def run(args: argparse.Namespace) -> int:
         log.error("--input is required unless --rebuild is given.")
         return 2
     source: Path = args.input.expanduser().resolve()
-    if not source.is_file():
+    folder = source.is_dir()
+    if folder and not dataset_folder.is_dataset_folder(source):
+        log.error("Input folder holds no %s, so it is not a dataset folder: %s",
+                  dataset_folder.MANIFEST_NAME, source)
+        return 2
+    if not folder and not source.is_file():
         log.error("Input file does not exist: %s", source)
         return 2
+    source_name = pipeline.default_source_name(source)
+    size = (formats.source_bytes(source, formats.DATASET) if folder else source.stat().st_size)
 
     log.info(
         "Ingesting %s (%.2f GB) into experiment %r [mode=%s]",
-        source.name, source.stat().st_size / 1e9, name, args.mode,
+        source_name, size / 1e9, name, args.mode,
     )
 
     # DuckDB's lock spans processes, so if the server is up it owns the database
@@ -306,6 +318,7 @@ def run(args: argparse.Namespace) -> int:
         bootstrap(con, settings)
         result = pipeline.run_ingest(
             con, settings, name, source,
+            source_name=source_name,
             mode=args.mode,
             event_offset=args.event_offset,
             display_name=args.display_name,
@@ -314,12 +327,13 @@ def run(args: argparse.Namespace) -> int:
             # Direct mode: the server is not running, so nothing says which folder
             # the file belongs to. Recorded as it was given, and tracked only if it
             # lies in a folder the server reads.
-            provenance=source_state.origin_spec(settings, source_state.ORIGIN_CLI, source),
+            provenance=source_state.origin_spec(settings, source_state.ORIGIN_CLI, source,
+                                                source_name),
         )
 
-    # The source file is left in place. It belongs to the host, not to the
-    # application, and deleting a user's dataset as a side effect of reading it
-    # would be indefensible.
+    # The source file (or folder) is left in place. It belongs to the host, not
+    # to the application, and deleting a user's dataset as a side effect of
+    # reading it would be indefensible.
     return _report(name, result, time.monotonic() - started)
 
 

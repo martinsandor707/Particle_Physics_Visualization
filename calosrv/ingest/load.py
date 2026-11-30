@@ -1,10 +1,19 @@
-"""Load a validated CSV or Parquet source into the experiment's Parquet archive."""
+"""Load a validated CSV or Parquet source, or a dataset folder, into the experiment's Parquet archive.
+
+A file becomes one archive part. A dataset folder (``dataset_folder.py``)
+becomes one archive part per listed part, every one written by the same
+per-part writer, all or none: a failure removes every part the load had
+written. One function, :func:`_archive_dataset_part`, brings one listed part
+into the archive, so a later release can reference the packaged part there
+instead of copying it without touching the loop around it.
+"""
 
 from __future__ import annotations
 
 import logging
 import os
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import duckdb
@@ -23,14 +32,28 @@ MODE_APPEND = "append"
 VALID_MODES = (MODE_CREATE_NEW, MODE_APPEND)
 
 
+def _no_progress(_stage: str, _kind: str | None, _detail: str | None = None,
+                 _fraction: float | None = None) -> None:
+    return None
+
+
 @dataclass
 class LoadResult:
-    """What one load committed to the archive."""
+    """What one load wrote to the archive.
+
+    ``part`` is the first (for a file, the only) part written, kept for the
+    callers that predate dataset folders; ``parts`` is every one, in order.
+    """
 
     rows: int
     part: Path
     event_range: tuple[int, int] | None
     manifest: archive.Manifest
+    parts: list[Path] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        if not self.parts:
+            self.parts = [self.part]
 
 
 def check_append_collision(
@@ -114,6 +137,72 @@ def _publish_part(part: Path, source: Path) -> None:
     os.replace(part.with_name(part.name + archive.TMP_SUFFIX), part)
 
 
+def remove_parts(parts: list[Path]) -> None:
+    """Delete archive parts a load wrote and no manifest will list, with their temporary files."""
+    for part in parts:
+        part.unlink(missing_ok=True)
+        part.with_name(part.name + archive.TMP_SUFFIX).unlink(missing_ok=True)
+
+
+def _archive_dataset_part(con: duckdb.DuckDBPyConnection, part: Path, dataset, listed,
+                          check: SourceCheck) -> archive.ArchivePart:
+    """Write one listed part of a dataset folder into the archive as ``part``; return its entry.
+
+    The one place a dataset part enters the archive. Its rows are read through
+    the same SELECT a Parquet file's are, with event offset 0: the packer
+    numbered the events, and the manifest's ranges are the folder's own. The
+    rows written must be the rows the manifest lists, which the footer check
+    has already matched.
+    """
+    rows, incoming = _write_part(con, listed.path, part, formats.PARQUET, check, 0, check.schema)
+    if rows != listed.rows:
+        part.with_name(part.name + archive.TMP_SUFFIX).unlink(missing_ok=True)
+        raise IngestError(
+            f"{dataset.part_source_name(listed)} wrote {rows:,} rows to the archive, but its "
+            f"manifest lists {listed.rows:,}.")
+    _publish_part(part, listed.path)
+    return archive.new_part(
+        file=part.name, rows=rows, size=part.stat().st_size,
+        source_name=dataset.part_source_name(listed), source_bytes=listed.bytes,
+        event_offset=0, event_range=incoming, duckdb_version=duckdb.__version__,
+        source_format=formats.PARQUET,
+    )
+
+
+def _write_dataset(
+    con: duckdb.DuckDBPyConnection, settings: Settings, name: str, check: SourceCheck,
+    first_index: int, progress: Callable[..., None],
+) -> tuple[list[Path], list[archive.ArchivePart]]:
+    """Every listed part of the folder, as archive parts from ``first_index`` on: all or none.
+
+    Any failure - a refused part, a full disk, an interrupt - removes every part
+    this call wrote, published or not, before it is raised again.
+    """
+    dataset = check.dataset
+    total = len(dataset.parts)
+    written: list[Path] = []
+    entries: list[archive.ArchivePart] = []
+    try:
+        for offset, listed in enumerate(dataset.parts):
+            progress("archive", check.schema.kind, f"copying part {offset + 1} of {total}",
+                     offset / total)
+            part = archive.part_path(settings, name, first_index + offset)
+            written.append(part)
+            log.info("Archiving %s into %s (part %d of %d)", dataset.part_source_name(listed),
+                     part, offset + 1, total)
+            entries.append(_archive_dataset_part(con, part, dataset, listed, check))
+    except BaseException:
+        remove_parts(written)
+        raise
+    return written, entries
+
+
+def _event_range(entries: list[archive.ArchivePart]) -> tuple[int, int] | None:
+    lows = [e.event_min for e in entries if e.event_min is not None]
+    highs = [e.event_max for e in entries if e.event_max is not None]
+    return (min(lows), max(highs)) if lows and highs else None
+
+
 def _part_entry(part: Path, source: Path, rows: int, incoming, source_name: str | None,
                 event_offset: int, fmt: str) -> archive.ArchivePart:
     return archive.new_part(
@@ -135,21 +224,33 @@ def stage_replacement(
     job_id: str,
     event_offset: int = 0,
     source_name: str | None = None,
+    progress: Callable[..., None] | None = None,
 ) -> LoadResult:
-    """Write ``path`` as a new part beside the committed one, to replace the archive atomically.
+    """Write ``path`` as new parts beside the committed ones, to replace the archive atomically.
 
     Nothing is dropped and nothing is committed: the committed ``manifest.json``
-    still lists the old part, which stays on disk, and readers never see the
-    new one. The returned in-memory manifest lists **only** the new part and
+    still lists the old parts, which stay on disk, and readers never see the
+    new ones. The returned in-memory manifest lists **only** the new parts and
     carries ``job_id``; :func:`calosrv.ingest.pipeline.reingest_atomic` derives
     over it inside a transaction and writes it as ``manifest.json.next`` just
-    before the commit. The part's index is one past the committed manifest's
-    largest (``archive.next_part_path``), so it never overwrites the old file.
+    before the commit. A file is one new part; a dataset folder one per listed
+    part. Their indices start one past the committed manifest's largest
+    (``archive.next_part_index``), so none can overwrite an old file.
     """
     if event_offset < 0:
         raise IngestError(f"event_offset must be zero or positive; got {event_offset}.")
     schema = check.schema
     archive.archive_path(settings, name).mkdir(parents=True, exist_ok=True)
+    if fmt == formats.DATASET:
+        written, entries = _write_dataset(con, settings, name, check,
+                                          archive.next_part_index(settings, name),
+                                          progress or _no_progress)
+        manifest = archive.Manifest(schema.name, schema.version, parts=entries, job_id=job_id,
+                                    source_dataset=check.dataset.source_block())
+        log.info("Staged %d part(s) of %s for the re-ingest of %s (job %s)", len(written),
+                 check.dataset.label, name, job_id)
+        return LoadResult(rows=manifest.rows, part=written[0], parts=written,
+                          event_range=_event_range(entries), manifest=manifest)
     part = archive.next_part_path(settings, name)
     log.info("Archiving %s into %s (replacement, job %s)", path.name, part, job_id)
     rows, incoming = _write_part(con, path, part, fmt, check, event_offset, schema)
@@ -166,6 +267,87 @@ def stage_replacement(
     return LoadResult(rows=rows, part=part, event_range=incoming, manifest=manifest)
 
 
+def _prepare(con: duckdb.DuckDBPyConnection, settings: Settings, name: str, mode: str,
+             schema: schemas.InputSchema) -> archive.Manifest:
+    """The manifest a load adds to: a fresh one after dropping everything, or the committed one."""
+    if mode not in VALID_MODES:
+        raise IngestError(
+            f"Unknown upload mode {mode!r}; expected one of {', '.join(VALID_MODES)}."
+        )
+    if mode == MODE_CREATE_NEW:
+        for table in naming.all_tables(name):
+            con.execute(drop_table(table))
+        archive.remove(settings, name)
+        return archive.Manifest(schema.name, schema.version)
+    archive.refuse_if_half_finished(settings, name)
+    manifest = archive.read_manifest(settings, name)
+    if manifest is None or not manifest.parts:
+        raise IngestError(
+            f"Cannot append to experiment {name!r}: its archive is missing. "
+            "Re-ingest it with create_new first."
+        )
+    check_append_schema(name, manifest, schema)
+    return manifest
+
+
+def load_dataset(
+    con: duckdb.DuckDBPyConnection,
+    settings: Settings,
+    name: str,
+    dataset,
+    *,
+    check: SourceCheck,
+    mode: str = MODE_CREATE_NEW,
+    progress: Callable[..., None] | None = None,
+    commit: bool = True,
+) -> LoadResult:
+    """Write every listed part of a checked dataset folder into the archive, all or none.
+
+    ``dataset`` is ``check.dataset``, the folder :func:`formats.validate` checked.
+    Each part goes through the per-part writer with event offset 0 and records
+    ``<dataset>/<part file>`` as its source; ``progress`` hears "copying part k
+    of n" before each. A failure part way removes every part this load wrote.
+
+    ``create_new`` drops the experiment first, like a file's load, and the
+    manifest's ``source_dataset`` then names the folder. ``append`` adds the
+    folder's parts after the experiment's own, refused when their event numbers
+    overlap; the experiment keeps the ``source_dataset`` (or none) it had,
+    because it was not made from this folder. ``commit=False`` leaves the
+    written manifest alone, as :func:`load_source` does.
+    """
+    if dataset is not check.dataset:
+        raise ValueError("load_dataset takes the dataset its check carries")
+    schema = check.schema
+    manifest = _prepare(con, settings, name, mode, schema)
+    root = archive.archive_path(settings, name)
+    root.mkdir(parents=True, exist_ok=True)
+    existing = manifest.event_range() if mode == MODE_APPEND else None
+    written, entries = _write_dataset(con, settings, name, check,
+                                      archive.next_part_index(settings, name),
+                                      progress or _no_progress)
+    incoming = _event_range(entries)
+    if mode == MODE_APPEND and existing is not None and incoming is not None \
+            and incoming[0] <= existing[1] and existing[0] <= incoming[1]:
+        remove_parts(written)
+        raise EventRangeCollisionError(
+            f"The dataset folder {dataset.label} covers event numbers {incoming[0]}-{incoming[1]}, "
+            f"which overlaps the {existing[0]}-{existing[1]} already in this experiment. "
+            "Appending would merge distinct events, and a folder's parts keep the event numbers "
+            "the packer gave them: ingest the folder into a new experiment instead.",
+            existing_range=list(existing), incoming_range=list(incoming),
+        )
+    manifest.parts.extend(entries)
+    if mode == MODE_CREATE_NEW:
+        manifest.source_dataset = dataset.source_block()
+    if commit:
+        archive.write_manifest(settings, name, manifest)
+    log.info("Archive %s: %d part(s) from %s, %s rows; %d part(s), %s rows in total", name,
+             len(written), dataset.label, f"{sum(e.rows for e in entries):,}",
+             len(manifest.parts), f"{manifest.rows:,}")
+    return LoadResult(rows=sum(e.rows for e in entries), part=written[0], parts=written,
+                      event_range=incoming, manifest=manifest)
+
+
 def load_source(
     con: duckdb.DuckDBPyConnection,
     settings: Settings,
@@ -178,8 +360,12 @@ def load_source(
     event_offset: int = 0,
     source_name: str | None = None,
     commit: bool = True,
+    progress: Callable[..., None] | None = None,
 ) -> LoadResult:
     """Commit ``path`` - already validated as ``fmt`` - to the archive as one new part.
+
+    A dataset folder (``fmt`` ``dataset``) is handed to :func:`load_dataset`
+    and becomes one part per listed part; it takes no event offset.
 
     ``create_new`` drops the experiment's derived tables - including a legacy
     ``hit_<name>`` table from the retired v37 schema - and its archive first.
@@ -198,27 +384,18 @@ def load_source(
     """
     if event_offset < 0:
         raise IngestError(f"event_offset must be zero or positive; got {event_offset}.")
-    if mode not in VALID_MODES:
-        raise IngestError(
-            f"Unknown upload mode {mode!r}; expected one of {', '.join(VALID_MODES)}."
-        )
+    if fmt == formats.DATASET:
+        if check is None or check.dataset is None:
+            raise IngestError("A dataset folder is loaded only after its check.")
+        if event_offset:
+            raise IngestError(
+                f"A dataset folder keeps the event numbers its parts carry; an event_offset "
+                f"({event_offset}) is not applied to {check.dataset.label}.")
+        return load_dataset(con, settings, name, check.dataset, check=check, mode=mode,
+                            progress=progress, commit=commit)
     root = archive.archive_path(settings, name)
     schema = check.schema if check is not None else schemas.DEFAULT
-
-    if mode == MODE_CREATE_NEW:
-        for table in naming.all_tables(name):
-            con.execute(drop_table(table))
-        archive.remove(settings, name)
-        manifest = archive.Manifest(schema.name, schema.version)
-    else:
-        archive.refuse_if_half_finished(settings, name)
-        manifest = archive.read_manifest(settings, name)
-        if manifest is None or not manifest.parts:
-            raise IngestError(
-                f"Cannot append to experiment {name!r}: its archive is missing. "
-                "Re-ingest it with create_new first."
-            )
-        check_append_schema(name, manifest, schema)
+    manifest = _prepare(con, settings, name, mode, schema)
 
     root.mkdir(parents=True, exist_ok=True)
     part = archive.next_part_path(settings, name)
