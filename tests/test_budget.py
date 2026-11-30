@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import threading
+
 import pytest
 
 from calosrv.api import budget
@@ -133,9 +135,29 @@ def test_a_body_that_crosses_the_limit_only_through_its_timings_gets_one_decisio
     assert outcomes[0] < 100 and outcomes[1] < 100 and outcomes[2] == 100
 
 
+#: The start-up cache warmers (``query/warming.py``).
+_WARMERS = ("canonical-warm", "shower-frame-warm")
+
+
+def _join_warmers(timeout_s: float = 120.0) -> None:
+    """Wait for the start-up cache warmers to finish.
+
+    The voxel body quotes the 2-D Local panels' comb once their bundle is in
+    the cache (``routes_voxels._comb``), about 1,000 bytes. A warmer filling
+    that cache between two serves changes the body, and with it the cap, for
+    a reason that has nothing to do with the timings this test is about.
+    """
+    for thread in threading.enumerate():
+        if thread.name in _WARMERS:
+            thread.join(timeout_s)
+            assert not thread.is_alive(), f"the {thread.name} thread did not finish"
+
+
 def test_the_voxel_cap_does_not_depend_on_the_timings(client, monkeypatch):
     from calosrv.api import routes_voxels  # noqa: F401  (the route under test)
     from calosrv.models import common
+
+    _join_warmers()
 
     def serve(total_ms: float) -> dict:
         monkeypatch.setattr(common.Timer, "elapsed_ms", property(lambda self: total_ms))
