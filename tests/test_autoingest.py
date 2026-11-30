@@ -474,8 +474,20 @@ def test_a_boot_ingests_the_new_file_and_reports_the_rest(auto_client):
     assert actions == {"dropped_run.csv": "submitted", "old_v37.csv": "rejected"}
 
 
+def _settled_jobs(client, timeout_s: float = 60.0) -> list:
+    """The job list once every job has finished: ``finished_at`` is set last, after the
+    warming and the ingest log close, so a snapshot taken before it can differ from the next."""
+    end = time.time() + timeout_s
+    jobs = client.get("/api/upload").json()["jobs"]
+    while any(job["finished_at"] is None for job in jobs) and time.time() < end:
+        time.sleep(0.05)
+        jobs = client.get("/api/upload").json()["jobs"]
+    assert all(job["finished_at"] is not None for job in jobs), "a boot-time job did not finish"
+    return jobs
+
+
 def test_scanning_again_changes_nothing(auto_client):
-    before = auto_client.get("/api/upload").json()["jobs"]
+    before = _settled_jobs(auto_client)
     response = auto_client.post("/api/admin/auto-ingest/scan")
     assert response.status_code == 200, response.text
     actions = {e["file"]: e["action"] for e in response.json()["entries"]}

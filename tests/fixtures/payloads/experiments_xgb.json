@@ -1619,11 +1619,12 @@
   "duckdb_memory_gb": 2,
   "container_memory_gb": null,
   "memory_source": "DUCKDB_MEMORY_GB",
-  "temp_cap_bytes": 104836206592,
+  "temp_cap_bytes": 104727222272,
   "threads": 2,
   "cpu_cores": 24,
   "debounce_ms": 150,
   "sample_percent": 10.0,
+  "preview_cap_rows": 10000000,
   "large_upload_warn_bytes": 536870912,
   "canonical_cache": {
    "name": "canonical",

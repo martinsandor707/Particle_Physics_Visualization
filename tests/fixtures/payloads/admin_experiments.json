@@ -22,7 +22,8 @@
     "settling": false,
     "recorded": null,
     "current": null,
-    "detail": "The demonstration dataset ships in the image (<seed>)."
+    "detail": "The demonstration dataset ships in the image (<seed>).",
+    "dataset": null
    },
    "actions": {
     "reingest": {
@@ -67,7 +68,8 @@
      "bytes": 308149,
      "modified": "2026-11-11T12:00:00+00:00"
     },
-    "detail": ""
+    "detail": "",
+    "dataset": null
    },
    "actions": {
     "reingest": {
@@ -112,7 +114,8 @@
      "bytes": 308149,
      "modified": "2026-11-11T12:00:00+00:00"
     },
-    "detail": ""
+    "detail": "",
+    "dataset": null
    },
    "actions": {
     "reingest": {
@@ -157,7 +160,8 @@
      "bytes": 308149,
      "modified": "2026-11-11T12:00:00+00:00"
     },
-    "detail": ""
+    "detail": "",
+    "dataset": null
    },
    "actions": {
     "reingest": {
@@ -202,7 +206,8 @@
      "bytes": 6850,
      "modified": "2026-11-11T12:00:00+00:00"
     },
-    "detail": ""
+    "detail": "",
+    "dataset": null
    },
    "actions": {
     "reingest": {
@@ -247,7 +252,8 @@
      "bytes": 308149,
      "modified": "2026-11-11T12:00:00+00:00"
     },
-    "detail": ""
+    "detail": "",
+    "dataset": null
    },
    "actions": {
     "reingest": {
