@@ -38,7 +38,7 @@
     "present": true,
     "parts": 1,
     "rows": 1000,
-    "bytes": 141866
+    "bytes": 141537
    },
    "kind": "two_shower_hits",
    "frames": [
@@ -140,8 +140,8 @@
      "xgboost": "The XGBoost models read the 52 event-level features of an aggregate experiment (single_shower_events); this experiment is two-shower hits."
     },
     "derived": {
-     "version": 2,
-     "current": 2,
+     "version": 3,
+     "current": 3,
      "status": "current",
      "notice": null
     },
@@ -1455,6 +1455,9 @@
  },
  "compute": {
   "duckdb_memory_gb": 2,
+  "container_memory_gb": null,
+  "memory_source": "DUCKDB_MEMORY_GB",
+  "temp_cap_bytes": 104836206592,
   "threads": 2,
   "cpu_cores": 24,
   "debounce_ms": 150,
