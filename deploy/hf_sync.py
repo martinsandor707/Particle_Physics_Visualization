@@ -270,6 +270,22 @@ def sync_enabled(env) -> bool:
     return ((env.get("HF_SYNC") or "").strip() or "1").lower() not in OFF_WORDS
 
 
+def config_warnings(env, cfg: Config) -> list[str]:
+    """What an operator should know about the settings before anything is fetched.
+
+    ``HF_SYNC_REPOS``, when set, is the whole list: ``HF_SYNC_REPO`` and
+    ``HF_SYNC_INCLUDE`` are then not read, so a list that names only a 10×
+    repository stops the 1× dataset and the models from being synced.
+    """
+    if not (env.get("HF_SYNC_REPOS") or "").strip():
+        return []
+    single = (env.get("HF_SYNC_REPO") or "").strip() or DEFAULT_REPO
+    if any(spec.repo == single for spec in cfg.repos):
+        return []
+    return [f"HF_SYNC_REPOS replaces HF_SYNC_REPO and HF_SYNC_INCLUDE, and it does not list {single}: "
+            f"that repository is not synced. Add it to HF_SYNC_REPOS (with its patterns) to keep it."]
+
+
 def read_config(env) -> Config:
     """The settings; raises ``ConfigError`` when a repository setting is malformed."""
     def value(key: str, default: str) -> str:
@@ -369,10 +385,14 @@ class Entry:
 
 
 def safe_path(path: str) -> bool:
-    """A path inside one of the two mounts, with no way out of them."""
+    """A path inside one of the two mounts, with no way out of them.
+
+    No component may be hidden either: the sync keeps its own state in
+    ``ingest/.hf-sync/``, and a dataset file under a dot-folder could overwrite it.
+    """
     parts = path.split("/")
     return (path.startswith(ALLOWED_PREFIXES) and ".." not in parts and "" not in parts
-            and not path.startswith("/"))
+            and not path.startswith("/") and not any(part.startswith(".") for part in parts))
 
 
 def matches(path: str, patterns) -> bool:
@@ -516,12 +536,23 @@ def decide(entry: Entry, local: os.stat_result | None, record, overwrite: bool, 
     return KEPT, "differs from the dataset; kept"
 
 
+class BlockedPath(OSError):
+    """A folder on the path is a file (or a link) here, so the path cannot be written."""
+
+
 def lstat_or_none(path: Path) -> os.stat_result | None:
-    """``lstat``: a dangling link is not "missing", and a link is not followed."""
+    """``lstat``: a dangling link is not "missing", and a link is not followed.
+
+    A path whose parent is a file here (``ingest/x.parquet/part-0.parquet`` beside a
+    file ``ingest/x.parquet``) raises :class:`BlockedPath` rather than the bare
+    ``NotADirectoryError``, so the plan keeps it instead of stopping the run.
+    """
     try:
         return path.lstat()
     except FileNotFoundError:
         return None
+    except NotADirectoryError as exc:
+        raise BlockedPath(exc.errno, f"a folder on the path of {path} is a file here") from exc
 
 
 # --------------------------------------------------------------------------------------------
@@ -766,13 +797,35 @@ def fetch(client, cfg: Config, stage: Path, commit: str, entry: Entry) -> os.sta
 # The run
 # --------------------------------------------------------------------------------------------
 
+def claimed_by(claimed: dict[str, str], path: str, repo: str) -> str | None:
+    """The other repository that already selected ``path``, a folder above it, or a file below it.
+
+    Both would write the same place: a file and a folder cannot share a name.
+    """
+    owner = claimed.get(path)
+    if owner is not None and owner != repo:
+        return owner
+    parts = path.split("/")
+    for depth in range(1, len(parts)):
+        owner = claimed.get("/".join(parts[:depth]))
+        if owner is not None and owner != repo:
+            return owner
+    below = path + "/"
+    return next((owner for other, owner in claimed.items()
+                 if owner != repo and other.startswith(below)), None)
+
+
 def plan(entries, cfg: Config, record: dict | None):
     """[(entry, action, reason)] in path order. Hashing announces itself, one line per file."""
     known = (record or {}).get("files", {})
     rows = []
     for entry in entries:
         dest = cfg.root / entry.path
-        local = lstat_or_none(dest)
+        try:
+            local = lstat_or_none(dest)
+        except BlockedPath:
+            rows.append((entry, KEPT, "a folder on its path is a file here, so it cannot be written; kept"))
+            continue
         cache: dict[str, str] = {}
 
         def digest(kind: str, dest=dest, entry=entry, local=local) -> str:
@@ -868,7 +921,13 @@ def run(cfg: Config, client, dry_run: bool) -> int:
     for number, spec in enumerate(cfg.repos, 1):
         if len(cfg.repos) > 1:
             say(f"repository {number} of {len(cfg.repos)}: {spec.repo} at {spec.revision}.")
-        outcomes.append((spec.repo, sync_repo(cfg.for_repo(spec), client, dry_run, unwritable, claimed)))
+        try:
+            code = sync_repo(cfg.for_repo(spec), client, dry_run, unwritable, claimed)
+        except OSError as exc:
+            say(f"error: {spec.repo} stopped on a local file error: {exc}. The repositories after it are "
+                "still synced.")
+            code = 1
+        outcomes.append((spec.repo, code))
     if len(outcomes) > 1:
         bad = [repo for repo, code in outcomes if code != 0]
         say("every repository is in step." if not bad else
@@ -913,14 +972,15 @@ def sync_repo(cfg: Config, client, dry_run: bool, unwritable: dict[str, str], cl
     entries = []
     refused = []
     for entry in selected:
-        owner = claimed.get(entry.path)
-        if owner is None or owner == cfg.repo:
+        owner = claimed_by(claimed, entry.path, cfg.repo)
+        if owner is None:
             entries.append(entry)
             claimed[entry.path] = cfg.repo
         else:
             refused.append(entry.path)
             say(f"error: {entry.path} is also selected by {owner}, which fetches it; it is refused here, since "
-                "two writers of one path would replace each other's file at every start. Narrow the patterns "
+                "two writers of one path (or a file where the other needs a folder) would undo each other's "
+                "work at every start. Narrow the patterns "
                 f"of {cfg.repo} or of {owner}.")
     if not entries:
         if refused:
@@ -984,7 +1044,8 @@ def sync_repo(cfg: Config, client, dry_run: bool, unwritable: dict[str, str], cl
             say(f"{entry.path} is already the dataset's content; adopted.")
             continue
         if is_manifest(entry.path):
-            siblings = [f for f in failed if folder_of(f) == folder_of(entry.path)]
+            here = folder_of(entry.path)
+            siblings = [f for f in failed if folder_of(f) == here or f.startswith(here + "/")]
             if siblings:
                 failed.append(entry.path)
                 say(f"error: {entry.path} is held back: {len(siblings)} file(s) of {folder_of(entry.path)}/ "
@@ -1059,6 +1120,8 @@ def main(argv=None, env=None, api=None) -> int:
     if not cfg.enabled:
         say(f"skipped: HF_SYNC={env.get('HF_SYNC')}; the files in ingest/ and xgboost_models/ are used as they are.")
         return 0
+    for warning in config_warnings(env, cfg):
+        say(f"warning: {warning}")
 
     previous = install_sigterm_handler()
     try:

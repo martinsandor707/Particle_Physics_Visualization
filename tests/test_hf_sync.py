@@ -1654,3 +1654,83 @@ def test_the_privilege_drop_precedes_every_write_and_network_call_with_several_r
     assert code == 0
     assert order[0] == ("drop", False) and order[1:] == [("network", REPO), ("network", REPO2)]
     assert not (root / ".cache").exists() and not (root / ".cache").is_symlink()
+
+
+# --------------------------------------------------------------------------------------------
+# Review W5: blocked paths, nested collisions, hidden components, the HF_SYNC_REPOS warning
+# --------------------------------------------------------------------------------------------
+
+def test_a_hidden_component_is_never_a_dataset_path():
+    assert hf.safe_path("ingest/ds/part-00000.parquet")
+    assert not hf.safe_path(f"ingest/.hf-sync/{FOLDER1}/last-sync.json")
+    assert not hf.safe_path("ingest/ds/.part-00000.parquet")
+    assert not hf.safe_path("xgboost_models/.cache/model.json")
+
+
+def test_a_file_where_a_folder_is_needed_is_kept_and_the_run_goes_on(root, capsys):
+    """ingest/ds is a file here, and the repository lists ingest/ds/part-*: kept, never a crash."""
+    (root / "ingest" / "ds").write_bytes(b"a file, not a folder")
+    hub = FakeHub(root, {**CONTENT, **TENX})
+    code, out = run_main(root, hub, capsys,
+                         HF_SYNC_INCLUDE="ingest/*.parquet,ingest/*/part-*.parquet,ingest/*/_manifest.json")
+    assert "a folder on its path is a file here, so it cannot be written; kept" in out
+    assert (root / "ingest" / "ds").read_bytes() == b"a file, not a folder"
+    for path in CONTENT:
+        if path.startswith("ingest/") and path.endswith(".parquet"):
+            assert (root / path).is_file(), path
+
+
+def test_a_file_one_repository_selects_blocks_a_folder_another_needs(root, capsys):
+    """Repository 1 fetches ingest/ds (a file), repository 2 lists ingest/ds/part-*: refused there."""
+    first = {**CONTENT, "ingest/ds": b"a file named like the folder"}
+    hubs = two_hubs(root, first=first)
+    code, out = run_main(root, hubs, capsys,
+                         HF_SYNC_REPOS=repos_env(f"{REPO}=ingest/*", f"{REPO2}={TENX_PATTERNS}"))
+    assert code == 1
+    assert f"error: ingest/ds/part-00000.parquet is also selected by {REPO}" in out
+    assert (root / "ingest" / "ds").read_bytes() == b"a file named like the folder"
+
+
+def test_claimed_by_sees_a_folder_above_and_a_file_below():
+    claimed = {"ingest/ds": "a/b", "ingest/x/part-0.parquet": "c/d"}
+    assert hf.claimed_by(claimed, "ingest/ds/part-0.parquet", "c/d") == "a/b"
+    assert hf.claimed_by(claimed, "ingest/x", "a/b") == "c/d"
+    assert hf.claimed_by(claimed, "ingest/ds", "a/b") is None
+    assert hf.claimed_by(claimed, "ingest/other.parquet", "a/b") is None
+
+
+def test_one_repositorys_file_error_fails_only_that_repository(root, capsys, monkeypatch):
+    real = hf.sync_repo
+    seen = []
+
+    def flaky(cfg, *args, **kwargs):
+        seen.append(cfg.repo)
+        if cfg.repo == REPO:
+            raise PermissionError(13, "Permission denied", "ingest/x")
+        return real(cfg, *args, **kwargs)
+
+    monkeypatch.setattr(hf, "sync_repo", flaky)
+    code, out = run_main(root, two_hubs(root), capsys, HF_SYNC_REPOS=BOTH)
+    assert code == 1 and seen == [REPO, REPO2]
+    assert f"error: {REPO} stopped on a local file error" in out
+    for path in TENX:
+        assert (root / path).is_file(), path
+
+
+def test_a_manifest_is_held_back_when_a_part_below_its_folder_failed(root, capsys):
+    nested = {"ingest/ds/sub/part-00000.parquet": b"N0" * 50, "ingest/ds/_manifest.json": b'{"parts": 1}'}
+    hub = FakeHub(root, nested)
+    hub.download_errors["ingest/ds/sub/part-00000.parquet"] = [OSError(28, "No space left on device")]
+    code, out = run_main(root, hub, capsys, HF_SYNC_INCLUDE="ingest/*")
+    assert code == 1
+    assert "error: ingest/ds/_manifest.json is held back" in out
+    assert not (root / "ingest" / "ds" / "_manifest.json").exists()
+
+
+def test_hf_sync_repos_without_the_single_repository_says_it_is_not_synced(root, capsys):
+    code, out = run_main(root, two_hubs(root), capsys, HF_SYNC_REPOS=f"{REPO2}={TENX_PATTERNS}")
+    assert code == 0, out
+    assert (f"warning: HF_SYNC_REPOS replaces HF_SYNC_REPO and HF_SYNC_INCLUDE, and it does not list {REPO}"
+            in out)
+    code, out = run_main(root, two_hubs(root), capsys, HF_SYNC_REPOS=BOTH)
+    assert "HF_SYNC_REPOS replaces" not in out

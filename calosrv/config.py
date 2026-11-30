@@ -184,7 +184,7 @@ def read_cgroup_memory_limit(cgroup_root: Path = CGROUP_ROOT,
     for path in candidates:
         try:
             raw = path.read_text(encoding="ascii").strip()
-        except OSError:
+        except (OSError, UnicodeDecodeError):   # unreadable, or not a cgroup file at all
             continue
         if raw == "max":
             return None
@@ -206,8 +206,12 @@ def duckdb_memory_for_container(container_gb: float) -> int:
 
     ``max(2, floor(C - 4))``: the container keeps :data:`CONTAINER_HEADROOM_GB`
     for what the buffer manager does not account for. 20 gives today's 16,
-    32 gives 28, 64 gives 60 and 128 gives 124.
+    32 gives 28, 64 gives 60 and 128 gives 124. Below 4 GiB the 2 GB floor would
+    reach the container itself, an OOM kill rather than a slow query, so such a
+    container gives half of itself, at least 1 GB (a warning says it is too small).
     """
+    if container_gb < CONTAINER_HEADROOM_GB:
+        return max(1, math.floor(container_gb / 2))
     return max(MIN_DERIVED_MEMORY_GB, math.floor(container_gb - CONTAINER_HEADROOM_GB))
 
 

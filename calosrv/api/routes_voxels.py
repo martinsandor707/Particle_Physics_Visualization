@@ -620,7 +620,8 @@ def get_voxels(
     ),
     preview: bool = Query(
         False,
-        description="Serve from the 10% unbiased sample for drag preview (exact=false).",
+        description=("Serve from the drag-preview hash sample (10%, or fewer above 100 M "
+                     "hits; exact=false)."),
     ),
 ):
     timer = Timer()

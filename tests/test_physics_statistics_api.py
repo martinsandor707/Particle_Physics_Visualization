@@ -489,7 +489,7 @@ def test_preview_serves_the_table_from_the_sample_and_keeps_the_counts_exact(
     assert exact["meta"]["exact"] is True and preview["meta"]["exact"] is False
     assert preview["meta"]["sample_percent"] == 10.0
     assert any("sample" in w for w in preview["meta"]["warnings"])
-    assert any(n.startswith("Preview: computed from a 10% unbiased sample") for n in preview["notes"])
+    assert any(n.startswith("Preview: computed from a 10% hash sample") for n in preview["notes"])
 
     database = single_client.app.state.database
     with database.read_cursor() as con:

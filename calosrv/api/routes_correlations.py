@@ -49,8 +49,9 @@ def get_correlations(
     preview: bool = Query(
         False,
         description=(
-            "Serve the hit cells from the 10% unbiased sample for drag preview (above 2 M "
-            "hits). The response is marked exact=false; the per-shower cells stay exact."
+            "Serve the hit cells from the drag-preview hash sample (10%, or fewer above "
+            "100 M hits) on tables above 2 M hits. The response is marked exact=false; "
+            "the per-shower cells stay exact."
         ),
     ),
 ):

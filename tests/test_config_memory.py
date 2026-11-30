@@ -313,3 +313,19 @@ def test_warnings_are_logged_at_load(env, caplog):
     with caplog.at_level("WARNING", logger="calosrv.config"):
         settings = load_settings()
     assert [record.getMessage() for record in caplog.records] == list(settings.config_warnings)
+
+
+def test_a_container_smaller_than_the_headroom_gives_half_of_itself():
+    """Review W5 #9: the 2 GB floor must not reach the container itself."""
+    assert duckdb_memory_for_container(3) == 1
+    assert duckdb_memory_for_container(1.5) == 1
+    assert duckdb_memory_for_container(4) == 2
+    assert duckdb_memory_for_container(5) == 2
+
+
+def test_a_cgroup_file_of_garbage_bytes_is_read_as_no_limit(tmp_path):
+    """Review W5 #10: a non-ASCII memory.max does not crash the boot."""
+    from calosrv.config import read_cgroup_memory_limit
+
+    (tmp_path / "memory.max").write_bytes(b"\xff\xfe\x00garbage")
+    assert read_cgroup_memory_limit(tmp_path) is None

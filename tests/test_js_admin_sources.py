@@ -301,13 +301,16 @@ const logs = {
     logEntry('aaaaaaaaaaaaaaaa', 'changed_one', 'done'),
     logEntry('bbbbbbbbbbbbbbbb', 'first_failed', 'failed'),
     logEntry('cccccccccccccccc', 'first_unknown', 'unknown', { json_url: null, finished_at: null }),
-    logEntry('dddddddddddddddd', 'first_interrupted', 'interrupted', { mode: 'retry' }),
+    logEntry('dddddddddddddddd', 'first_interrupted', 'interrupted'),
+    // Deleted after a failed re-ingest: a log of another mode is no first ingest (review W5 #6).
+    logEntry('2222222222222222', 'deleted_after_reingest', 'failed', { mode: 'reingest' }),
     logEntry('eeeeeeeeeeeeeeee', 'deleted_later', 'done'),
     logEntry('ffffffffffffffff', 'first_running', 'running'),
     logEntry('1111111111111111', 'changed_one', 'failed', { started_at: '2026-11-01T10:00:00+00:00' }),
   ],
   latest: { changed_one: 'aaaaaaaaaaaaaaaa', first_failed: 'bbbbbbbbbbbbbbbb', first_unknown: 'cccccccccccccccc',
-    first_interrupted: 'dddddddddddddddd', deleted_later: 'eeeeeeeeeeeeeeee', first_running: 'ffffffffffffffff' },
+    first_interrupted: 'dddddddddddddddd', deleted_later: 'eeeeeeeeeeeeeeee', first_running: 'ffffffffffffffff',
+    deleted_after_reingest: '2222222222222222' },
 };
 const served = { roots: payload.roots, experiments: [variant()] };
 out.logs = {
@@ -315,6 +318,11 @@ out.logs = {
   withLogs: admin.sourceRows(served, logs)[0].log,
   noLog: admin.sourceRows({ roots: payload.roots, experiments: [variant({ table: 'no_log', name: 'No log' })] }, logs)[0].log,
   noJsonSummary: admin.logLinks(logs, 'first_unknown'),
+  // A job under way links its own log, not the previous job's (review W5 #5).
+  activeJob: admin.logLinks(logs, 'changed_one', { job_id: '3333333333333333', status: 'running',
+    log: { url: '/api/admin/ingest-logs/3333333333333333', json_url: '/api/admin/ingest-logs/3333333333333333?format=json' } }),
+  finishedJob: admin.logLinks(logs, 'changed_one', { job_id: '3333333333333333', status: 'done',
+    log: { url: '/api/admin/ingest-logs/3333333333333333', json_url: null } }).url,
   emptyList: admin.logLinks({ logs: [], latest: {} }, 'x'),
   noTitle: admin.NO_LOG_TITLE,
   byId: [admin.logEntry(logs, 'bbbbbbbbbbbbbbbb')?.table_name, admin.logEntry(logs, 'nope'), admin.logEntry(null, 'x'), admin.logEntry(logs, null)],
@@ -710,6 +718,9 @@ def test_a_row_offers_the_log_of_its_tables_newest_job(out):
     assert log["noJsonSummary"]["json_url"] is None and log["noJsonSummary"]["url"].endswith("cccccccccccccccc")
     assert log["emptyList"]["available"] is False
     assert log["byId"] == ["first_failed", None, None, None]
+    assert log["activeJob"]["url"] == "/api/admin/ingest-logs/3333333333333333"
+    assert log["activeJob"]["json_url"].endswith("3333333333333333?format=json")
+    assert log["finishedJob"] == "/api/admin/ingest-logs/aaaaaaaaaaaaaaaa"
 
 
 def test_a_table_whose_first_ingest_failed_gets_a_row_of_its_own(out):
@@ -724,7 +735,8 @@ def test_a_table_whose_first_ingest_failed_gets_a_row_of_its_own(out):
     assert only["rows"][1][4] is None
     assert only["detail"]["first_failed"] == ("Ingest log of the ingest, started 2026-11-29 20:02 UTC, "
                                               "finished 2026-11-29 21:10 UTC.")
-    assert only["detail"]["first_interrupted"].startswith("Ingest log of the retry, started")
+    assert only["detail"]["first_interrupted"].startswith("Ingest log of the ingest, started")
+    assert "deleted_after_reingest" not in only["tables"], "only a first ingest leaves a log-only row"
     assert "finished" not in only["detail"]["first_unknown"]
     assert only["withRow"] == ["first_unknown", "first_interrupted"], "a table with an experiment row is not log-only"
     assert only["none"] == [[], [], []]

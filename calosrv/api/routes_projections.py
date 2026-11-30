@@ -174,8 +174,8 @@ def get_projections(
     preview: bool = Query(
         False,
         description=(
-            "Serve from the 10% unbiased sample for drag preview. The response "
-            "is marked exact=false."
+            "Serve from the drag-preview hash sample (10%, or fewer above 100 M hits). "
+            "The response is marked exact=false."
         ),
     ),
     frame: str = Query(

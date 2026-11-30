@@ -26,6 +26,7 @@ from the dataset manifest is reported beside them, never judged here.
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -389,6 +390,17 @@ def check_derived(
             f"No comb in the pooled profiles (lag-1 {measured}; a comb is below {threshold:+.2f})."))
 
 
+def _micrometres(value) -> str | None:
+    """A packer figure in mm as a µm phrase, or None when it is missing or not a finite number."""
+    if isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return f"{number * 1000.0:.3g} µm" if math.isfinite(number) else None
+
+
 def report_frame_rebuild(result: VerificationResult, rebuild_check: dict | None) -> None:
     """Say that the frame columns are calosrv's rebuild, and what the packer measured.
 
@@ -403,24 +415,29 @@ def report_frame_rebuild(result: VerificationResult, rebuild_check: dict | None)
             "calosrv rebuilt them from x, y, z, the energy and each shower's (θ, φ), with P₀ the "
             "energy-weighted centroid of the shower's first populated layer, so the P₀, rotation "
             "and layer checks compare calosrv with itself.")
-    columns = (rebuild_check or {}).get("columns") or {}
+    columns = rebuild_check.get("columns") if isinstance(rebuild_check, dict) else None
     if not columns:
         result.notice("frame_rebuild",
                       f"{rule} No packer check of the rebuild against the producer's columns "
                       "came with the file.")
         return
-    tolerance = rebuild_check.get("tolerance_mm")
+    if not isinstance(columns, dict):
+        # A manifest from another packer: the block is quoted as it came, never trusted to
+        # parse, so a malformed one costs a sentence, not the ingest after its whole derive.
+        result.notice("frame_rebuild",
+                      f"{rule} The file's packer check of the rebuild could not be read "
+                      "(its columns are not a table), so it is not quoted.")
+        return
     # The frame columns' own order, whatever order the manifest's JSON keeps them in.
-    order = [c for c in FRAME_REBUILT if c in columns] + sorted(c for c in columns
+    order = [c for c in FRAME_REBUILT if c in columns] + sorted(str(c) for c in columns
                                                                 if c not in FRAME_REBUILT)
     parts = []
     for column in order:
         entry = columns[column]
-        worst = entry.get("max_abs_mm") if isinstance(entry, dict) else None
-        parts.append(f"{column} {float(worst) * 1000.0:.3g} µm" if worst is not None
-                     else f"{column} not reported")
-    tolerance_text = (f"{float(tolerance) * 1000.0:.3g} µm" if tolerance is not None
-                      else "a tolerance it does not state")
+        worst = _micrometres(entry.get("max_abs_mm") if isinstance(entry, dict) else None)
+        parts.append(f"{column} {worst}" if worst is not None else f"{column} not reported")
+    tolerance_text = (_micrometres(rebuild_check.get("tolerance_mm"))
+                      or "a tolerance it does not state")
     result.notice("frame_rebuild", typographic(
         f"{rule} The packer compared the same rebuild with the producer's columns before it "
         f"dropped them: largest difference {', '.join(parts)}, against its tolerance of "

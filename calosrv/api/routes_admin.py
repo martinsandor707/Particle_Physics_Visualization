@@ -232,7 +232,9 @@ def get_experiments(request: Request, con: CursorDep, settings: SettingsDep):
     ``reference`` is the experiment's parts read in place from the drop folder
     (``{parts, state, detail}``, null when none is): ``ok``, or ``changed`` /
     ``missing`` with the sentence that also blocks Rebuild and Append. Each
-    referenced part's first and last mebibyte is read for it, whatever its time.
+    referenced part's first and last mebibyte is read once and reused while its
+    size, times and inode are unchanged (``archive.sample_fingerprint(cached=True)``);
+    the rebuild route and every commit read it again.
     """
     store = jobs_mod.get_job_store(request.app.state.database)
     active = store.active_names()

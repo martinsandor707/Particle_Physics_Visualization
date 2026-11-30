@@ -531,8 +531,16 @@ def test_a_folder_takes_no_event_offset_and_an_overlapping_append_is_refused(
         _ingest(ingested, "fold_off", folder, event_offset=10)
     assert _ingest(ingested, "fold_off", folder).ok
     before = archive.read_manifest(ingested["settings"], "fold_off")
-    with pytest.raises(EventRangeCollisionError, match="ingest the folder into a new experiment"):
-        _ingest(ingested, "fold_off", folder, mode="append")
+    from calosrv.ingest import load as load_mod
+
+    written = []
+    real_write = load_mod._write_dataset
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(load_mod, "_write_dataset",
+                      lambda *a, **k: written.append(1) or real_write(*a, **k))
+        with pytest.raises(EventRangeCollisionError, match="ingest the folder into a new experiment"):
+            _ingest(ingested, "fold_off", folder, mode="append")
+    assert written == [], "the manifest's ranges refuse the append before any part is copied"
     directory = archive.archive_path(ingested["settings"], "fold_off")
     assert sorted(p.name for p in directory.glob("part-*")) == ["part-00000.parquet",
                                                                 "part-00001.parquet"]

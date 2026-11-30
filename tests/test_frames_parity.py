@@ -205,3 +205,19 @@ def test_the_view_adds_the_derived_and_frame_columns_after_the_stored_ones():
     assert archive.relation_sql(parts).startswith("read_parquet([")
     with pytest.raises(ValueError):
         archive.relation_sql([])
+
+
+def test_a_malformed_rebuild_check_costs_a_sentence_not_the_ingest():
+    """Review W5 #11: a third-party manifest's rebuild_check is quoted, never trusted to parse."""
+    from calosrv.ingest import verify as verify_mod
+
+    for block, phrase in (
+        ({"columns": ["x_local"]}, "could not be read"),
+        ({"columns": {"x_local": {"max_abs_mm": "abc"}}, "tolerance_mm": None}, "x_local not reported"),
+        ({"columns": {"x_local": {"max_abs_mm": 0.0009}}, "tolerance_mm": "1e-3"}, "x_local 0.9 µm"),
+        ("not a block", "No packer check"),
+    ):
+        result = verify_mod.VerificationResult()
+        verify_mod.report_frame_rebuild(result, block)
+        text = " ".join(str(n) for n in result.notices)
+        assert phrase in text, (block, text)

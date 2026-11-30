@@ -315,7 +315,13 @@ export const NO_LOG_TITLE = 'No ingest log yet: logs are kept from this version 
  * none; else `{available: true, job_id, url, json_url, status}` (`json_url` null when the
  * job wrote no summary).
  */
-export function logLinks(logs, table) {
+export function logLinks(logs, table, job = null) {
+  // A job under way already writes its own log, which the listing read before it began does
+  // not hold yet: link that one, not the previous job's (review W5 #5).
+  if (jobActive(job) && job.log?.url) {
+    return { available: true, job_id: job.job_id, url: job.log.url, json_url: job.log.json_url ?? null,
+      status: job.status ?? null };
+  }
   if (!logs || typeof logs !== 'object') return null;
   const entry = logEntry(logs, logs.latest?.[table]);
   if (!entry?.url) return { available: false, title: NO_LOG_TITLE };
@@ -360,7 +366,10 @@ export function logOnlyRows(payload, logs, live = null) {
   const rows = [];
   for (const { table, entry } of logsWithoutRow(payload, logs)) {
     const text = LOG_ONLY_CHIP[entry.status];
-    if (!text || live?.has?.(entry.job_id)) continue;
+    // Only a first ingest (create_new) can leave a log without a registry row; any other
+    // mode's log belongs to an experiment deleted since, which no chip should outlive
+    // (review W5 #6).
+    if (!text || entry.mode !== 'create_new' || live?.has?.(entry.job_id)) continue;
     const started = utcText(entry.started_at);
     const finished = utcText(entry.finished_at);
     const detail = `Ingest log of the ${MODE_NAMES[entry.mode] ?? entry.mode ?? 'ingest'}`
@@ -484,7 +493,7 @@ export function sourceRows(payload, logs = null) {
       error: experiment.error ?? null,
       dataset: source.dataset ?? null,
       reference: referenceNote(experiment.reference),
-      log: logLinks(logs, experiment.table_name),
+      log: logLinks(logs, experiment.table_name, experiment.job ?? null),
     };
     row.fileText = datasetFileText(row.file, row.dataset);
     row.incomplete = incompleteText(row.dataset);

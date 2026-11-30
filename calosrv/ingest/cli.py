@@ -110,7 +110,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--no-sample", action="store_true",
-        help="Skip the 10%% preview sample table (saves time and disk).",
+        help="Skip the drag-preview hash sample table (saves time and disk).",
     )
     parser.add_argument(
         "--direct", action="store_true",

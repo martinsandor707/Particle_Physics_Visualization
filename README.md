@@ -319,8 +319,10 @@ and `/path` with the server and the repository's folder there.
    tar -C <local dir> -cf - --exclude=_manifest.json . | ssh user@server 'tar -C /path/ingest/pion_hits_10x -xf -'
    ```
 
-   A cut connection costs the part in flight: start the same command again,
-   or copy just the missing parts.
+   A cut connection can leave the part in flight truncated under its final
+   name, so a missing name is not the only sign of a gap: the check in step 3
+   finds it. Copy that part again (or start the whole command again, which
+   resends every part).
 
 3. Check the parts on the server **against the manifest**. The manifest must not
    enter the folder yet, so put a second copy of it beside, not inside, the
@@ -364,7 +366,9 @@ and `/path` with the server and the repository's folder there.
 
 5. Press **Scan now** in Admin Settings, or restart the server: the drop folder is
    scanned at start-up and on Scan now, never on a timer, so a folder copied while
-   the server runs waits for one of the two. The folder is queued once it is
+   the server runs waits for one of the two. A scan that runs after the parts and
+   before the manifest reports the folder `not_dataset` and moves on; the scan
+   after the manifest arrives queues it. The folder is queued once it is
    complete and settled (`CALOSRV_AUTO_INGEST_SETTLE_S`, 30 s by default); a scan
    that finds it still settling scans again by itself once the window has passed.
    It is read in place
@@ -373,8 +377,10 @@ and `/path` with the server and the repository's folder there.
    [free space](#free-space-check-before-an-ingest) for the tables and the spill
    but not for a second copy of the parts.
 
-To have `hf-sync` fetch a 10× repository instead, name it in `HF_SYNC_REPOS`
-([Configuration](#configuration)); it swaps each folder's manifest in after its
+To have `hf-sync` fetch a 10× repository as well, list every repository to sync
+in `HF_SYNC_REPOS`, the 1× one included ([Configuration](#configuration)): a
+non-empty list replaces `HF_SYNC_REPO` and `HF_SYNC_INCLUDE`, and `hf-sync`
+warns when it leaves the `HF_SYNC_REPO` repository out. It swaps each folder's manifest in after its
 parts, and holds it back when a part failed. Hugging Face's downloader does not
 resume (huggingface_hub 2.3.0 deletes, then downloads), so a cut connection
 costs one part, not the table.
@@ -415,10 +421,10 @@ laptop.env`, or the shell. [`.env.example`](.env.example) lists them.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `CONTAINER_MEMORY_GB` | `20` in compose; unset outside it | The container's memory in GiB, the one number a server is sized by. Compose makes it the container's `mem_limit` and `memswap_limit` (`20g`), and the service gives DuckDB `max(2, floor(C − 4))` GB of it: 20 → 16, 32 → 28, 64 → 60, 128 → 124. Unset, the service reads the container's cgroup limit (`/sys/fs/cgroup/memory.max`, or cgroup v1's `memory.limit_in_bytes`, whose "unlimited" value is ignored); with both, the smaller wins, with a warning. With neither, as outside a container, DuckDB gets 16 GB. `laptop.env` sets `7`. |
-| `DUCKDB_MEMORY_GB` | unset (follow the container) | DuckDB's memory ceiling in GB, an explicit override of the rule above, kept for existing deployments. An integer of at least 1; an empty value is unset. It is honoured as given, with a warning when it leaves the container less than 4 GB, and lowered to `max(2, floor(C − 4))` only when it reaches the container's whole size, which could only end in an OOM kill. `laptop.env` sets `4`. |
+| `CONTAINER_MEMORY_GB` | `20` in compose; unset outside it | The container's memory in GiB, the one number a server is sized by. Compose makes it the container's `mem_limit` and `memswap_limit` (`20g`), and the service gives DuckDB `max(2, floor(C − 4))` GB of it: 20 → 16, 32 → 28, 64 → 60, 128 → 124. Unset, the service reads the container's cgroup limit (`/sys/fs/cgroup/memory.max`, or cgroup v1's `memory.limit_in_bytes`, whose "unlimited" value is ignored); with both, the smaller wins: the variable silently when it is the smaller, the cgroup limit with a warning when the variable exceeds it. With neither, as outside a container, DuckDB gets 16 GB. `laptop.env` sets `7`. |
+| `DUCKDB_MEMORY_GB` | unset (follow the container) | DuckDB's memory ceiling in GB, an explicit override of the rule above, kept for existing deployments. An integer of at least 1; an empty value is unset. It is honoured as given, with a warning when it leaves the container less than 3 GB (4 GB is the recommended headroom), and lowered to `max(2, floor(C − 4))` only when it reaches the container's whole size, which could only end in an OOM kill. `laptop.env` sets `4`. |
 | `CONTAINER_MEMORY_LIMIT` | unset | Compose only, kept for older `.env` files: a size such as `20g` that, when set, wins over `CONTAINER_MEMORY_GB` for `mem_limit` and `memswap_limit` (`${CONTAINER_MEMORY_LIMIT:-${CONTAINER_MEMORY_GB:-20}g}`). The service then reads the resulting limit from its cgroup. |
-| `DUCKDB_THREADS` | derived | DuckDB's worker threads, an integer from 1 to the host's cores. Unset, empty or out of range, the derived count below applies (the last two with a warning). |
+| `DUCKDB_THREADS` | derived | DuckDB's worker threads, an integer from 1 to the host's cores. Unset or empty, the derived count below applies; a value that is not an integer from 1 to the host's cores is ignored with a warning, and the derived count applies. |
 | `CALOSRV_MAX_TEMP_GB` | unset | Upper bound on DuckDB's spill to `<data dir>/tmp`, in GB of 10⁹ bytes (a float; a deliberate choice, so it may sit below the 1 GiB floor). The cap is otherwise half the spill filesystem's free space and never below 1 GiB, with no fixed ceiling (`db/settings.py` `temp_cap_bytes`; the 64 GiB ceiling of the 1× service is gone, because the 10× study extrapolates an ingest's spill to about 92–123 GB); it is re-measured at every ingest, since the free space changes. `compute.temp_cap_bytes` in `GET /api/experiments` gives its current value. The same cap, as `min(T, S)` with `S` the source's size, is a term of the [free-space check](#free-space-check-before-an-ingest). |
 | `CALOSRV_PREVIEW_CAP_ROWS` | `10000000` | The drag preview's fixed-size sample (`ingest/derive_proj.py` `build_sample`): the sample's share is f_s = min(0.10, N_cap / N) of an experiment's N hits, N_cap this value, so the preview stays at 10% below 100 M hits and holds about N_cap rows above. The share is stored on the experiment when its preview table is built (`sample_fraction`), at ingest or rebuild, so a changed cap applies to an experiment from its next ingest or rebuild; an experiment built before the hash sample reads 10%. See [Storage](#storage-duckdb-tables-and-the-parquet-archive). |
 | `CALOSRV_SPACE_CHECK_MULTIPLIER` | `1` | Scales the free space an ingest requires before it starts (`ingest/space.py`); `0` skips the check. For a Parquet file or a dataset folder R = (2·S + min(T, S) + S if copied) × this value, and a CSV keeps its factor, also times this value ([free-space check](#free-space-check-before-an-ingest)). The upload form's quoted factor is multiplied by it too. |
@@ -426,7 +432,7 @@ laptop.env`, or the shell. [`.env.example`](.env.example) lists them.
 | `HF_SYNC` | `1` | Compose only, a variable of the `hf-sync` service. `0`, `false`, `no` or `off` (any case) skips the download: the service prints one line saying so and the dashboard starts at once. |
 | `HF_SYNC_REPO` | `martinsandor707/particles_combined_all_models` | The Hugging Face dataset repository that `hf-sync` mirrors. |
 | `HF_SYNC_REVISION` | `main` | The branch, tag or commit of that repository. The sync resolves it to one commit and fetches every file at that commit. |
-| `HF_SYNC_REPOS` | empty | Compose only, passed to `hf-sync`: further Hugging Face dataset repositories to sync, opt-in, for the 10× hit tables that live in a dataset of their own. `owner/name[@revision]=pattern,pattern;owner2/name2=…`, each repository with its own patterns (a 10× repository: `owner/name=ingest/*/part-*.parquet,ingest/*/_manifest.json`, since `*` crosses `/` and a manifest needs its own pattern). Each repository keeps its own state in `ingest/.hf-sync/<owner>__<name>/` (`last-sync.json`, `stage/`); a legacy `ingest/.hf-sync/last-sync.json` is adopted without re-hashing. Each folder's `_manifest.json` is swapped in after its parts, and held back, with exit code 1, when a part failed. A path two repositories both select is refused in the later one, and a malformed entry exits 1 before anything is downloaded. Empty (the default) syncs `HF_SYNC_REPO` alone, the 1× dataset; the 10× repository is never downloaded unless it is named. |
+| `HF_SYNC_REPOS` | empty | Compose only, passed to `hf-sync`: the Hugging Face dataset repositories to sync, when set, for the 10× hit tables that live in a dataset of their own. A non-empty list **replaces** `HF_SYNC_REPO` and `HF_SYNC_INCLUDE`, so list the 1× repository in it too, with its patterns, to keep it synced (e.g. `martinsandor707/particles_combined_all_models=ingest/*.parquet,xgboost_models/*.json;owner/name=ingest/*/part-*.parquet,ingest/*/_manifest.json`, the 1× repository with its default patterns); `hf-sync` warns when the `HF_SYNC_REPO` repository is not in it. `owner/name[@revision]=pattern,pattern;owner2/name2=…`, each repository with its own patterns (a 10× repository: `owner/name=ingest/*/part-*.parquet,ingest/*/_manifest.json`, since `*` crosses `/` and a manifest needs its own pattern). Each repository keeps its own state in `ingest/.hf-sync/<owner>__<name>/` (`last-sync.json`, `stage/`); a legacy `ingest/.hf-sync/last-sync.json` is adopted without re-hashing. Each folder's `_manifest.json` is swapped in after its parts, and held back, with exit code 1, when a part failed. A path two repositories both select is refused in the later one, and a malformed entry exits 1 before anything is downloaded. Empty (the default) syncs `HF_SYNC_REPO` alone, the 1× dataset; the 10× repository is never downloaded unless it is named. |
 | `HF_SYNC_INCLUDE` | `ingest/*.parquet,xgboost_models/*.json` | Comma-separated patterns, matched as `hf` matches them (`*` also crosses `/`). Only paths that match and begin with `ingest/` or `xgboost_models/` are fetched, and `ingest/README.md` never. Narrow it on a small machine. |
 | `HF_SYNC_OVERWRITE` | `0` | `1` lets the sync replace a local file that changed since the last sync, or that differs from the dataset's on a first sync. At `0` such a file is kept and reported. |
 | `HF_SYNC_ROOT` | `/sync` | Inside the `hf-sync` container, where the two folders are mounted. Compose does not set it; the tests do. |
@@ -687,7 +693,8 @@ scan never reads it. It holds one folder per synced repository,
 `<owner>__<name>/`, each with its own `stage/` and `last-sync.json`; an
 installation from before several repositories had one `last-sync.json` and one
 `stage/` directly in `.hf-sync/`, and the first start moves them into the
-default repository's folder without hashing its files again. The paragraphs
+folder of the repository that record names, when that repository is configured
+and has no record of its own yet, without hashing its files again. The paragraphs
 below describe one repository's folder.
 
 - `stage/` (inside the repository's folder) is where Hugging Face's downloader writes, with its metadata and
@@ -899,7 +906,7 @@ data/ingest-logs/<table>/<UTC stamp>_<job_id>_<mode>.json    the same facts, mac
   kilobytes, and the history of what ingests cost is the point.
 - **Download** them with `GET /api/admin/ingest-logs` (the list, newest first,
   read from the folder, so it includes a table whose first ingest failed before
-  any registry row existed) and `GET /api/admin/ingest-logs/{job_id}` (the
+  any registry row existed, and `latest`, each table's newest job id) and `GET /api/admin/ingest-logs/{job_id}` (the
   `.log`; `?format=json` its summary). The Admin panel's Source files rows carry
   **Download log** and **JSON** links, including a table whose first ingest
   failed.
@@ -1610,7 +1617,7 @@ the newest ingest job's line, and a button.
   by the dataset folder …".
 - **Parts read in place.** An experiment whose archive references its source
   carries `reference {parts, state, detail}` (`ok`, `changed` or `missing`; each
-  referenced part's first and last mebibyte are read for it) and
+  the first and last mebibyte of each referenced part are read once and reused while its size, times and inode are unchanged; Rebuild, Append and every commit read them again) and
   `actions.rebuild {available, reason}`. A `changed` or `missing` reference keeps
   the experiment served and blocks **Rebuild derived tables** and Append until a
   Re-ingest ([Archive by reference](#archive-by-reference)).
@@ -5902,7 +5909,7 @@ Parameters and payload fields below are the ones the checked-in contracts in
 | `POST /api/admin/auto-ingest/scan` | Scan the drop folder now. A 409 when it is off. |
 | `POST /api/upload` | Streamed multipart ingest of a CSV or Parquet file of any of the three schemas. `force_reingest=true` replaces an existing experiment, which is a 409 without it. A file of no accepted schema is a synchronous **400** carrying `expected` and `found` ([Through the browser](#through-the-browser)). Returns a job id. |
 | `POST /api/ingest-local` | Ingest a CSV or Parquet file, or a dataset folder, already under the mounted root, by path, with the same fields and the same 400 (a folder's every listed part is checked against its footer before a job is queued, and takes `event_offset` 0 only). A source inside the drop folder is read in place. A **507** carries the free-space sentence. |
-| `GET /api/local-files` | The CSV and Parquet files under that root, and its dataset folders: a folder is one entry (`format` `dataset`, `relative` ending in `/`, `parts`, its listed parts' size). |
+| `GET /api/local-files` | The CSV and Parquet files under that root, and its dataset folders: a folder is one entry (`format` `dataset`, `relative` ending in `/`, `parts`, and `size_bytes`, its listed parts' size). |
 | `GET /api/upload/{job_id}`, `GET /api/upload` | Ingest progress and result of one job, and the recent jobs. A job carries its live stage: `stage`, `stage_detail` (for a dataset folder "part k of n"), `stage_elapsed_s` and `elapsed_s`. |
 | `GET /api/upload-info` | Upload limits and the disk headroom per format, and the accepted schemas: `schemas` (each with `name`, `version`, `kind`, `label`, `summary`, `n_columns`, `columns`, `note`; both `hits_all_models` v1, 99 columns, and v2, 69, are listed) and `accepted`, the one-sentence list. `schema` still describes `hits_all_models` v1 alone. The per-format disk factors (`headroom_factors`, `local_headroom_factors`) are the worst case of the [free-space check](#free-space-check-before-an-ingest). |
 | `GET /api/admin/experiments` | **Read-only.** Source files: `roots` (`drop_folder`, `local`, `settle_s`), `experiments[]` in the order of `GET /api/experiments` (each with `status`, `error`, `source` (its `state`, `origin`, `basis`, `detail`, recorded and current size and time, `settling`), `actions` (`reingest`, `retry` and `rebuild`, each `{available, reason}`), `reference` (`{parts, state, detail}` for parts read in place, else null), `source.dataset` (a folder's `parts`, `bytes`, `present`, `incomplete`) and `job`, its newest ingest job or null), `states` and `origins`. Queues nothing. |

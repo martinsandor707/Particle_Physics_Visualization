@@ -721,7 +721,7 @@ def _notes(a: Analysis) -> list[str]:
         f"number of independent pairs the interval is worth; se_iid = 1/√(N − 3) with "
         f"N = {a.n_hits:,} hits is the naive standard error a hit count would claim.")
     if g and g < a.planned_groups:
-        where = (f"The {a.sample_percent:g}% sample holds hits from" if a.sampled
+        where = (f"The {percent_text(a.sample_percent)}% hash sample holds hits from" if a.sampled
                  else "The selection's event numbers fall into")
         notes.append(f"{where} {g} of the {a.planned_groups} jackknife groups.")
     notes.append(

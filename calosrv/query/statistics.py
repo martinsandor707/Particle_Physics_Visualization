@@ -70,6 +70,7 @@ from ..stats import describe, gaussian
 from ..text import MINUS, typographic
 from . import hit_sql, physics_cache
 from .filters import FilterSpec
+from .sampling import percent_text
 from .showers import ShowerColumns
 
 #: Bump when the cached :class:`Scan` changes shape.
@@ -417,7 +418,7 @@ def notes(
         out.append("Cells holding energy from both showers (A+B rows) are counted with shower B.")
     if sampled:
         out.append(
-            f"Preview: computed from a {percent:g}% unbiased sample of the hit rows "
+            f"Preview: computed from a {percent_text(percent)}% hash sample of the hit rows "
             f"({scan_.n_rows:,} of {n_hits:,}). The counts are the sample's, min and max are "
             "the sample's extremes, and the means and quartiles are estimates; release the "
             "slider for the exact table."

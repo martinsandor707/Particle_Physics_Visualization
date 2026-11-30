@@ -91,7 +91,8 @@ deletes a file and never touches this note.
   checked before it is swapped into place with one rename (so a file in this
   folder is never half-written, whatever stops the sync), and `last-sync.json`,
   its record of the last sync. An older `last-sync.json` directly in `.hf-sync/`
-  is adopted without re-hashing. The scan ignores it. Deleting it is safe: the next start checks every file once against the
+  is moved into the folder of the repository it names (when that repository is
+  configured) and adopted without re-hashing. The scan ignores it. Deleting it is safe: the next start checks every file once against the
   dataset, by its content, and adopts those that match.
 - **Nothing is replaced by itself.** A file whose experiment already exists, in
   any state, is skipped, and so is a file already ingested under another name

@@ -17,10 +17,12 @@ services:
       - HF_SYNC=${HF_SYNC:-1}
       - HF_SYNC_REPO=${HF_SYNC_REPO:-martinsandor707/particles_combined_all_models}
       - HF_SYNC_REVISION=${HF_SYNC_REVISION:-main}
-      # Extra Hugging Face dataset repositories, opt-in: the 10x hit tables
+      # The Hugging Face dataset repositories to sync, opt-in: the 10x hit tables
       # live in a dataset of their own, never fetched unless named here.
       # `owner/name[@revision]=pattern,pattern;owner2/name2=...`, each with its
-      # own patterns. Empty (the default) syncs HF_SYNC_REPO alone, the 1x data.
+      # own patterns. A non-empty list REPLACES HF_SYNC_REPO and HF_SYNC_INCLUDE:
+      # list the 1x repository in it too to keep it synced (hf-sync warns when
+      # it is left out). Empty (the default) syncs HF_SYNC_REPO alone, the 1x data.
       - HF_SYNC_REPOS=${HF_SYNC_REPOS:-}
       # Comma-separated globs, matched against the dataset's paths with `*`
       # crossing `/`: the same patterns as the README's `hf download`.

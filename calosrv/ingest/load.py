@@ -422,6 +422,22 @@ def _prepare(con: duckdb.DuckDBPyConnection, settings: Settings, name: str, mode
     return manifest
 
 
+def _refuse_dataset_collision(dataset, existing, incoming, written: list[Path],
+                              settings: Settings, name: str) -> None:
+    """Refuse a dataset folder whose events overlap the experiment's; remove what it wrote."""
+    if existing is None or incoming is None:
+        return
+    if incoming[0] <= existing[1] and existing[0] <= incoming[1]:
+        remove_parts(settings, name, written)
+        raise EventRangeCollisionError(
+            f"The dataset folder {dataset.label} covers event numbers {incoming[0]}-{incoming[1]}, "
+            f"which overlaps the {existing[0]}-{existing[1]} already in this experiment. "
+            "Appending would merge distinct events, and a folder's parts keep the event numbers "
+            "the packer gave them: ingest the folder into a new experiment instead.",
+            existing_range=list(existing), incoming_range=list(incoming),
+        )
+
+
 def load_dataset(
     con: duckdb.DuckDBPyConnection,
     settings: Settings,
@@ -455,20 +471,15 @@ def load_dataset(
     root = archive.archive_path(settings, name)
     root.mkdir(parents=True, exist_ok=True)
     existing = manifest.event_range() if mode == MODE_APPEND else None
+    # The manifest's ranges are known before any part is read, so a colliding append
+    # is refused before a 100 GB folder is copied; the parts' own ranges are checked
+    # again once written.
+    _refuse_dataset_collision(dataset, existing, dataset.event_range(), [], settings, name)
     written, entries = _write_dataset(con, settings, name, check,
                                       archive.next_part_index(settings, name),
                                       progress or _no_progress)
+    _refuse_dataset_collision(dataset, existing, _event_range(entries), written, settings, name)
     incoming = _event_range(entries)
-    if mode == MODE_APPEND and existing is not None and incoming is not None \
-            and incoming[0] <= existing[1] and existing[0] <= incoming[1]:
-        remove_parts(settings, name, written)
-        raise EventRangeCollisionError(
-            f"The dataset folder {dataset.label} covers event numbers {incoming[0]}-{incoming[1]}, "
-            f"which overlaps the {existing[0]}-{existing[1]} already in this experiment. "
-            "Appending would merge distinct events, and a folder's parts keep the event numbers "
-            "the packer gave them: ingest the folder into a new experiment instead.",
-            existing_range=list(existing), incoming_range=list(incoming),
-        )
     manifest.parts.extend(entries)
     if mode == MODE_CREATE_NEW:
         manifest.source_dataset = _dataset_block(settings, check)
