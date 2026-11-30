@@ -21,11 +21,26 @@ The per-hit expressions follow core.py exactly:
   sanctioned summaries are ``sum_cos_phi`` and ``sum_sin_phi``;
 * the SDs are ``stddev_samp`` (ddof = 1, pandas' default), not recovered from
   Σr²: with r ≈ 4000 mm and SD(r) ≈ 0.35 mm the cancellation would cost 10⁻⁵.
+
+**Two-shower experiments from derived version 3** take two departures from
+core.py, which the single-shower kinds never take (their features are pinned to
+the producer's aggregate at 10⁻⁹, ``ingest/feature_parity.py``):
+
+* *no direction at the axis.* A hit within :data:`DIRECTION_FLOOR_MM` of its
+  frame's z axis has no azimuth, and one within it of the frame's origin no
+  polar angle: φ or θ is NULL there, the sums and SDs skip it, and the means
+  and R̄ divide by the counts ``n_phi`` / ``n_theta`` of the hits that have
+  one. In the per-shower frames 0.007% of the hits sit on their shower's axis
+  or entry point; stored at 10⁻¹³ mm of noise their directions were arbitrary,
+  and rebuilt (``ingest/frames.py``) they are exactly 0;
+* *one sign of zero.* φ is ``atan2(y + 0.0, x + 0.0)``, so a −0.0 that an
+  archive written before −0.0 was normalised still holds gives the same φ as
+  +0.0: +π on the negative x axis, never −π.
 """
 
 from __future__ import annotations
 
-from .ddl import GROUP1_FRAMES, NEG_DEPTH_MM, group1_column
+from .ddl import GROUP1_FRAMES, NEG_DEPTH_MM, group1_column, group1_direction_column
 
 #: Each frame's coordinate columns in the archive, and their prefix in :func:`hit_sql`.
 FRAME_COORDS: dict[str, tuple[str, str, str]] = {
@@ -37,6 +52,15 @@ _PREFIX = {"abs": "a", "trn": "t", "loc": "l"}
 
 #: core.py's ``eps``.
 EPS = 1e-6
+
+#: A hit no farther than this from its frame's z axis has no azimuth, and no
+#: farther from its frame's origin no polar angle (mm). 1 µm is far below the
+#: 48 mm cell, of the order of the rebuilt frames' agreement with the
+#: producer's (0.92 µm at worst on full pion), and ten orders above the
+#: 10⁻¹³ mm noise of the stored on-axis coordinates. Measured on full pion
+#: (storage-10x research, 2026-11-28): with it one degenerate event's features
+#: still differ between the stored and the rebuilt frames, against 69 without.
+DIRECTION_FLOOR_MM = 1e-3
 
 #: The seventeen per-frame features, in core.py's key order, and the two densities.
 FEATURES: tuple[str, ...] = (
@@ -52,11 +76,16 @@ def _member_sql(member: str | None) -> str:
     return "TRUE" if member is None else f"({member})"
 
 
-def hit_sql(source: str, keep: str, members: dict[str, str | None]) -> str:
+def hit_sql(source: str, keep: str, members: dict[str, str | None], *,
+            direction_floor_mm: float | None = None, normalise_zero: bool = False) -> str:
     """One row per kept hit: energy, membership flags, and r, θ, φ in every frame.
 
     ``members`` maps a shower key to the archive predicate selecting its rows,
-    ``None`` meaning every row (a single-shower experiment).
+    ``None`` meaning every row (a single-shower experiment). With
+    ``direction_floor_mm`` a hit's φ is NULL where √(x² + y²) is at most the
+    floor and its θ where r is, in each frame's own coordinates; with
+    ``normalise_zero`` φ is ``atan2(y + 0.0, x + 0.0)``. The defaults are
+    core.py's own expressions, unchanged.
     """
     flags = ", ".join(f"{_member_sql(m)} AS m_{s}" for s, m in members.items())
     coords = ", ".join(
@@ -67,11 +96,21 @@ def hit_sql(source: str, keep: str, members: dict[str, str | None]) -> str:
         f"sqrt({p}x * {p}x + {p}y * {p}y + {p}z * {p}z) AS r_{f}"
         for f, p in _PREFIX.items()
     )
-    angles = ", ".join(
-        f"acos(greatest(-1.0, least(1.0, {p}z / CASE WHEN r_{f} = 0 THEN {EPS!r} ELSE r_{f} END))) "
-        f"AS th_{f}, atan2({p}y, {p}x) AS ph_{f}"
-        for f, p in _PREFIX.items()
-    )
+    def theta(f: str, p: str) -> str:
+        value = f"acos(greatest(-1.0, least(1.0, {p}z / CASE WHEN r_{f} = 0 THEN {EPS!r} ELSE r_{f} END)))"
+        if direction_floor_mm is None:
+            return value
+        return f"CASE WHEN r_{f} <= {float(direction_floor_mm)!r} THEN NULL ELSE {value} END"
+
+    def phi(p: str) -> str:
+        value = (f"atan2({p}y + 0.0, {p}x + 0.0)" if normalise_zero
+                 else f"atan2({p}y, {p}x)")
+        if direction_floor_mm is None:
+            return value
+        return (f"CASE WHEN sqrt({p}x * {p}x + {p}y * {p}y) <= {float(direction_floor_mm)!r} "
+                f"THEN NULL ELSE {value} END")
+
+    angles = ", ".join(f"{theta(f, p)} AS th_{f}, {phi(p)} AS ph_{f}" for f, p in _PREFIX.items())
     return (
         f"SELECT *, {angles}, sqrt(lx * lx + ly * ly) AS rl FROM ("
         f"SELECT *, {radii} FROM ("
@@ -79,12 +118,13 @@ def hit_sql(source: str, keep: str, members: dict[str, str | None]) -> str:
     )
 
 
-def aggregates(shower: str, filtered: bool) -> dict[str, str]:
+def aggregates(shower: str, filtered: bool, direction_counts: bool = False) -> dict[str, str]:
     """Column name -> aggregate SQL for one shower's Group-1 sums (the cell count excluded).
 
     ``filtered`` restricts every aggregate to the shower's rows (``m_<s>``);
     without it every row belongs to the shower. A shower with no rows has
-    NULL sums, zero counts and zero energy.
+    NULL sums, zero counts and zero energy. ``direction_counts`` adds, per
+    frame, the hits with a φ and with a θ (``ddl.GROUP1_DIRECTION_STEMS``).
     """
     def f(extra: str | None = None) -> str:
         terms = ([f"m_{shower}"] if filtered else []) + ([extra] if extra else [])
@@ -123,26 +163,40 @@ def aggregates(shower: str, filtered: bool) -> dict[str, str]:
             col("sum_cos_phi", frame): f"sum(cos({ph})){f()}",
             col("sum_sin_phi", frame): f"sum(sin({ph})){f()}",
         })
+        if direction_counts:
+            out[group1_direction_column("n_phi", shower, frame)] = f"count({ph}){f()}"
+            out[group1_direction_column("n_theta", shower, frame)] = f"count({th}){f()}"
     return out
 
 
-def scan_sql(source: str, keep: str, members: dict[str, str | None]) -> str:
-    """``SELECT event_number, <every shower's sums> ... GROUP BY event_number``."""
+def scan_sql(source: str, keep: str, members: dict[str, str | None], *,
+             direction_floor_mm: float | None = None, normalise_zero: bool = False,
+             direction_counts: bool = False) -> str:
+    """``SELECT event_number, <every shower's sums> ... GROUP BY event_number``.
+
+    The keywords are :func:`hit_sql`'s and :func:`aggregates`'; their defaults
+    give core.py's sums exactly.
+    """
     filtered = len(members) > 1 or any(m is not None for m in members.values())
     parts = []
     for shower in members:
-        parts += [f"{sql} AS {name}" for name, sql in aggregates(shower, filtered).items()]
-    return (f"SELECT event_number, {', '.join(parts)} "
-            f"FROM ({hit_sql(source, keep, members)}) GROUP BY event_number")
+        parts += [f"{sql} AS {name}"
+                  for name, sql in aggregates(shower, filtered, direction_counts).items()]
+    hits = hit_sql(source, keep, members, direction_floor_mm=direction_floor_mm,
+                   normalise_zero=normalise_zero)
+    return f"SELECT event_number, {', '.join(parts)} FROM ({hits}) GROUP BY event_number"
 
 
-def feature_sql(feature: str, frame: str, shower: str = "a", alias: str = "") -> str:
+def feature_sql(feature: str, frame: str, shower: str = "a", alias: str = "",
+                counts: bool = False) -> str:
     """One core.py feature of one shower in one frame, from the stored sums.
 
     The ``sum_r = 0`` branch of core.py (one hit sitting at the frame origin,
     which only the per-shower frames' P0 hit can) is reproduced: r, θ and φ
     statistics are zero there. ``std_r`` of a single hit is NULL, as pandas'
-    ddof = 1 SD is NaN.
+    ddof = 1 SD is NaN. With ``counts`` (two-shower, derived version 3) the
+    means of θ and φ divide by the hits that have a direction, ``n_theta`` and
+    ``n_phi``, and are NULL where none has.
     """
     p = f"{alias}." if alias else ""
 
@@ -150,6 +204,8 @@ def feature_sql(feature: str, frame: str, shower: str = "a", alias: str = "") ->
         return p + group1_column(stem, shower, frame if per_frame else None)
 
     n = c("n_hits", False)
+    n_theta = f"nullif({p}{group1_direction_column('n_theta', shower, frame)}, 0)" if counts else n
+    n_phi = f"nullif({p}{group1_direction_column('n_phi', shower, frame)}, 0)" if counts else n
     e = c("e_dep", False)
     width = f"greatest({c('x_max')} - {c('x_min')}, {EPS!r})"
     height = f"greatest({c('y_max')} - {c('y_min')}, {EPS!r})"
@@ -169,8 +225,8 @@ def feature_sql(feature: str, frame: str, shower: str = "a", alias: str = "") ->
         "std_r": f"CASE WHEN {flat} THEN 0.0 ELSE {c('sd_r')} END",
         "max_r": f"CASE WHEN {flat} THEN 0.0 ELSE {c('max_r')} END",
         "weighted_r_mean": f"CASE WHEN {e} > 0 THEN {c('sum_er')} / {e} END",
-        "avg_theta": f"CASE WHEN {flat} THEN 0.0 ELSE {c('sum_theta')} / {n} END",
-        "avg_phi": f"CASE WHEN {flat} THEN 0.0 ELSE {c('sum_phi')} / {n} END",
+        "avg_theta": f"CASE WHEN {flat} THEN 0.0 ELSE {c('sum_theta')} / {n_theta} END",
+        "avg_phi": f"CASE WHEN {flat} THEN 0.0 ELSE {c('sum_phi')} / {n_phi} END",
         "angular_spread": f"CASE WHEN {flat} THEN 0.0 ELSE {c('sd_theta')} + {c('sd_phi')} END",
         "numerical_density": f"({n} / {volume})",
         "energy_density": f"({e} / {volume})",
@@ -187,10 +243,17 @@ def circular_mean_sql(frame: str, shower: str = "a", alias: str = "") -> str:
             f"{p}{group1_column('sum_cos_phi', shower, frame)})")
 
 
-def resultant_sql(frame: str, shower: str = "a", alias: str = "") -> str:
-    """The mean resultant length R̄ of φ, in [0, 1]."""
+def resultant_sql(frame: str, shower: str = "a", alias: str = "", counts: bool = False) -> str:
+    """The mean resultant length R̄ of φ, in [0, 1].
+
+    Over every hit, or with ``counts`` over the hits that have an azimuth
+    (``n_phi``; NULL where none has).
+    """
     p = f"{alias}." if alias else ""
     c = f"{p}{group1_column('sum_cos_phi', shower, frame)}"
     s = f"{p}{group1_column('sum_sin_phi', shower, frame)}"
-    n = f"{p}{group1_column('n_hits', shower)}"
+    if counts:
+        n = f"nullif({p}{group1_direction_column('n_phi', shower, frame)}, 0)"
+    else:
+        n = f"{p}{group1_column('n_hits', shower)}"
     return f"(sqrt({c} * {c} + {s} * {s}) / {n})"

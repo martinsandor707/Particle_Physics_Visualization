@@ -4,7 +4,8 @@ Every ``CREATE TABLE`` in the application is built here, and :data:`HIT_COLUMNS`
 is the single source of truth for the 99-column ``hits_all_models`` input
 schema - the CSV reader in ``calosrv/ingest/csv_spec.py`` and the Parquet
 archive in ``calosrv/db/archive.py`` both derive from it rather than restating
-it, so the three can never drift apart.
+it, so the three can never drift apart. The 69-column packaged layout,
+:data:`HIT_COLUMNS_V2`, is derived from it too.
 
 The same module owns the *vocabulary* of the multi-model data - the three
 networks, the three frames each was trained in, the four CAM columns per
@@ -50,6 +51,8 @@ MODEL_FIELDS: tuple[str, ...] = (
 #: ``*_shapcam_energy`` are CAM x E_voxel rescaled per event or per shower;
 #: summed over hits they double-count voxel energy, so they stay archival and
 #: the energy-weighted channels are computed from the raw CAM and hit energy.
+#: A ``hits_all_models`` v2 file does not carry them at all
+#: (:data:`NOT_CARRIED_V2`), and nothing here needs them.
 RAW_CAMS: tuple[str, ...] = ("gradcam", "shapcam")
 
 #: ``particle_origin`` codes in the projection table. 'A+B' rows - 422 in the
@@ -193,6 +196,52 @@ HIT_COLUMNS: tuple[tuple[str, str], ...] = _hit_columns()
 
 HIT_COLUMN_NAMES: tuple[str, ...] = tuple(name for name, _ in HIT_COLUMNS)
 
+# ------------------------------------------------- hits_all_models v2 --
+#
+# ``tools/pack_hits.py`` packages the two-shower tables as ``hits_all_models``
+# v2: the v1 layout without thirty columns, by the project's decisions of
+# 2026-11-28. The archive stores a v2 file as it arrives, and its read view
+# (``archive.relation_sql``) adds back the columns a derive step reads, so every
+# step sees the v1 names it reads today:
+#
+# * the six exactly derivable columns, rebuilt by :data:`DERIVED_ON_READ`;
+# * the six per-shower frame columns, rebuilt at ingest from x, y, z, the
+#   energy and the shower's angles (``ingest/frames.py``), the rule the
+#   producer's own columns were checked against by the packer;
+# * the 18 energy-weighted attention maps are never rebuilt: nothing here reads
+#   them (the energy-weighted channels come from the raw CAM times the hit
+#   energy), and they cannot be rebuilt, since voxel membership is not stored.
+
+#: The v1 columns a v2 file leaves out because each is an exact function of
+#: columns it carries, as ``(column, SQL over the stored columns)``. The packer
+#: checks every rule on every row before it drops a column. The bins hold 0-19,
+#: so ``UTINYINT`` as in v1; a momentum outside [0, 256) fails the cast loudly.
+DERIVED_ON_READ: dict[str, str] = {
+    "incoming_momentum_bin_A": "CAST(floor(incoming_momentum_A) AS UTINYINT)",
+    "incoming_momentum_bin_B": "CAST(floor(incoming_momentum_B) AS UTINYINT)",
+    "angle_local_true": "angle_absolute_true",
+    "angle_trans_true": "angle_absolute_true",
+    "energy_local_true": "energy_absolute_true",
+    "energy_trans_true": "energy_absolute_true",
+}
+
+#: The 18 energy-weighted attention maps a v2 file does not carry.
+NOT_CARRIED_V2: tuple[str, ...] = tuple(
+    csv_model_column(m, f, k)
+    for m in MODELS for f in CSV_FRAMES for k in ("gradcam_energy", "shapcam_energy")
+)
+
+#: The per-shower frame columns a v2 file leaves out and the read view rebuilds.
+FRAME_REBUILT: tuple[str, ...] = ("x_trans", "y_trans", "z_trans", "x_local", "y_local", "z_local")
+
+#: The 69 columns of a ``hits_all_models`` v2 file, in file order: v1's order
+#: with the thirty above removed, which is ``pack_hits.py``'s ``output_columns``.
+HIT_COLUMNS_V2: tuple[tuple[str, str], ...] = tuple(
+    (name, sql_type) for name, sql_type in HIT_COLUMNS
+    if name not in DERIVED_ON_READ and name not in NOT_CARRIED_V2 and name not in FRAME_REBUILT
+)
+assert len(HIT_COLUMNS_V2) == 69, len(HIT_COLUMNS_V2)
+
 #: The columns that are legitimately empty: every ``centroid_A_*`` coordinate and
 #: the three ``centroid_AB_distance*`` columns, in the events where shower A
 #: deposited nothing (57 on the production file). No A centroid exists there, so
@@ -312,8 +361,10 @@ def _proj_columns() -> tuple[tuple[str, str, str], ...]:
         ("e1", "REAL", "incoming_momentum_A, per-event constant"),
         ("e2", "REAL", "incoming_momentum_B, per-event constant"),
         ("d", "REAL", "laboratory centroid_AB_distance, per-event constant, NULLable"),
-        ("ovl", "SMALLINT", "overlap class, per-event constant"),
     ]
+    # No ``ovl``: the overlap class is a per-event constant that every reader
+    # takes from the event table (``event_.ovl``), so it was dropped here with
+    # derived version 3.
     return tuple(columns)
 
 
@@ -359,7 +410,7 @@ def create_proj_table(
     x Grad-CAM / Shap-CAM), the three segmentation networks' voxel fractions and
     the per-event filter columns. DuckDB is columnar, so a query reads only the
     handful of these it names; the per-event constants (``event_number``,
-    ``e1``, ``e2``, ``d``, ``ovl``) compress to almost nothing. A single-shower
+    ``e1``, ``e2``, ``d``) compress to almost nothing. A single-shower
     experiment passes :data:`PROJ_SINGLE_COLUMNS`.
     """
     # The separating comma goes before each line's comment, never after it.
@@ -540,6 +591,38 @@ def group1_columns(showers: tuple[str, ...]) -> tuple[tuple[str, str], ...]:
 #: Group-1 for both showers ('A+B' rows counted with B, as everywhere else).
 EVENT_COLUMNS_V2: tuple[tuple[str, str], ...] = EVENT_COLUMNS + group1_columns(("a", "b"))
 
+#: Per-frame counts of the hits that have a direction, named
+#: ``{stem}_{shower}_{frame}`` like the Group-1 frame stems. From derived
+#: version 3 a two-shower hit has no azimuth within ``group1.DIRECTION_FLOOR_MM``
+#: of its frame's axis and no polar angle within it of the frame's origin: the
+#: rebuilt per-shower frames put such hits exactly on the axis, where the stored
+#: coordinates had 10⁻¹³ mm of noise, so their directions were arbitrary. Their
+#: φ and θ are NULL, the sums skip them, and the means and R̄ divide by these
+#: counts instead of the hit count.
+GROUP1_DIRECTION_STEMS: tuple[tuple[str, str], ...] = (("n_phi", "BIGINT"), ("n_theta", "BIGINT"))
+
+
+def group1_direction_column(stem: str, shower: str, frame: str) -> str:
+    """A direction count of one shower in one frame, e.g. ``n_phi_a_loc``."""
+    _check(stem, tuple(s for s, _ in GROUP1_DIRECTION_STEMS), "Group-1 direction count")
+    _check(shower, ("a", "b"), "shower")
+    _check(frame, GROUP1_FRAMES, "Group-1 frame")
+    return f"{stem}_{shower}_{frame}"
+
+
+def group1_direction_columns(showers: tuple[str, ...]) -> tuple[tuple[str, str], ...]:
+    """Every direction count for the given showers, as ``(name, type)``: six per shower."""
+    return tuple(
+        (group1_direction_column(stem, shower, frame), sql_type)
+        for shower in showers for frame in GROUP1_FRAMES for stem, sql_type in GROUP1_DIRECTION_STEMS
+    )
+
+
+#: The two-shower event table from derived version 3: version 2's columns, then
+#: the direction counts for both showers. The single-shower layout is untouched:
+#: its features are pinned to the producer's aggregate, which has no such rule.
+EVENT_COLUMNS_V3: tuple[tuple[str, str], ...] = EVENT_COLUMNS_V2 + group1_direction_columns(("a", "b"))
+
 
 def _event_single_columns() -> tuple[tuple[str, str], ...]:
     columns: list[tuple[str, str]] = [
@@ -654,8 +737,8 @@ def create_event_table(
     no re-scan of the 24 million hit rows. The angle and energy networks predict
     one value per shower, so those live here too, once per event and shower.
     The other kinds pass :data:`EVENT_SINGLE_COLUMNS` or
-    :data:`EVENT_FEATURE_COLUMNS`, and two-shower derived version 2 passes
-    :data:`EVENT_COLUMNS_V2`.
+    :data:`EVENT_FEATURE_COLUMNS`, and two-shower derived version 3 passes
+    :data:`EVENT_COLUMNS_V3`.
     """
     body = ",\n    ".join(f"{name} {sql_type}" for name, sql_type in columns)
     return f"CREATE TABLE IF NOT EXISTS {quote(physical)} (\n    {body}\n);"

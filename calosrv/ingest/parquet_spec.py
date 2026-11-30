@@ -17,7 +17,12 @@ narrowed to REAL is reported with what it costs: float32 round-off, at most
 
 Two Parquet spellings are normalised to what the CSV reader produces: an empty
 string in a text column the schema allows to be empty is NULL, as an empty CSV
-field is, and a BOOLEAN where the schema stores 0/1 becomes 0/1.
+field is, and a BOOLEAN where the schema stores 0/1 becomes 0/1. A schema with
+``normalise_zero`` (the two-shower layouts) also reads every float as
+``value + 0.0``, so a −0.0 is stored as +0.0, exactly as the CSV reader does:
+DuckDB's dictionary-encoded Parquet writer merges +0.0 and −0.0 into whichever
+it met first, so an archive that kept both signs would hand φ = atan2(±0, x < 0)
+= ±π to the derive at random, and two ingests of one sorted file would differ.
 
 DuckDB's own Parquet reader does all of this; pyarrow is not needed.
 """
@@ -45,6 +50,9 @@ _TARGET_INTEGERS = frozenset({"INTEGER", "SMALLINT", "BIGINT", "UTINYINT"})
 
 #: pandas writes a non-default index as a column like this. It is not data.
 _PANDAS_INDEX = re.compile(r"^__index_level_\d+__$")
+
+#: The pinned float types, the targets a −0.0 can reach.
+FLOAT_TARGETS = frozenset({"REAL", "DOUBLE"})
 
 
 def _literal(path: Path) -> str:
@@ -218,7 +226,10 @@ def select_sql(path: Path, event_offset: int = 0, check: SourceCheck | None = No
     INT64 part beside INT32 ones. NaN becomes NULL in the undefined-separation
     columns the check found it in, an empty string NULL in the text columns
     the schema allows to be empty, and the rows are written in the schema's
-    archive order when it has one.
+    archive order when it has one. A schema with ``normalise_zero`` reads every
+    float as ``CAST(value + 0.0 AS type)``: the addition turns −0.0 into +0.0
+    and nothing else, and sits inside the cast so the column keeps its pinned
+    type (DuckDB 1.5.5 does not fold it away).
     """
     schema = check.schema if check else schemas.DEFAULT
     to_null = set(check.nan_as_null) if check else set()
@@ -229,6 +240,8 @@ def select_sql(path: Path, event_offset: int = 0, check: SourceCheck | None = No
             value = f"CAST({column} + {int(event_offset)} AS {sql_type})"
         elif name in schema.empty_is_null:
             value = f"NULLIF(CAST({column} AS VARCHAR), '')"
+        elif schema.normalise_zero and sql_type in FLOAT_TARGETS:
+            value = f"CAST({column} + 0.0 AS {sql_type})"
         else:
             value = f"CAST({column} AS {sql_type})"
         if name in to_null:

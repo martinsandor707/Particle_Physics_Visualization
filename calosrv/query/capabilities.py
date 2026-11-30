@@ -10,9 +10,12 @@ decides both what a card shows and what its route answers.
 Three things decide a gate: the experiment's kind (two showers with networks,
 one shower with hits and species, or event-level features only), what was
 measured at ingest (a lattice, the per-shower frame extents), and whether its
-derived tables are current - a two-shower experiment ingested before the
-Group-1 columns and the layer and profile tables existed is served as before,
-with the panels that need those tables off until it is rebuilt.
+derived tables exist - a two-shower experiment ingested before the Group-1
+columns and the layer and profile tables existed (derived version 1) is served
+as before, with the panels that need those tables off until it is rebuilt. A
+two-shower experiment of derived version 2 has every table its panels read, so
+it is fully served; its notice says a rebuild applies the newer derived-table
+rules.
 
 A fourth decides the XGBoost views of an aggregate experiment: whether its
 source file pairs with shipped models, and whether their analysis is done and
@@ -134,9 +137,38 @@ _NOT_YET_SINGLE = "Not yet available for single-shower experiments."
 _NOT_IMPLEMENTED = "Not served by this release yet."
 
 
+#: The derived version from which a two-shower experiment has the Group-1
+#: columns and the layer and profile tables every panel reads.
+TWO_SHOWER_TABLES_VERSION = 2
+
+
+def _two_shower_tables(record: ExperimentRecord) -> bool:
+    """Whether a two-shower experiment has the tables its feature and profile panels read."""
+    return (record.derived_version or 1) >= TWO_SHOWER_TABLES_VERSION
+
+
 def _stale(record: ExperimentRecord) -> str:
+    """Why an experiment's derived tables are older than this release's, and what a rebuild does.
+
+    Below version 2 the tables some panels read are missing, and those panels
+    are shut until a rebuild. A two-shower experiment of version 2 has them all
+    and is served as before; a rebuild applies this release's rules.
+    """
+    version = record.derived_version or 1
+    if record.kind == ddl.KIND_TWO_SHOWER and version >= TWO_SHOWER_TABLES_VERSION:
+        current = schemas.DERIVED_VERSION[ddl.KIND_TWO_SHOWER]
+        rules = ["no hit has a direction within 1 µm of its shower's axis or entry point",
+                 "−0.0 is read as +0.0"]
+        schema = record.schema
+        if schema is not None and schema.frames_rebuilt:
+            rules.append("the per-shower frames are rebuilt from the hits")
+        return (
+            f"Built by an earlier release (derived tables v{version}, current v{current}); it is "
+            "served as before. A rebuild from its archive (Admin Settings › Rebuild derived "
+            f"tables) applies this release's derived-table rules: {'; '.join(rules)}."
+        )
     return (
-        f"Built by an earlier release (derived tables v{record.derived_version or 1}); the "
+        f"Built by an earlier release (derived tables v{version}); the "
         "per-event feature columns and the layer and profile tables it needs exist after a "
         "rebuild from the experiment's archive (Admin Settings › Rebuild derived tables)."
     )
@@ -250,7 +282,11 @@ def of(record: ExperimentRecord) -> Capabilities:
     hits = traits.has_hits
     lattice = hits and record.lattice is not None
     bounds = hits and record.frame_bounds is not None
-    current = record.derived_status == "current"
+    # The panels below read Group-1 and the layer and profile tables. A
+    # two-shower experiment has them from derived version 2, so a version-2
+    # experiment stays open when the current version moves on; the single-shower
+    # kinds have had them since their first version.
+    tables = _two_shower_tables(record) if two else record.derived_status == "current"
     networks = traits.has_networks
 
     def single_ready(name: str) -> bool:
@@ -299,7 +335,7 @@ def of(record: ExperimentRecord) -> Capabilities:
     hit_gate("correlation", True, "")
     hit_gate("statistics", True, "")
     for name in ("profile-w", "profile-r", "negative-depth"):
-        hit_gate(name, current, _stale(record))
+        hit_gate(name, tables, _stale(record))
 
     # Page 2. On the aggregate kind the performance cards draw the XGBoost series.
     xgb_open, xgb_reason, runs = model_runs(record)
@@ -315,7 +351,7 @@ def of(record: ExperimentRecord) -> Capabilities:
         if kind == ddl.KIND_SINGLE_EVENTS:
             gate(name, True)
         else:
-            hit_gate(name, current, _stale(record))
+            hit_gate(name, tables, _stale(record))
     hit_gate("vox-event", lattice, _NO_LATTICE)
     hit_gate("vox-ensemble", bounds, _NO_FRAME_BOUNDS)
     # A channel of either 3-D view: the event cubes need only the lattice, so a

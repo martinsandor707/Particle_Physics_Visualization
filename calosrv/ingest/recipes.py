@@ -5,7 +5,9 @@ Everything after the archive is per kind. ``pipeline.run_ingest`` and
 dispatches on the input schema's kind:
 
 * **two-shower hits** - lattice, projection, event table with Group-1, layers,
-  profiles, preview sample, verification (derived version 2);
+  profiles, preview sample, verification (derived version 3). A
+  ``hits_all_models`` v2 archive first gets its per-shower entry points
+  (``frames.py``), from which its read view rebuilds the frame columns;
 * **single-shower hits** - the same tables in the single-shower layout, plus
   the species facts the catalogue advertises (derived version 1);
 * **single-shower events** - the feature table alone: no hits, no lattice.
@@ -33,7 +35,7 @@ from ..db.schemas import InputSchema
 from ..errors import IngestError
 from . import (
     derive_events, derive_events_single, derive_features, derive_layers, derive_profiles,
-    derive_proj, formats, lattice_fit, verify as verify_mod, verify_events, verify_single,
+    derive_proj, formats, frames, lattice_fit, verify as verify_mod, verify_events, verify_single,
 )
 from .result import IngestResult, _Stopwatch
 from .source_check import SourceCheck
@@ -44,7 +46,9 @@ log = logging.getLogger(__name__)
 #: shares of wall time and only turn a stage into a percentage.
 STAGES_BY_KIND: dict[str, tuple[tuple[str, str, float], ...]] = {
     KIND_TWO_SHOWER: (
-        ("archive", "Writing the Parquet archive", 0.42),
+        ("archive", "Writing the Parquet archive", 0.41),
+        # A v2 archive only: the entry points its read view rebuilds the frames from.
+        ("frames", "Rebuilding the per-shower frames (P₀)", 0.01),
         ("lattice", "Measuring the detector lattice", 0.03),
         ("projection", "Building the projection table", 0.16),
         ("events", "Building per-event statistics", 0.15),
@@ -94,6 +98,9 @@ class DeriveContext:
     progress: Callable[[str, str], None]
     part_rows: int | None = None
     check: SourceCheck | None = None
+    #: The TEMP table of the showers' entry points while a frames-rebuilt
+    #: derive runs (``frames.build_p0_table``); None otherwise.
+    p0_table: str | None = None
 
     @property
     def kind(self) -> str:
@@ -104,8 +111,18 @@ class DeriveContext:
         return self.record.table_name
 
     @property
-    def relation(self) -> str:
+    def stored_relation(self) -> str:
+        """The archive's stored columns, exactly as written: for the steps that read no other."""
         return archive.relation_sql(archive.part_paths(self.settings, self.name, self.manifest))
+
+    @property
+    def relation(self) -> str:
+        """The archive as every derive step reads it: the stored columns, plus what a
+        ``hits_all_models`` v2 file leaves out - its derivable columns and, once
+        the P0 table exists, its rebuilt per-shower frames."""
+        frame_sql = frames.frame_columns(self.p0_table) if self.p0_table is not None else None
+        return archive.relation_sql(archive.part_paths(self.settings, self.name, self.manifest),
+                                    derived=self.schema.derived_on_read, frames=frame_sql)
 
     def stage(self, key: str) -> None:
         self.progress(key, self.kind)
@@ -132,7 +149,8 @@ def derive(ctx: DeriveContext) -> IngestResult:
 
 def _lattice(ctx: DeriveContext):
     ctx.stage("lattice")
-    lattice = lattice_fit.measure_lattice(ctx.con, ctx.relation)
+    # x, y and z only: stored in every layout, so no view is needed.
+    lattice = lattice_fit.measure_lattice(ctx.con, ctx.stored_relation)
     pitch = lattice_fit.layer_pitch(lattice.z.coords)
     # Persist the lattice before the derived tables are verified: the
     # lattice-bounds check reads it, and would otherwise skip itself silently.
@@ -218,7 +236,56 @@ def _apply_bounds(record: registry.ExperimentRecord, bounds: dict[str, Any]) -> 
 
 # ---------------------------------------------------------------- recipes --
 
+def _with_frames(ctx: DeriveContext, recipe: Callable[[DeriveContext], IngestResult]) -> IngestResult:
+    """Run ``recipe`` with the P0 table of a frames-rebuilt archive, and drop it afterwards.
+
+    The table is built once, from the stored columns, before the first step
+    that reads a frame column. It is dropped when the recipe ends, whether it
+    returns or raises. Inside ``rebuild_atomic``'s or ``reingest_atomic``'s
+    transaction a failed step leaves the transaction aborted, which refuses
+    the DROP; the TEMP table then goes with the caller's ROLLBACK, so the
+    refusal is logged and the recipe's own error is the one that propagates.
+    """
+    if not ctx.schema.frames_rebuilt:
+        return recipe(ctx)
+    ctx.stage("frames")
+    table = frames.p0_table_name(ctx.name)
+    n_showers = frames.build_p0_table(ctx.con, ctx.stored_relation, table)
+    ctx.p0_table = table
+    log.info("Entry points P0 of %s shower(s) of %r built for the frame rebuild", f"{n_showers:,}",
+             ctx.name)
+    ctx.watch.mark("frames")
+    try:
+        return recipe(ctx)
+    finally:
+        ctx.p0_table = None
+        try:
+            frames.drop_p0_table(ctx.con, table)
+        except duckdb.Error as exc:
+            log.info("P0 table %s not dropped (%s); the transaction's rollback removes it",
+                     table, exc)
+
+
 def derive_two_shower(ctx: DeriveContext) -> IngestResult:
+    return _with_frames(ctx, _derive_two_shower)
+
+
+def _momentum_bin_notice(ctx: DeriveContext, verification: verify_mod.VerificationResult,
+                         bins: dict[str, Any]) -> None:
+    """Say how the momentum bins were obtained: derived on read, or as the producer wrote them."""
+    derived = dict(ctx.schema.derived_on_read)
+    if "incoming_momentum_bin_A" in derived:
+        verification.notice(
+            "momentum_bin_rule",
+            f"The file does not carry incoming_momentum_bin_A/B ({ctx.schema.label}); the bins "
+            "are derived as ⌊incoming_momentum⌋ when the archive is read.")
+    elif bins["n_off_rule"]:
+        verification.warn("momentum_bin_rule",
+                          f"incoming_momentum_bin_A/B differ from ⌊incoming_momentum⌋ in "
+                          f"{bins['n_off_rule']:,} shower(s); the bins are kept as written.")
+
+
+def _derive_two_shower(ctx: DeriveContext) -> IngestResult:
     con, name, record = ctx.con, ctx.name, ctx.record
     lattice, pitch = _lattice(ctx)
 
@@ -244,13 +311,12 @@ def derive_two_shower(ctx: DeriveContext) -> IngestResult:
         lattice_n=(lattice.x.n, lattice.y.n, lattice.z.n),
         depth_mm=float(lattice.z.hi - lattice.z.lo),
         source_format=ctx.source_format, lattice=lattice, removed_rows=sanitation.removed,
+        schema=ctx.schema,
+        rebuild_check=(ctx.manifest.source_dataset or {}).get("rebuild_check"),
     )
     verify_mod.check_derived(verification, con, name, ("a", "b"), profiles)
     bins = momentum_bins(con, name, two=True)
-    if bins["n_off_rule"]:
-        verification.warn("momentum_bin_rule",
-                          f"incoming_momentum_bin_A/B differ from ⌊incoming_momentum⌋ in "
-                          f"{bins['n_off_rule']:,} shower(s); the bins are kept as written.")
+    _momentum_bin_notice(ctx, verification, bins)
     ctx.watch.mark("verify")
 
     counts = con.execute(

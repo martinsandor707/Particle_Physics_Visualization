@@ -41,6 +41,9 @@ from ..errors import IngestError
 #: rows: an affected event has the fields empty on every one of its rows.
 NULL_STRING = ""
 
+#: The pinned float types, the columns a −0.0 can reach.
+_FLOAT_TARGETS = frozenset({"REAL", "DOUBLE"})
+
 
 def columns_clause(schema: InputSchema = schemas.DEFAULT) -> str:
     """The ``columns = {...}`` argument for ``read_csv``."""
@@ -73,18 +76,24 @@ def select_sql(path: Path, event_offset: int = 0,
 
     The offset shifts the schema's event key. A schema with an archive order
     writes its part sorted by it, so each row group holds whole, contiguous
-    events and a CSV- and a Parquet-sourced part agree row for row.
+    events and a CSV- and a Parquet-sourced part agree row for row. A schema
+    with ``normalise_zero`` reads every float as ``CAST(value + 0.0 AS type)``,
+    so a ``-0.0`` field is stored as +0.0, as the Parquet reader does
+    (``parquet_spec.select_sql`` says why).
     """
     key = schema.event_key
     sql_type = schema.types[key]
-    projected = ", ".join(
-        # Cast back to the pinned type: an offset that overflows it is an
-        # error here, not an INT64 part beside INT32 ones.
-        f"CAST({quote(c)} + {int(event_offset)} AS {sql_type}) AS {quote(c)}"
-        if c == key and event_offset
-        else quote(c)
-        for c in schema.names
-    )
+
+    def column(name: str, column_type: str) -> str:
+        if name == key and event_offset:
+            # Cast back to the pinned type: an offset that overflows it is an
+            # error here, not an INT64 part beside INT32 ones.
+            return f"CAST({quote(name)} + {int(event_offset)} AS {sql_type}) AS {quote(name)}"
+        if schema.normalise_zero and column_type in _FLOAT_TARGETS:
+            return f"CAST({quote(name)} + 0.0 AS {column_type}) AS {quote(name)}"
+        return quote(name)
+
+    projected = ", ".join(column(name, column_type) for name, column_type in schema.columns)
     order = (" ORDER BY " + ", ".join(quote(c) for c in schema.archive_order)
              if schema.archive_order else "")
     return f"SELECT {projected} FROM {read_csv_expression(path, schema)}{order}"

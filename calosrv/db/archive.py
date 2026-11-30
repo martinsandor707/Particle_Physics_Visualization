@@ -93,6 +93,10 @@ class Manifest:
     #: so that a crash between its commit and its rename can be told apart from
     #: one before it; every other manifest omits the key and reads back as None.
     job_id: str | None = None
+    #: The packaged dataset folder the parts came from (``pack_hits.py``'s
+    #: ``_manifest.json``: its name, rule and ``rebuild_check`` block), when they
+    #: came from one. Omitted when None, like ``job_id``.
+    source_dataset: dict[str, Any] | None = None
 
     @property
     def rows(self) -> int:
@@ -119,6 +123,8 @@ class Manifest:
         # round-trips byte for byte.
         if self.job_id is not None:
             data["job_id"] = self.job_id
+        if self.source_dataset is not None:
+            data["source_dataset"] = self.source_dataset
         return data
 
 
@@ -151,11 +157,13 @@ def _next_path(settings: Settings, name: str) -> Path:
 def _parse_manifest(path: Path) -> Manifest:
     data = json.loads(path.read_text(encoding="utf-8"))
     job_id = data.get("job_id")
+    source_dataset = data.get("source_dataset")
     return Manifest(
         schema_name=data["schema_name"],
         schema_version=int(data["schema_version"]),
         parts=[ArchivePart(**p) for p in data.get("parts", [])],
         job_id=str(job_id) if job_id is not None else None,
+        source_dataset=dict(source_dataset) if isinstance(source_dataset, dict) else None,
     )
 
 
@@ -260,12 +268,41 @@ def _literal(path: Path) -> str:
     return "'" + str(path).replace("'", "''") + "'"
 
 
-def relation_sql(paths: list[Path]) -> str:
-    """A ``read_parquet`` over explicit part paths - the one way the archive is read."""
+def relation_sql(paths: list[Path], derived: tuple[tuple[str, str], ...] = (),
+                 frames: Any | None = None) -> str:
+    """A ``read_parquet`` over explicit part paths - the one way the archive is read.
+
+    With neither ``derived`` nor ``frames`` it is the stored columns exactly as
+    written. A ``hits_all_models`` v2 archive stores fewer columns than the
+    derive steps read, and gets them back here, by name:
+
+    * ``derived``: ``(column, SQL over the stored columns)`` pairs, the
+      schema's ``derived_on_read``, computed beside the stored columns before
+      any join, so their SQL can name stored columns unqualified;
+    * ``frames``: the six per-shower frame columns, rebuilt by
+      ``ingest/frames.py`` from a per-derive table of the showers' entry points.
+      It is that module's :class:`~calosrv.ingest.frames.FrameColumns` (passed
+      in, so this module imports nothing from the ingest package): ``columns``
+      are ``(name, expression)`` pairs over the hit alias ``h`` and the P0
+      alias ``p``, and ``join`` is the ``LEFT JOIN ... p ON ...`` clause. Only
+      for parts that do not store those columns: ``h.*`` would carry the
+      stored ones too, under the same names.
+
+    The result is a parenthesised subquery, usable wherever the bare
+    ``read_parquet`` is: the stored columns first, in file order, then the
+    derived ones, then the frame columns.
+    """
     if not paths:
         raise ValueError("the archive has no committed parts")
     listed = ", ".join(_literal(p) for p in paths)
-    return f"read_parquet([{listed}], hive_partitioning = false, union_by_name = false)"
+    base = f"read_parquet([{listed}], hive_partitioning = false, union_by_name = false)"
+    if derived:
+        added = ", ".join(f"{sql} AS {naming.quote(name)}" for name, sql in derived)
+        base = f"(SELECT *, {added} FROM {base})"
+    if frames is None:
+        return base
+    added = ", ".join(f"{sql} AS {naming.quote(name)}" for name, sql in frames.columns)
+    return f"(SELECT h.*, {added} FROM {base} h {frames.join})"
 
 
 def relation(settings: Settings, name: str) -> str:

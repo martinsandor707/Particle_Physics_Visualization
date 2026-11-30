@@ -216,7 +216,6 @@ def projection_select(layer_pitch_mm: float) -> list[str]:
         "e1": "h.incoming_momentum_A",
         "e2": "h.incoming_momentum_B",
         "d": "h.centroid_AB_distance",
-        "ovl": "h.overlap",
     }
     for column, csv_name, *_ in raw_cam_columns():
         expressions[column] = f"h.{quote(csv_name)}"

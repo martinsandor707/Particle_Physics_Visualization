@@ -121,3 +121,44 @@ def test_every_view_fits_the_budget(synthetic_client):
                         "avg_phi", "avg_phi_circ"}
                     assert all(body["r"][c["position"]] is None for c in cells)
                     assert body["scale"]["palette"] == "puor"
+
+
+@pytest.mark.parametrize("coord_system, code", [("lab", "abs"), ("trans", "trn"), ("local", "loc")])
+def test_the_azimuth_means_divide_by_the_hits_that_have_a_direction(synthetic_client, coord_system,
+                                                                    code):
+    """Derived version 3: avg_phi, avg_theta and R̄ over n_phi / n_theta, never the hit count.
+
+    The synthetic file copies the demonstration file's hits, among them hits
+    sitting on their shower's per-shower axis and at its entry point, which
+    have no direction there.
+    """
+    from calosrv.db import registry, schemas
+    from calosrv.query import features, filters
+
+    table = _table(synthetic_client)
+    event = quote(naming.event_table(table))
+    with synthetic_client.app.state.database.read_cursor() as cur:
+        record = registry.get_experiment(cur, table)
+        assert record.derived_version == schemas.DERIVED_VERSION[record.kind] == 3
+        assert features.direction_counts(record)
+        bundle = features._fetch(cur, record, filters.build(record), coord_system, "b")
+        expected = dict(cur.execute(
+            f"SELECT event_number, CASE WHEN sum_r_b_{code} = 0 THEN 0.0 "
+            f"ELSE sum_phi_b_{code} / nullif(n_phi_b_{code}, 0) END FROM {event} "
+            f"WHERE n_hits_b >= 2").fetchall())
+        fewer = cur.execute(
+            f"SELECT count(*) FILTER (WHERE n_phi_b_{code} < n_hits_b), "
+            f"count(*) FILTER (WHERE n_theta_b_{code} < n_hits_b) FROM {event}").fetchone()
+    if code != "abs":
+        assert fewer[0] > 0, "the synthetic file must hold on-axis hits in the per-shower frames"
+    else:
+        assert fewer == (0, 0)
+    served = dict(zip(bundle.event_number.tolist(), bundle.values["avg_phi"].tolist()))
+    assert served.keys() == expected.keys()
+    for number, value in served.items():
+        want = expected[number]
+        if want is None:
+            assert value != value                     # NaN: no hit with an azimuth
+        else:
+            # The bundle wraps an azimuth into (−π, π]; an arithmetic mean already lies there.
+            assert value == pytest.approx(want, abs=1e-12), number

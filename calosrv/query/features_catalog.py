@@ -8,7 +8,9 @@ experiment's kind:
 * **hit kinds** (two showers with networks, one shower with its hits) rebuild
   them from the per-shower Group-1 sums of the event table through
   ``group1.feature_sql``, the one copy of core.py's formulas; nothing here
-  restates them;
+  restates them. A two-shower experiment from derived version 3 passes
+  ``counts``: its means of θ and φ, and R̄, divide by the hits that have a
+  direction (``group1.DIRECTION_FLOOR_MM``);
 * **the aggregated kind** stores the producer's own values under the file's
   names (``width``, ``width_trans``, ``width_local`` ...), read as they are.
 
@@ -339,9 +341,9 @@ def _circular_mean_sql(frame: str, shower: ShowerColumns) -> str:
             f"ELSE {group1.circular_mean_sql(frame, shower.key)} END")
 
 
-def _spread_circ_sql(frame: str, shower: ShowerColumns) -> str:
+def _spread_circ_sql(frame: str, shower: ShowerColumns, counts: bool = False) -> str:
     """SD(θ) + √(−2 ln R̄) of φ; core.py's zero branch (every hit at the origin) kept."""
-    resultant = group1.resultant_sql(frame, shower.key)
+    resultant = group1.resultant_sql(frame, shower.key, counts=counts)
     return (f"CASE WHEN {shower.group1('sum_r', frame)} = 0 THEN 0.0 "
             f"WHEN {resultant} <= 0 THEN NULL "
             f"ELSE {shower.group1('sd_theta', frame)} "
@@ -349,8 +351,12 @@ def _spread_circ_sql(frame: str, shower: ShowerColumns) -> str:
 
 
 def column_sql(kind: str | None, feature: Feature, coord_system: str,
-               shower: ShowerColumns) -> str:
-    """The SQL expression of one feature of one shower in one frame, from allowlisted names."""
+               shower: ShowerColumns, counts: bool = False) -> str:
+    """The SQL expression of one feature of one shower in one frame, from allowlisted names.
+
+    ``counts`` reads the direction counts of a derived-version-3 two-shower
+    event table (``group1.feature_sql``); a table without them passes False.
+    """
     if kind == ddl.KIND_SINGLE_EVENTS:
         if feature.hit_kinds_only:
             raise ValueError(f"{feature.id!r} is not offered for the aggregated kind")
@@ -363,8 +369,8 @@ def column_sql(kind: str | None, feature: Feature, coord_system: str,
     if feature.id == "avg_phi_circ":
         return _circular_mean_sql(frame, shower)
     if feature.id == "angular_spread_circ":
-        return _spread_circ_sql(frame, shower)
-    return group1.feature_sql(feature.id, frame, shower.key)
+        return _spread_circ_sql(frame, shower, counts)
+    return group1.feature_sql(feature.id, frame, shower.key, counts=counts)
 
 
 def hits_sql(kind: str | None, shower: ShowerColumns) -> str:
@@ -380,7 +386,7 @@ def label_sql(kind: str | None) -> str | None:
 
 
 def select_list(kind: str | None, coord_system: str,
-                shower: ShowerColumns) -> list[tuple[str, str]]:
+                shower: ShowerColumns, counts: bool = False) -> list[tuple[str, str]]:
     """``(feature id, SQL)`` for every offered feature, cast to DOUBLE."""
-    return [(f.id, f"CAST({column_sql(kind, f, coord_system, shower)} AS DOUBLE)")
+    return [(f.id, f"CAST({column_sql(kind, f, coord_system, shower, counts)} AS DOUBLE)")
             for f in offered(kind)]
