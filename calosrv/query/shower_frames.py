@@ -5,7 +5,8 @@ that shower's entry point P0 (the energy-weighted x, y centroid of its first
 populated layer, at that layer's z), and - in the local frame - rotated by that
 shower's own R(theta, phi), so its incident direction lies along +w. The two
 showers of every event therefore sit on top of each other at the origin. The
-coordinates are the input file's own ``x/y_trans`` and ``x/y/z_local`` columns,
+coordinates are the input file's own ``x/y_trans`` and ``x/y/z_local`` columns
+(rebuilt at ingest for a v2 file, which carries none: ``ingest/frames.py``),
 verified at ingest to be exactly that transform.
 
 **Footprints, not points.** A hit is a 48.27 x 48.6 mm cell. Point-binning its
@@ -31,9 +32,9 @@ uniform bins of the layer pitch along w (local); it is never smoothed.
 
 **Where the coordinates come from.** Every scan joins the shower's SE(3)
 element from ``query/frame_sql.py`` (the file's own P0 and (theta, phi), as
-the event table holds them) and applies it to the hit's laboratory lattice
+the event table holds them; P0 is rebuilt at ingest for v2) and applies it to the hit's laboratory lattice
 position inside the scan, so each hit has two sets of frame coordinates: the
-file's columns and the motion's own. The ``file`` source (the default) bins
+file's columns (rebuilt at ingest for v2) and the motion's own. The ``file`` source (the default) bins
 the file's columns, as the frames always did; ``computed`` bins the motion's,
 which needs no ``*_trans`` / ``*_local`` columns at all. Either way the
 largest difference between the two over the selection is aggregated in the
@@ -508,7 +509,7 @@ def _trans_sql(record, spec, grid, footprint, model, sampled, layer_pitch,
     the dataset's 1e-4 and 0.9999 energy quantiles plus half a footprint, so
     this is a thin tail.
 
-    ``source`` picks the file's own ``x/y_trans`` and own-shower layer or the
+    ``source`` picks the file's own ``x/y_trans`` (rebuilt at ingest for v2) and own-shower layer or the
     motion's (``_hit_frame_sql``); the residual between the two rides along
     the depth query as a ``max`` aggregate and never touches the sums.
     """
@@ -731,7 +732,7 @@ def _local_sql(record, spec, grid, footprint, layer_pitch, k, k_z, model, sample
     equals the hits' sums with no FILTER on the hot path. The slab panel runs
     as its own query over slab rows only.
 
-    ``source`` picks the file's own ``x/y/z_local`` or the motion's as the
+    ``source`` picks the file's own ``x/y/z_local`` (rebuilt at ingest for v2) or the motion's as the
     sub-deposits' centre; the residual between the two rides along the depth
     query as a ``max`` aggregate.
     """

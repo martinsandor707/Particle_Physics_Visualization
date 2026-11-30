@@ -868,6 +868,22 @@ def _window_block(half: float, halves: dict[str, dict[str, float]] | None,
     }
 
 
+def _file_coordinates_sentence(record: ExperimentRecord) -> str:
+    """The note's opening for ``coordinates=file``: whose per-shower columns are read.
+
+    A v1 file carries the producer's own ``x/y_trans`` and ``x/y/z_local``. A
+    v2 file carries none (``InputSchema.frames_rebuilt``): calosrv rebuilds
+    them at ingest (``ingest/frames.py``, identical to ``tools/pack_hits.py``),
+    and saying "the file's own" there would credit the producer with columns
+    the file does not hold. The v1 wording is kept byte for byte.
+    """
+    schema = record.schema
+    if schema is not None and schema.frames_rebuilt:
+        return ("Coordinates: calosrv's rebuild at ingest of x/y_trans and x/y/z_local from x, y, z, P₀ and "
+                "(θ, φ) (the file carries none); ")
+    return "Coordinates: the file's own x/y_trans and x/y/z_local; "
+
+
 def inspect(
     con: duckdb.DuckDBPyConnection,
     record: ExperimentRecord,
@@ -1131,7 +1147,7 @@ def inspect(
             "tolerance_mm": shower_frames.COORDINATE_TOLERANCE_MM,
             "within_tolerance": bool(residual <= shower_frames.COORDINATE_TOLERANCE_MM),
             "note": typographic(
-                ("Coordinates: the file's own x/y_trans and x/y/z_local; " if source == frame_sql.SOURCE_FILE
+                (_file_coordinates_sentence(record) if source == frame_sql.SOURCE_FILE
                  else "Coordinates: recomputed from the laboratory lattice by the stated SE(3) motions; ")
                 + "the motions (P₀ subtracted, then R(θ, φ) applied) were also applied to every cell here, and "
                 f"the two differ by at most {residual:.3g} mm"

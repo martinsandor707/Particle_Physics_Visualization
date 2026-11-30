@@ -60,7 +60,7 @@ export default {
         [tx`$W_{\mathrm{px}}, H_{\mathrm{px}}$; $L_{\mathrm c}, L_{\mathrm r}$; $\gamma$`, tx`a panel's size in pixels; its millimetre spans; the shared scale in px mm⁻¹`],
         [tx`$C_{\mathrm{WCAG}}$, $Y$, $\Lambda$`, tx`WCAG contrast ratio, relative luminance, a linear sRGB channel ($\Lambda_8$ its 8-bit value)`],
         [tx`$L$, $n_{\mathrm d}$, $\Delta\ell$`, tx`steps of an 8-bit colour ramp, the decades it spans, and the step in $\ell$ per code ([[sec-discussion]])`],
-        [tx`$f_{\mathrm s}$, $I_h$`, tx`inclusion probability of the drag-preview sample; hit $h$'s Bernoulli inclusion indicator`],
+        [tx`$f_{\mathrm s}$, $I_h$`, tx`inclusion probability of the drag-preview hash sample, $\min(${C.PREVIEW_MAX_FRACTION}, N_{\mathrm{cap}}/N)$; hit $h$'s inclusion indicator, 1 when the hash of its key falls below $\lfloor f_{\mathrm s}\,2^{32} \rfloor$`],
         [tx`$\hat S_c$, $n_{\mathrm c}$`, tx`the preview's estimate of a cell's sum; the number of hits in cell $c$ ([[sec-discussion]])`],
         [tx`$\eta_i$, $\varepsilon_k$, $\varsigma_k$, $\upsilon_k$`, tx`per-event response ratio $E^{\mathrm{est}}/p$; a momentum window's plotted error scale under the estimator in use, the sample width's delta-method standard error, and the window's abscissa $\langle 1/\sqrt p\rangle$ ([[eq-res-window]])`],
         [tx`$\varepsilon^{\mathrm{med}}_k$, $\varepsilon^{\mathrm{rob}}_k$, $\varepsilon^{\mathrm{smp}}_k$, $\tilde\eta_k$, $\tilde c_j$`, tx`a window's median relative error, robust width and sample width; the window's median response; the deposit's median calibration ([[eq-res-median]], [[eq-res-robust]], [[eq-res-window]], [[eq-res-median-calibration]])`],
