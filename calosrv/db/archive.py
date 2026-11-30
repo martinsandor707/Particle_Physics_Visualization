@@ -735,6 +735,25 @@ def _part_problem(settings: Settings, part: ArchivePart,
     return None
 
 
+def _dataset_folder(settings: Settings, block: dict[str, Any],
+                    part: ArchivePart) -> Path | None:
+    """The referenced dataset folder whose ``_manifest.json`` identifies its parts.
+
+    From ``source_dataset.relpath``, the folder itself: a listed part may be a link
+    inside the drop folder to a file in another folder, and a part's recorded path
+    is that target, whose folder holds no manifest. A manifest written before the
+    folder was recorded falls back to the first part's folder. None when the folder
+    is not configured or now leads out of the drop folder.
+    """
+    root = _resolved(reference_root(settings, part))
+    relpath = block.get("relpath")
+    if relpath and root is not None:
+        folder = _resolved(root / relpath)
+        return folder if folder is not None and _strictly_inside(root, folder) else None
+    located = reference_path(settings, part)
+    return located.parent if located is not None else None
+
+
 def reference_problems(settings: Settings, manifest: "Manifest | None", *,
                        cached: bool = False) -> list[ReferenceProblem]:
     """Each referenced part of ``manifest`` that is missing, or no longer the file it recorded.
@@ -757,10 +776,10 @@ def reference_problems(settings: Settings, manifest: "Manifest | None", *,
     folder_parts = [p for p in referenced if dataset_of(p.source_name) == block.get("name")]
     if recorded and folder_parts:
         label = f"{block.get('name')}/"
-        located = reference_path(settings, folder_parts[0])
-        if located is not None:   # else the part's own problem already says why
+        folder = _dataset_folder(settings, block, folder_parts[0])
+        if folder is not None:   # else the part's own problem already says why
             try:
-                if folder_manifest_digest(located.parent) != recorded:
+                if folder_manifest_digest(folder) != recorded:
                     problems.append(ReferenceProblem(label, REFERENCE_CHANGED,
                                                      f"its {DATASET_MANIFEST} differs"))
             except FileNotFoundError:

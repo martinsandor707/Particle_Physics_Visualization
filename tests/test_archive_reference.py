@@ -260,7 +260,9 @@ def test_the_v2_folder_read_in_place_derives_the_tables_of_its_copy(ref):
     assert [p.source_sha256 for p in manifest.parts] == [p.sha256 for p in dataset.parts]
     assert [p.source_name for p in manifest.parts] == ["ref_fold/part-00000.parquet",
                                                       "ref_fold/part-00001.parquet"]
-    assert manifest.source_dataset == dataset.source_block() and manifest.source_count() == 1
+    # A folder read in place also records where it is (review W5 #1).
+    assert manifest.source_dataset == {**dataset.source_block(), "relpath": "ref_fold"}
+    assert manifest.source_count() == 1
     assert manifest.read_bytes == dataset.total_bytes and manifest.bytes == 0
     copied = archive.read_manifest(ref.settings, "copy_fold")
     assert [(p.rows, p.event_min, p.event_max) for p in manifest.parts] == [
@@ -935,3 +937,37 @@ def test_the_admin_view_reuses_a_digest_until_the_file_changes(tmp_path, monkeyp
     assert len(archive_mod._DIGESTS) == hits_before + 1
     # An uncached read never trusts the cache.
     assert archive_mod.sample_fingerprint(source)["digest"] == changed["digest"]
+
+
+def test_a_folder_part_that_links_inside_the_drop_folder_is_read_in_place_and_stays_whole(ref):
+    """A listed part may be a link to a file elsewhere in the drop folder (review W5 #1).
+
+    The part is referenced at its target; the folder's own ``_manifest.json`` is found
+    from ``source_dataset.relpath``, so the reference reads whole after the load, and a
+    rebuild is allowed.
+    """
+    folder = copy_fixture(ref.drop / "linked_fold")
+    store = ref.drop / "store"
+    store.mkdir()
+    blob = store / "blob0.parquet"
+    (folder / "part-00000.parquet").rename(blob)
+    (folder / "part-00000.parquet").symlink_to(Path("..") / "store" / "blob0.parquet")
+    before = sources(ref.drop)
+
+    result = _ingest(ref, "linked_fold", folder, build_sample=False)
+    assert result.ok, result.warnings
+    manifest = archive.read_manifest(ref.settings, "linked_fold")
+    assert all(p.referenced for p in manifest.parts)
+    assert manifest.source_dataset["relpath"] == "linked_fold"
+    assert [p.source_relpath for p in manifest.parts] == ["store/blob0.parquet",
+                                                         "linked_fold/part-00001.parquet"]
+    assert archive.reference_problems(ref.settings, manifest) == []
+    with ref.database.read_cursor() as con:
+        assert registry.get_experiment(con, "linked_fold").status == "ready"
+    assert _rebuild(ref, "linked_fold").ok
+    assert sources(ref.drop) == before
+
+    edit_manifest(folder, lambda m: m.update(created="2026-12-24T00:00:00+00:00"))
+    (problem,) = archive.reference_problems(ref.settings, manifest)
+    assert (problem.source, problem.state, problem.reason) == (
+        "linked_fold/", "changed", "its _manifest.json differs")

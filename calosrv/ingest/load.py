@@ -182,6 +182,22 @@ def is_referenced(settings: Settings, source: Path, fmt: str,
     return archive.should_reference(settings, source, fmt, members)
 
 
+def _dataset_block(settings: Settings, check: SourceCheck) -> dict:
+    """The manifest's ``source_dataset``; a folder read in place also records where it is.
+
+    ``relpath`` is the folder itself, relative to the drop folder. A listed part may
+    be a link inside the drop folder whose target lies in another folder, and a
+    part's recorded path is its resolved target, so the folder's ``_manifest.json``
+    is found from here, never from a part's path (``archive.reference_problems``).
+    """
+    block = check.dataset.source_block()
+    if is_referenced(settings, check.dataset.root, formats.DATASET, check):
+        relpath = archive.reference_relpath(settings, check.dataset.root)
+        if relpath is not None:
+            block["relpath"] = relpath
+    return block
+
+
 def _event_bounds(con, paths: list[Path], schema: schemas.InputSchema,
                   event_offset: int) -> tuple[int, int] | None:
     """The event range of referenced files, read through the projection a copy would write."""
@@ -352,7 +368,7 @@ def stage_replacement(
                                           archive.next_part_index(settings, name),
                                           progress or _no_progress)
         manifest = archive.Manifest(schema.name, schema.version, parts=entries, job_id=job_id,
-                                    source_dataset=check.dataset.source_block())
+                                    source_dataset=_dataset_block(settings, check))
         log.info("Staged %d part(s) of %s for the re-ingest of %s (job %s)", len(entries),
                  check.dataset.label, name, job_id)
         return LoadResult(rows=manifest.rows, part=written[0] if written else None,
@@ -455,7 +471,7 @@ def load_dataset(
         )
     manifest.parts.extend(entries)
     if mode == MODE_CREATE_NEW:
-        manifest.source_dataset = dataset.source_block()
+        manifest.source_dataset = _dataset_block(settings, check)
     if commit:
         archive.write_manifest(settings, name, manifest)
     log.info("Archive %s: %d part(s) from %s (%s), %s rows; %d part(s), %s rows in total", name,
