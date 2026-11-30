@@ -86,9 +86,8 @@ class FakeHub:
         self.real_seen: list[tuple[str, bytes | None]] = []  # the final place's bytes at each call
         self.resolves = 0
 
-    @property
-    def stage(self) -> Path:
-        return self.root / "ingest" / ".hf-sync" / "stage"
+    def stage(self, repo: str) -> Path:
+        return self.root / "ingest" / ".hf-sync" / repo.replace("/", "__") / "stage"
 
     # --- the dataset
     def file(self, path: str):
@@ -113,7 +112,7 @@ class FakeHub:
 
     def download(self, repo, path, commit, local_dir, force):
         local_dir = Path(local_dir)
-        assert local_dir == self.stage, f"hf must download only into the stage, not {local_dir}"
+        assert local_dir == self.stage(repo), f"hf must download only into the stage, not {local_dir}"
         assert force is False
         self.calls.append({"path": path, "commit": commit, "force": force, "local_dir": str(local_dir),
                            "repo": repo})
@@ -210,8 +209,11 @@ def run_main(root, hub, capsys, *argv, **env):
     return code, capsys.readouterr().out
 
 
-def record_of(root: Path) -> dict:
-    return json.loads((root / "ingest" / ".hf-sync" / "last-sync.json").read_text())
+REPO = "martinsandor707/particles_combined_all_models"
+
+
+def record_of(root: Path, repo: str = REPO) -> dict:
+    return json.loads((state_dir(root, repo) / "last-sync.json").read_text())
 
 
 def first_sync(root, capsys, content=None):
@@ -231,8 +233,8 @@ MODEL = "xgboost_models/xgboost_pion/standalone_energy_s1_model.json"
 STATE = Path("ingest") / ".hf-sync"
 
 
-def state_dir(root: Path) -> Path:
-    return root / STATE
+def state_dir(root: Path, repo: str = REPO) -> Path:
+    return root / STATE / repo.replace("/", "__")
 
 
 def stage_files(root: Path) -> list[str]:
@@ -373,7 +375,7 @@ def test_first_sync_downloads_everything_and_records_it(root, capsys):
     code, out = run_main(root, hub, capsys)
     assert code == 0
     assert sorted(hub.downloads()) == sorted(CONTENT) and sorted(hub.network) == sorted(CONTENT)
-    stage = str(root / "ingest" / ".hf-sync" / "stage")
+    stage = str(state_dir(root) / "stage")
     assert all(c["commit"] == COMMIT and not c["force"] and c["local_dir"] == stage for c in hub.calls)
     assert all(c["repo"] == "martinsandor707/particles_combined_all_models" for c in hub.calls)
     for path, data in CONTENT.items():
@@ -394,6 +396,7 @@ def test_first_sync_downloads_everything_and_records_it(root, capsys):
 
 def test_the_state_folder_holds_exactly_the_stage_and_the_record(root, capsys):
     first_sync(root, capsys)
+    assert [p.name for p in (root / STATE).iterdir()] == ["martinsandor707__particles_combined_all_models"]
     assert sorted(p.name for p in state_dir(root).iterdir()) == ["last-sync.json", "stage"]
     assert not (root / ".cache").exists() and not (root / ".cache").is_symlink()
     assert stage_files(root) == []  # every finished file was moved out of the stage
@@ -920,16 +923,16 @@ def test_complete_is_set_again_by_a_run_that_finishes_the_job(root, capsys):
 
 def test_a_failed_write_leaves_the_previous_record_whole(root, capsys, monkeypatch):
     first_sync(root, capsys)
-    before = (root / "ingest/.hf-sync/last-sync.json").read_text()
+    before = (state_dir(root) / "last-sync.json").read_text()
     monkeypatch.setattr(hf.os, "replace", lambda *a: (_ for _ in ()).throw(OSError("disk went away")))
     with pytest.raises(OSError):
-        hf.write_last_sync(root / "ingest/.hf-sync", {"files": {}})
-    assert (root / "ingest/.hf-sync/last-sync.json").read_text() == before
+        hf.write_last_sync(state_dir(root), {"files": {}})
+    assert (state_dir(root) / "last-sync.json").read_text() == before
 
 
 def test_a_corrupt_record_is_a_first_sync(root, capsys):
     first_sync(root, capsys)
-    (root / "ingest/.hf-sync/last-sync.json").write_text("{not json")
+    (state_dir(root) / "last-sync.json").write_text("{not json")
     hub = FakeHub(root, CONTENT)
     code, out = run_main(root, hub, capsys)
     assert code == 0 and "could not be read" in out
@@ -943,7 +946,7 @@ def test_a_malformed_record_entry_counts_as_no_record(root, capsys):
     rec = record_of(root)
     rec["files"]["ingest/a.parquet"] = "oops"
     rec["files"][MODEL] = {"bytes": "8"}
-    (root / "ingest/.hf-sync/last-sync.json").write_text(json.dumps(rec))
+    (state_dir(root) / "last-sync.json").write_text(json.dumps(rec))
     hub = FakeHub(root, CONTENT)
     code, out = run_main(root, hub, capsys)
     assert code == 0 and hub.calls == [] and "2 adopted" in out and "1 unchanged" in out
@@ -1220,7 +1223,7 @@ def test_an_interrupted_run_is_refused_offline_even_when_every_file_is_there(roo
     first_sync(root, capsys)
     rec = record_of(root)
     rec["complete"] = False
-    (root / "ingest/.hf-sync/last-sync.json").write_text(json.dumps(rec))
+    (state_dir(root) / "last-sync.json").write_text(json.dumps(rec))
     hub = FakeHub(root, CONTENT)
     hub.resolve_error = httpx2.ConnectError("down")
     code, out = run_main(root, hub, capsys)
@@ -1237,7 +1240,7 @@ def test_offline_needs_both_the_complete_flag_and_the_expected_list(root, capsys
         del rec["complete"]
     else:
         rec["expected"] = "ingest/a.parquet"
-    (root / "ingest/.hf-sync/last-sync.json").write_text(json.dumps(rec))
+    (state_dir(root) / "last-sync.json").write_text(json.dumps(rec))
     hub = FakeHub(root, CONTENT)
     hub.resolve_error = httpx2.ConnectError("down")
     assert run_main(root, hub, capsys)[0] == 1
@@ -1247,7 +1250,7 @@ def test_offline_ignores_a_malformed_entry_gracefully(root, capsys):
     first_sync(root, capsys)
     rec = record_of(root)
     rec["files"]["ingest/a.parquet"] = "oops"
-    (root / "ingest/.hf-sync/last-sync.json").write_text(json.dumps(rec))
+    (state_dir(root) / "last-sync.json").write_text(json.dumps(rec))
     hub = FakeHub(root, CONTENT)
     hub.resolve_error = httpx2.ConnectError("down")
     code, out = run_main(root, hub, capsys)
@@ -1306,3 +1309,348 @@ def test_dry_run_shows_what_each_file_would_do(root, capsys):
     assert "kept      ingest/b.parquet" in out
     assert "adopt     xgboost_models" in out and "1 already here and to be adopted" in out
     assert "plan: 1 of 3 files to fetch" in out
+
+
+# --------------------------------------------------------------------------------------------
+# Several repositories (HF_SYNC_REPOS)
+# --------------------------------------------------------------------------------------------
+
+REPO2 = "owner/tenx-hits"
+FOLDER1, FOLDER2 = "martinsandor707__particles_combined_all_models", "owner__tenx-hits"
+TENX = {
+    "ingest/ds/part-00000.parquet": b"P0" * 200,
+    "ingest/ds/part-00001.parquet": b"P1" * 150,
+    "ingest/ds/_manifest.json": b'{"parts": 2}',
+}
+TENX_PATTERNS = "ingest/*/part-*.parquet,ingest/*/_manifest.json"
+
+
+class MultiHub:
+    """Routes each call to the FakeHub that serves the repository it names."""
+
+    def __init__(self, hubs: dict[str, FakeHub]):
+        self.hubs = hubs
+
+    def resolve(self, repo, revision):
+        return self.hubs[repo].resolve(repo, revision)
+
+    def list_files(self, repo, commit):
+        return self.hubs[repo].list_files(repo, commit)
+
+    def download(self, repo, path, commit, local_dir, force):
+        return self.hubs[repo].download(repo, path, commit, local_dir, force)
+
+
+def two_hubs(root, first=None, second=None):
+    return MultiHub({REPO: FakeHub(root, first or CONTENT), REPO2: FakeHub(root, second or TENX)})
+
+
+def repos_env(*entries: str) -> str:
+    return ";".join(entries)
+
+
+BOTH = repos_env(f"{REPO}=ingest/*.parquet,xgboost_models/*.json", f"{REPO2}={TENX_PATTERNS}")
+
+
+def test_repos_setting_is_parsed_with_per_entry_revisions_and_the_default_revision():
+    cfg = hf.read_config({"HF_SYNC_REPOS": " a/b@v1=ingest/*.parquet ;; c/d=x/*, y/* ;", "HF_SYNC_REVISION": "dev"})
+    assert [(r.repo, r.revision, r.patterns) for r in cfg.repos] == [
+        ("a/b", "v1", ("ingest/*.parquet",)), ("c/d", "dev", ("x/*", "y/*"))]
+    assert (cfg.repo, cfg.revision, cfg.patterns) == ("a/b", "v1", ("ingest/*.parquet",))
+
+
+@pytest.mark.parametrize("env", [{}, {"HF_SYNC_REPOS": ""}, {"HF_SYNC_REPOS": "   "}])
+def test_without_hf_sync_repos_the_one_repository_of_the_old_settings_is_synced(env):
+    cfg = hf.read_config(env)
+    assert len(cfg.repos) == 1 and cfg.repos[0] == hf.RepoSpec(hf.DEFAULT_REPO, hf.DEFAULT_REVISION,
+                                                              hf.parse_patterns(None))
+    cfg = hf.read_config({**env, "HF_SYNC_REPO": "x/y", "HF_SYNC_REVISION": "v2", "HF_SYNC_INCLUDE": "ingest/q*"})
+    assert [(r.repo, r.revision, r.patterns) for r in cfg.repos] == [("x/y", "v2", ("ingest/q*",))]
+    assert cfg.overwrite is False and cfg.enabled
+
+
+MALFORMED = [
+    "owner/name",                      # no patterns at all
+    "owner/name=",                     # an empty pattern list
+    "owner/name= , ",
+    "ownername=ingest/*",              # no owner
+    "a/b/c=ingest/*",                  # too many parts
+    "a/b..c=ingest/*",                 # ..
+    "../x=ingest/*",
+    "./x=ingest/*",
+    "a/b c=ingest/*",                  # a character outside the set
+    "a/b$=ingest/*",
+    "a/b@=ingest/*",                   # an empty revision
+    "a/b@x y=ingest/*",
+    "a/b@../x=ingest/*",
+    "=ingest/*",
+    "a/b=ingest/*;a/b=ingest/x*",      # the same repository twice
+    "a__b/c=ingest/*;a/b__c=ingest/y*",  # two repositories, one state folder
+    ";",
+]
+
+
+@pytest.mark.parametrize("entry", MALFORMED)
+def test_a_malformed_repos_entry_is_refused_before_any_write_or_network_call(root, capsys, entry):
+    class Boom:
+        def __getattr__(self, name):
+            raise AssertionError("the hub must not be used for a malformed configuration")
+
+    code, out = run_main(root, Boom(), capsys, HF_SYNC_REPOS=f"{REPO}=ingest/*.parquet;{entry}" if entry != ";" else ";")
+    assert code == 1 and "HF_SYNC_REPOS" in out and "Nothing was downloaded" in out
+    assert not (root / STATE).exists() and not (root / ".cache").exists()
+
+
+def test_a_malformed_legacy_repo_id_is_refused_and_a_disabled_sync_ignores_it(root, capsys):
+    class Boom:
+        def __getattr__(self, name):
+            raise AssertionError("the hub must not be used")
+
+    code, out = run_main(root, Boom(), capsys, HF_SYNC_REPO="not a repo")
+    assert code == 1 and "HF_SYNC_REPO" in out
+    code, out = run_main(root, Boom(), capsys, HF_SYNC_REPO="not a repo", HF_SYNC_REPOS="x", HF_SYNC="0")
+    assert code == 0 and "skipped" in out
+
+
+def test_two_repositories_keep_separate_records_and_stages_and_both_complete(root, capsys):
+    hub = two_hubs(root)
+    code, out = run_main(root, hub, capsys, HF_SYNC_REPOS=BOTH)
+    assert code == 0, out
+    for path, data in {**CONTENT, **TENX}.items():
+        assert (root / path).read_bytes() == data
+    assert sorted(p.name for p in (root / STATE).iterdir()) == sorted([FOLDER1, FOLDER2])
+    for folder in (FOLDER1, FOLDER2):
+        assert sorted(p.name for p in (root / STATE / folder).iterdir()) == ["last-sync.json", "stage"]
+    one, two = record_of(root, REPO), record_of(root, REPO2)
+    assert one["repo"] == REPO and sorted(one["expected"]) == sorted(CONTENT) and one["complete"] is True
+    assert two["repo"] == REPO2 and sorted(two["expected"]) == sorted(TENX) and two["complete"] is True
+    assert set(one["files"]) == set(CONTENT) and set(two["files"]) == set(TENX)
+    assert not (root / ".cache").exists()
+    assert "repository 1 of 2" in out and "repository 2 of 2" in out and "every repository is in step" in out
+    # A second start is a no-op for both.
+    for h in hub.hubs.values():
+        h.calls.clear()
+    code, out = run_main(root, hub, capsys, HF_SYNC_REPOS=BOTH)
+    assert code == 0 and all(h.calls == [] for h in hub.hubs.values()) and "Checking" not in out
+
+
+def test_the_second_repository_is_never_contacted_unless_it_is_named(root, capsys):
+    hub = two_hubs(root)
+    code, _ = run_main(root, hub, capsys)
+    assert code == 0 and hub.hubs[REPO2].resolves == 0 and hub.hubs[REPO2].calls == []
+    assert not (root / "ingest/ds").exists() and not (root / STATE / FOLDER2).exists()
+
+
+def move_to_legacy_layout(root: Path) -> None:
+    """Rewrite the state folder as the version before several repositories left it."""
+    folder = root / STATE / FOLDER1
+    for name in ("last-sync.json", "stage"):
+        os.replace(folder / name, root / STATE / name)
+    folder.rmdir()
+
+
+def test_a_legacy_record_and_stage_are_adopted_without_hashing_or_downloading(root, capsys):
+    first_sync(root, capsys)
+    move_to_legacy_layout(root)
+    (root / STATE / "stage" / "marker.txt").write_text("the stage came along")
+    before = json.loads((root / STATE / "last-sync.json").read_text())
+    hub = FakeHub(root, CONTENT)
+    code, out = run_main(root, hub, capsys)
+    assert code == 0 and hub.calls == []
+    assert "Checking" not in out and "3 unchanged" in out and "0 downloaded" in out
+    assert "record of an earlier version" in out
+    assert not (root / STATE / "last-sync.json").exists() and not (root / STATE / "stage").exists()
+    assert (state_dir(root) / "stage" / "marker.txt").read_text() == "the stage came along"
+    assert record_of(root)["files"] == before["files"] and record_of(root)["complete"] is True
+
+
+def test_a_legacy_record_is_adopted_by_the_repository_it_names_among_several(root, capsys):
+    first_sync(root, capsys)
+    move_to_legacy_layout(root)
+    hub = two_hubs(root)
+    code, out = run_main(root, hub, capsys, HF_SYNC_REPOS=BOTH)
+    assert code == 0, out
+    assert hub.hubs[REPO].calls == [] and "Checking" not in out
+    assert sorted(hub.hubs[REPO2].downloads()) == sorted(TENX)
+    assert sorted(p.name for p in (root / STATE).iterdir()) == sorted([FOLDER1, FOLDER2])
+
+
+def test_a_legacy_record_of_another_repository_is_left_alone(root, capsys):
+    first_sync(root, capsys)
+    move_to_legacy_layout(root)
+    legacy = (root / STATE / "last-sync.json").read_text()
+    hub = FakeHub(root, TENX)
+    code, out = run_main(root, hub, capsys, HF_SYNC_REPOS=f"{REPO2}={TENX_PATTERNS}")
+    assert code == 0, out
+    assert (root / STATE / "last-sync.json").read_text() == legacy and (root / STATE / "stage").is_dir()
+    assert record_of(root, REPO2)["repo"] == REPO2
+
+
+def test_a_record_of_its_own_wins_over_a_legacy_one(root, capsys):
+    first_sync(root, capsys)
+    legacy = root / STATE / "last-sync.json"
+    legacy.write_text((state_dir(root) / "last-sync.json").read_text())
+    (state_dir(root) / "stage" / "mine.txt").write_text("x")
+    code, out = run_main(root, FakeHub(root, CONTENT), capsys)
+    assert code == 0 and "record of an earlier version" not in out
+    assert legacy.exists() and (state_dir(root) / "stage" / "mine.txt").exists()
+
+
+def test_a_dry_run_reads_a_legacy_record_and_moves_nothing(root, capsys):
+    first_sync(root, capsys)
+    move_to_legacy_layout(root)
+    hub = FakeHub(root, CONTENT)
+    code, out = run_main(root, hub, capsys, "--dry-run")
+    assert code == 0 and hub.calls == [] and "Checking" not in out
+    assert "unchanged" in out and "plan: 0 of 3 files to fetch" in out
+    assert (root / STATE / "last-sync.json").exists() and not (root / STATE / FOLDER1).exists()
+
+
+def swap_log(monkeypatch) -> list[str]:
+    """The final places ``os.replace`` fills, in order (the stage and the record are left out)."""
+    swaps = []
+    real_replace = os.replace
+    monkeypatch.setattr(hf.os, "replace", lambda src, dst: (swaps.append(Path(dst)), real_replace(src, dst))[1])
+    return swaps
+
+
+def test_a_manifest_is_swapped_in_after_every_other_file_of_its_folder(root, capsys, monkeypatch):
+    swaps = swap_log(monkeypatch)
+    hub = FakeHub(root, TENX)
+    code, out = run_main(root, hub, capsys, HF_SYNC_REPOS=f"{REPO2}={TENX_PATTERNS}")
+    assert code == 0, out
+    placed = [p.relative_to(root).as_posix() for p in swaps if root / "ingest" / "ds" in p.parents]
+    assert placed == ["ingest/ds/part-00000.parquet", "ingest/ds/part-00001.parquet", "ingest/ds/_manifest.json"]
+    assert hub.downloads()[-1] == "ingest/ds/_manifest.json"
+
+
+def test_a_manifest_is_held_back_after_a_failed_part_and_the_previous_one_stays(root, capsys):
+    pattern = f"{REPO2}={TENX_PATTERNS}"
+    hub = FakeHub(root, TENX)
+    assert run_main(root, hub, capsys, HF_SYNC_REPOS=pattern)[0] == 0
+    old_manifest = (root / "ingest/ds/_manifest.json").read_bytes()
+    newer = {"ingest/ds/part-00000.parquet": b"Q0" * 210, "ingest/ds/part-00001.parquet": b"Q1" * 160,
+             "ingest/ds/_manifest.json": b'{"parts": 2, "v": 2}'}
+    hub2 = FakeHub(root, newer, commit=COMMIT2)
+    hub2.fail_after_unlink = {"ingest/ds/part-00001.parquet"}
+    code, out = run_main(root, hub2, capsys, HF_SYNC_REPOS=pattern)
+    assert code == 1
+    assert "ingest/ds/_manifest.json is held back" in out and "previous manifest is untouched" in out
+    assert (root / "ingest/ds/_manifest.json").read_bytes() == old_manifest
+    assert "ingest/ds/_manifest.json" not in hub2.downloads()
+    assert (root / "ingest/ds/part-00000.parquet").read_bytes() == b"Q0" * 210
+    assert record_of(root, REPO2)["complete"] is False
+    # The next start, with the Hub well again, finishes the folder and swaps the manifest last.
+    hub3 = FakeHub(root, newer, commit=COMMIT2)
+    code, out = run_main(root, hub3, capsys, HF_SYNC_REPOS=pattern)
+    assert code == 0 and hub3.downloads() == ["ingest/ds/part-00001.parquet", "ingest/ds/_manifest.json"]
+    assert (root / "ingest/ds/_manifest.json").read_bytes() == newer["ingest/ds/_manifest.json"]
+
+
+def test_a_first_sync_with_a_failed_part_leaves_no_manifest(root, capsys):
+    hub = FakeHub(root, TENX)
+    hub.fail_after_unlink = {"ingest/ds/part-00000.parquet"}
+    code, out = run_main(root, hub, capsys, HF_SYNC_REPOS=f"{REPO2}={TENX_PATTERNS}")
+    assert code == 1 and "There is no manifest yet" in out
+    assert not (root / "ingest/ds/_manifest.json").exists()
+    assert (root / "ingest/ds/part-00001.parquet").read_bytes() == TENX["ingest/ds/part-00001.parquet"]
+
+
+def test_a_failed_part_of_another_folder_does_not_hold_a_manifest_back(root, capsys):
+    content = dict(TENX)
+    content.update({"ingest/other/part-00000.parquet": b"O" * 100, "ingest/other/_manifest.json": b"{}"})
+    hub = FakeHub(root, content)
+    hub.fail_after_unlink = {"ingest/other/part-00000.parquet"}
+    code, out = run_main(root, hub, capsys, HF_SYNC_REPOS=f"{REPO2}={TENX_PATTERNS}")
+    assert code == 1
+    assert (root / "ingest/ds/_manifest.json").is_file() and not (root / "ingest/other/_manifest.json").exists()
+    assert "ingest/other/_manifest.json is held back" in out and "ingest/ds/_manifest.json is held" not in out
+
+
+def test_a_path_two_repositories_select_is_fetched_by_the_first_and_refused_in_the_second(root, capsys):
+    second = {"ingest/a.parquet": b"X" * 400, "ingest/z.parquet": b"Z" * 90}
+    hub = two_hubs(root, second=second)
+    code, out = run_main(root, hub, capsys,
+                         HF_SYNC_REPOS=repos_env(f"{REPO}=ingest/*.parquet", f"{REPO2}=ingest/*.parquet"))
+    assert code == 1
+    assert (root / "ingest/a.parquet").read_bytes() == CONTENT["ingest/a.parquet"]
+    assert (root / "ingest/z.parquet").read_bytes() == second["ingest/z.parquet"]
+    assert "ingest/a.parquet" not in hub.hubs[REPO2].downloads()
+    assert f"error: ingest/a.parquet is also selected by {REPO}" in out
+    assert sorted(record_of(root, REPO2)["expected"]) == ["ingest/z.parquet"]
+    assert "ingest/a.parquet" not in record_of(root, REPO2)["files"]
+    assert record_of(root, REPO)["complete"] is True
+
+
+def test_a_repository_whose_every_path_is_claimed_is_refused_whole(root, capsys):
+    hub = two_hubs(root, second={"ingest/a.parquet": b"X" * 400})
+    code, out = run_main(root, hub, capsys,
+                         HF_SYNC_REPOS=repos_env(f"{REPO}=ingest/*.parquet", f"{REPO2}=ingest/*.parquet"))
+    assert code == 1 and hub.hubs[REPO2].calls == []
+    assert "no file of the dataset matches" not in out
+
+
+def test_one_denied_repository_fails_only_itself(root, capsys):
+    hub = two_hubs(root)
+    hub.hubs[REPO].resolve_error = http_error(RepositoryNotFoundError, 404)
+    code, out = run_main(root, hub, capsys, HF_SYNC_REPOS=BOTH)
+    assert code == 1
+    assert f"dataset {REPO} at revision main was not found" in out
+    assert sorted(hub.hubs[REPO2].downloads()) == sorted(TENX)
+    assert (root / "ingest/ds/_manifest.json").is_file() and record_of(root, REPO2)["complete"] is True
+    assert "1 of 2 repositories ended with a problem: " + REPO in out
+
+
+def test_a_failed_file_in_the_first_repository_does_not_stop_the_second(root, capsys):
+    hub = two_hubs(root)
+    hub.hubs[REPO].fail_after_unlink = {"ingest/a.parquet"}
+    code, out = run_main(root, hub, capsys, HF_SYNC_REPOS=BOTH)
+    assert code == 1 and sorted(hub.hubs[REPO2].downloads()) == sorted(TENX)
+    assert record_of(root, REPO)["complete"] is False and record_of(root, REPO2)["complete"] is True
+
+
+def test_offline_is_judged_per_repository_against_its_own_record(root, capsys):
+    only_first = FakeHub(root, CONTENT)
+    assert run_main(root, only_first, capsys)[0] == 0
+    hub = two_hubs(root)
+    for h in hub.hubs.values():
+        h.resolve_error = httpx2.ConnectError("no route")
+    code, out = run_main(root, hub, capsys, HF_SYNC_REPOS=BOTH)
+    assert code == 1
+    assert "starting with the files of the last sync" in out and f"({REPO})" in out
+    assert f"nothing was ever synced from {REPO2}" in out
+
+
+def test_offline_with_a_complete_record_for_each_repository_starts(root, capsys):
+    hub = two_hubs(root)
+    assert run_main(root, hub, capsys, HF_SYNC_REPOS=BOTH)[0] == 0
+    for h in hub.hubs.values():
+        h.resolve_error = httpx2.ConnectError("no route")
+    code, out = run_main(root, hub, capsys, HF_SYNC_REPOS=BOTH)
+    assert code == 0 and out.count("starting with the files of the last sync") == 2
+
+
+def test_a_dry_run_prints_each_repositorys_plan_and_changes_nothing(root, capsys):
+    hub = two_hubs(root)
+    code, out = run_main(root, hub, capsys, "--dry-run", HF_SYNC_REPOS=BOTH)
+    assert code == 0 and all(h.calls == [] for h in hub.hubs.values())
+    assert f"plan for {REPO} at main" in out and f"plan for {REPO2} at main" in out
+    assert "download  ingest/ds/part-00000.parquet" in out and "download  ingest/a.parquet" in out
+    assert not (root / STATE).exists() and list((root / "ingest").iterdir()) == []
+
+
+def test_the_privilege_drop_precedes_every_write_and_network_call_with_several_repositories(root, capsys,
+                                                                                           monkeypatch):
+    order = []
+    monkeypatch.setattr(hf.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(hf, "plan_privilege_drop", lambda euid, u, g: (4242, 4343))
+    monkeypatch.setattr(hf, "drop_privileges",
+                        lambda uid, gid: order.append(("drop", (root / STATE).exists())))
+    hub = two_hubs(root)
+    for repo, h in hub.hubs.items():
+        real = h.resolve
+        h.resolve = lambda *a, real=real, repo=repo: (order.append(("network", repo)), real(*a))[1]
+    code, _ = run_main(root, hub, capsys, HF_SYNC_REPOS=BOTH)
+    assert code == 0
+    assert order[0] == ("drop", False) and order[1:] == [("network", REPO), ("network", REPO2)]
+    assert not (root / ".cache").exists() and not (root / ".cache").is_symlink()
