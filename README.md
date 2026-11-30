@@ -107,16 +107,17 @@ Hugging Face whether anything changed, which takes seconds, and fetches nothing
 that is already on your computer and unchanged.
 
 The file `laptop.env` sets how much memory the dashboard may use, sized for a
-computer that can give Docker 8 GB:
+computer that can give Docker 8 GB: a 7 GB container, of which its database
+may use 4 GB.
 
 ```
+CONTAINER_MEMORY_GB=7
 DUCKDB_MEMORY_GB=4
-CONTAINER_MEMORY_LIMIT=7g
 ```
 
 If Docker may use 24 GB or more, you can leave out `--env-file laptop.env`. The
-dashboard then gives its database 16 GB and loads the data faster. Whichever you
-choose, use the same command every time you start it.
+dashboard then runs in a 20 GB container, gives its database 16 GB and loads the
+data faster. Whichever you choose, use the same command every time you start it.
 
 **If port 8000 is taken.** Set `HOST_PORT` to another port, and open that port
 instead of 8000. The variable is read from the environment. `--env-file
@@ -315,8 +316,9 @@ with the default memory settings.
 
 ## Configuration
 
-Set in `docker-compose.yml`. The host port, the two memory values and the
-`HF_SYNC_*` variables are read from the environment, so they change without
+Set in `docker-compose.yml`. The host port, the memory, thread and spill
+values, the preview cap, the space-check multiplier and the `HF_SYNC_*`
+variables are read from the environment, so they change without
 editing the file: from an env file (`docker compose --env-file laptop.env up`,
 as the [Quick start](#quick-start) does) or from the shell. `--env-file`
 replaces the file `.env`, which compose otherwise reads from this folder by
@@ -325,12 +327,18 @@ laptop.env`, or the shell. [`.env.example`](.env.example) lists them.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `DUCKDB_MEMORY_GB` | `16` | Integer memory ceiling for DuckDB. `laptop.env` sets `4`; the production server sets `100`. |
-| `CONTAINER_MEMORY_LIMIT` | `20g` | Compose only: the container's `mem_limit` and `memswap_limit`, kept at least 3 GB above `DUCKDB_MEMORY_GB` (a test holds every profile to that). `laptop.env` sets `7g`. |
+| `CONTAINER_MEMORY_GB` | `20` in compose; unset outside it | The container's memory in GiB, the one number a server is sized by. Compose makes it the container's `mem_limit` and `memswap_limit` (`20g`), and the service gives DuckDB `max(2, floor(C − 4))` GB of it: 20 → 16, 32 → 28, 64 → 60, 128 → 124. Unset, the service reads the container's cgroup limit (`/sys/fs/cgroup/memory.max`, or cgroup v1's `memory.limit_in_bytes`, whose "unlimited" value is ignored); with both, the smaller wins, with a warning. With neither, as outside a container, DuckDB gets 16 GB. `laptop.env` sets `7`. |
+| `DUCKDB_MEMORY_GB` | unset (follow the container) | DuckDB's memory ceiling in GB, an explicit override of the rule above, kept for existing deployments. An integer of at least 1; an empty value is unset. It is honoured as given, with a warning when it leaves the container less than 4 GB, and lowered to `max(2, floor(C − 4))` only when it reaches the container's whole size, which could only end in an OOM kill. `laptop.env` sets `4`. |
+| `CONTAINER_MEMORY_LIMIT` | unset | Compose only, kept for older `.env` files: a size such as `20g` that, when set, wins over `CONTAINER_MEMORY_GB` for `mem_limit` and `memswap_limit` (`${CONTAINER_MEMORY_LIMIT:-${CONTAINER_MEMORY_GB:-20}g}`). The service then reads the resulting limit from its cgroup. |
+| `DUCKDB_THREADS` | derived | DuckDB's worker threads, an integer from 1 to the host's cores. Unset, empty or out of range, the derived count below applies (the last two with a warning). |
+| `CALOSRV_MAX_TEMP_GB` | unset | Upper bound on DuckDB's spill to `<data dir>/tmp`, in GB of 10⁹ bytes. The cap is otherwise half the spill filesystem's free space and never below 1 GiB, with no fixed ceiling; it is re-measured at every ingest, since the free space changes. `compute.temp_cap_bytes` in `GET /api/experiments` gives its current value. |
+| `CALOSRV_PREVIEW_CAP_ROWS` | `10000000` | The drag preview's fixed-size sample: at most this many hits per experiment, so the preview stays at 10% below 100 M hits and stops growing above. Read now; the preview takes it in the next round of the 10× work. |
+| `CALOSRV_SPACE_CHECK_MULTIPLIER` | `1` | Scales the free space an ingest requires before it starts; `0` skips the check. Read now; the check takes it in a later round of the 10× work. |
 | `HOST_PORT` | `8000` | Compose only: the host port that the container's port 8000 is published on (`"${HOST_PORT:-8000}:8000"`). Change it when 8000 is taken, and open that port. |
 | `HF_SYNC` | `1` | Compose only, a variable of the `hf-sync` service. `0`, `false`, `no` or `off` (any case) skips the download: the service prints one line saying so and the dashboard starts at once. |
 | `HF_SYNC_REPO` | `martinsandor707/particles_combined_all_models` | The Hugging Face dataset repository that `hf-sync` mirrors. |
 | `HF_SYNC_REVISION` | `main` | The branch, tag or commit of that repository. The sync resolves it to one commit and fetches every file at that commit. |
+| `HF_SYNC_REPOS` | empty | Compose only, passed to `hf-sync`: further Hugging Face dataset repositories to sync, opt-in, for the 10× hit tables that live in a dataset of their own. `owner/name[@revision]=pattern,pattern;owner2/name2=…`, each repository with its own patterns. Empty syncs `HF_SYNC_REPO` alone, the 1× dataset. |
 | `HF_SYNC_INCLUDE` | `ingest/*.parquet,xgboost_models/*.json` | Comma-separated patterns, matched as `hf` matches them (`*` also crosses `/`). Only paths that match and begin with `ingest/` or `xgboost_models/` are fetched, and `ingest/README.md` never. Narrow it on a small machine. |
 | `HF_SYNC_OVERWRITE` | `0` | `1` lets the sync replace a local file that changed since the last sync, or that differs from the dataset's on a first sync. At `0` such a file is kept and reported. |
 | `HF_SYNC_ROOT` | `/sync` | Inside the `hf-sync` container, where the two folders are mounted. Compose does not set it; the tests do. |
@@ -372,25 +380,30 @@ root); a file elsewhere is uploaded from the browser, or put in `ingest` first. 
 (`CALOSRV_LOCAL_INGEST_DIR` and `CALOSRV_AUTO_INGEST_DIR`) point there in
 compose, so the drop folder and the server-side root are one folder.
 
-> **Give the container more memory than DuckDB's ceiling, and no more swap.**
-> `DUCKDB_MEMORY_GB` bounds DuckDB's buffer manager only — not the Python heap,
+> **Size the container; DuckDB follows it, 4 GB lower, with no swap on top.**
+> DuckDB's ceiling bounds its buffer manager only — not the Python heap,
 > the NumPy result conversion, or the bundle caches. The caches are budgeted in
 > bytes (lab and canonical 256 MB each, translated, local and voxel 128 MB
 > each, the hit-level physics scans 64 MB, `query/cache.py`; the physics and
-> voxel caches add no variable of their own), and `docker-compose.yml` sets
-> `mem_limit` to `CONTAINER_MEMORY_LIMIT` (20 GB) against the 16 GB ceiling. It
-> sets `memswap_limit` to the same value, so the container gets no swap on top:
+> voxel caches add no variable of their own), so the service keeps 4 GB of the
+> container outside DuckDB: `CONTAINER_MEMORY_GB` (20 GiB by default, or the
+> cgroup limit the service reads) gives a ceiling of `max(2, floor(C − 4))` GB,
+> 16 by default, and a server whose memory is not chosen yet needs no other
+> number. `compute.memory_source` in `GET /api/experiments` says which source
+> set it. `docker-compose.yml` sets `mem_limit` from the same variable and
+> `memswap_limit` to the same value, so the container gets no swap on top:
 > on a host whose swap is zram, that swap is
 > compressed RAM. Measured outside a memory cgroup, streaming the 24 GB CSV
 > through the page cache pushed 6.2 GB of *other* processes' pages into zram;
 > inside a 14 GB cgroup with no swap the same ingest peaked at 5.9 GB RSS with
 > no swap at all.
 
-Threads are derived, not configured: `min(32, max(2, cores // 2 if mem >= 64 else cores - 1))`,
+Threads are derived unless `DUCKDB_THREADS` sets them: `min(32, max(2, cores // 2 if mem >= 64 else cores - 1))`,
 and never more than the memory ceiling in GB, because every thread holds its
 own CSV buffers, row-group write buffers and aggregate partitions. A large
 memory ceiling implies a shared production host, so only half the cores are
-claimed.
+claimed. `DUCKDB_THREADS` (1 to the host's cores) overrides the rule for a
+host whose other tenants need a fixed share.
 
 **Start-up refuses RAM-backed storage.** The database file, DuckDB's
 `temp_directory` and the Parquet archive must sit on a disk: `db/storage_guard.py`

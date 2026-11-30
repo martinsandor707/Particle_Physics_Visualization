@@ -93,31 +93,91 @@ def test_the_image_builds_from_files_git_tracks():
 
 
 def test_compose_takes_its_memory_from_the_environment_with_safe_defaults():
-    compose = _read("docker-compose.yml")
-    assert "- DUCKDB_MEMORY_GB=${DUCKDB_MEMORY_GB:-16}" in compose
-    assert "mem_limit: ${CONTAINER_MEMORY_LIMIT:-20g}" in compose
-    assert "memswap_limit: ${CONTAINER_MEMORY_LIMIT:-20g}" in compose, "no swap on top of the limit"
+    dashboard = _service(_read("docker-compose.yml"), "calorimeter-dashboard")
+    environment = _list_items(dashboard, "environment")
+    for line in ("CONTAINER_MEMORY_GB=${CONTAINER_MEMORY_GB:-}", "DUCKDB_MEMORY_GB=${DUCKDB_MEMORY_GB:-}",
+                 "DUCKDB_THREADS=${DUCKDB_THREADS:-}", "CALOSRV_MAX_TEMP_GB=${CALOSRV_MAX_TEMP_GB:-}",
+                 "CALOSRV_PREVIEW_CAP_ROWS=${CALOSRV_PREVIEW_CAP_ROWS:-10000000}",
+                 "CALOSRV_SPACE_CHECK_MULTIPLIER=${CALOSRV_SPACE_CHECK_MULTIPLIER:-1}"):
+        assert line in environment, line
+    # CONTAINER_MEMORY_LIMIT, an older .env's size, still wins; otherwise CONTAINER_MEMORY_GB, 20 GiB.
+    assert "    mem_limit: ${CONTAINER_MEMORY_LIMIT:-${CONTAINER_MEMORY_GB:-20}g}\n" in dashboard
+    assert "    memswap_limit: ${CONTAINER_MEMORY_LIMIT:-${CONTAINER_MEMORY_GB:-20}g}\n" in dashboard, \
+        "no swap on top of the limit"
+
+
+_NESTED = re.compile(r"\$\{(\w+):-((?:[^${}]|\$\{[^}]*\})*)\}")
+
+
+def _interpolate(text: str, values: dict[str, str]) -> str:
+    """Compose's `${VAR:-default}`, nested defaults included: a set, non-empty value wins."""
+    while True:
+        replaced = _NESTED.sub(lambda m: values.get(m.group(1)) or m.group(2), text)
+        if replaced == text:
+            return text
+        text = replaced
+
+
+def _effective(profile: str | None) -> tuple[float, int]:
+    """The container's GiB and the DuckDB GB the service would use under a profile."""
+    from calosrv.config import resolve_memory
+
+    values = _env(_read(profile)) if profile else {}
+    dashboard = _service(_read("docker-compose.yml"), "calorimeter-dashboard")
+    size = _interpolate(re.search(r"^    mem_limit: (\S+)$", dashboard, re.MULTILINE).group(1), values)
+    container_gb = _gigabytes(size)
+    environment = dict(item.split("=", 1) for item in _list_items(dashboard, "environment"))
+    duckdb_raw = _interpolate(environment["DUCKDB_MEMORY_GB"], values) or None
+    container_raw = _interpolate(environment["CONTAINER_MEMORY_GB"], values) or None
+    # Inside the container the service also reads its cgroup, which holds mem_limit.
+    resolved = resolve_memory(duckdb_raw, container_raw, int(container_gb * 1024 ** 3))
+    return container_gb, resolved.memory_gb
+
+
+def test_nested_defaults_interpolate_as_compose_does():
+    dashboard = _service(_read("docker-compose.yml"), "calorimeter-dashboard")
+    size = re.search(r"^    mem_limit: (\S+)$", dashboard, re.MULTILINE).group(1)
+    assert _interpolate(size, {}) == "20g"
+    assert _interpolate(size, {"CONTAINER_MEMORY_GB": "64"}) == "64g"
+    assert _interpolate(size, {"CONTAINER_MEMORY_GB": "64", "CONTAINER_MEMORY_LIMIT": "14g"}) == "14g"
+    assert _effective(None) == (20.0, 16), "the default stays a 20 GiB container with DuckDB at 16"
 
 
 @pytest.mark.parametrize("profile", [None, "laptop.env"])
 def test_every_profile_leaves_headroom_above_duckdbs_ceiling(profile):
     """DuckDB's limit bounds its buffer manager only; the container needs room for the rest."""
-    values = {"DUCKDB_MEMORY_GB": "16", "CONTAINER_MEMORY_LIMIT": "20g"}
-    if profile:
-        values.update(_env(_read(profile)))
-    duckdb_gb = float(values["DUCKDB_MEMORY_GB"])
-    container_gb = _gigabytes(values["CONTAINER_MEMORY_LIMIT"])
-    assert container_gb - duckdb_gb >= 3.0, values
+    container_gb, duckdb_gb = _effective(profile)
+    assert container_gb - duckdb_gb >= 3.0, (profile, container_gb, duckdb_gb)
 
 
 def test_the_laptop_profile_is_what_the_readme_quotes():
     values = _env(_read("laptop.env"))
-    assert set(values) == {"DUCKDB_MEMORY_GB", "CONTAINER_MEMORY_LIMIT"}
-    assert _gigabytes(values["CONTAINER_MEMORY_LIMIT"]) <= 8.0, "fits a Docker allowance of 8 GB"
+    assert values == {"CONTAINER_MEMORY_GB": "7", "DUCKDB_MEMORY_GB": "4"}
+    container_gb, duckdb_gb = _effective("laptop.env")
+    assert (container_gb, duckdb_gb) == (7.0, 4), "a 7 GiB container, DuckDB at 4 GB"
+    assert container_gb <= 8.0, "fits a Docker allowance of 8 GB"
     quick = _quick_start()
     assert "docker compose --env-file laptop.env up --build" in quick
+    assert f"CONTAINER_MEMORY_GB={values['CONTAINER_MEMORY_GB']}" in quick
     assert f"DUCKDB_MEMORY_GB={values['DUCKDB_MEMORY_GB']}" in quick
-    assert f"CONTAINER_MEMORY_LIMIT={values['CONTAINER_MEMORY_LIMIT']}" in quick
+
+
+def test_the_env_example_documents_every_memory_and_cap_variable():
+    example = _read(".env.example")
+    for name in ("CONTAINER_MEMORY_GB", "DUCKDB_MEMORY_GB", "CONTAINER_MEMORY_LIMIT", "DUCKDB_THREADS",
+                 "CALOSRV_MAX_TEMP_GB", "CALOSRV_PREVIEW_CAP_ROWS", "CALOSRV_SPACE_CHECK_MULTIPLIER",
+                 "HF_SYNC_REPOS"):
+        assert re.search(rf"^# {name}=", example, re.MULTILINE), name
+    assert _env(example) == {"HOST_PORT": "8000"}, "every other setting is commented out"
+
+
+def test_the_readme_configuration_table_names_every_new_variable():
+    readme = _read("README.md")
+    table = readme[readme.index("## Configuration"):readme.index("**What compose mounts.**")]
+    for name in ("CONTAINER_MEMORY_GB", "DUCKDB_MEMORY_GB", "CONTAINER_MEMORY_LIMIT", "DUCKDB_THREADS",
+                 "CALOSRV_MAX_TEMP_GB", "CALOSRV_PREVIEW_CAP_ROWS", "CALOSRV_SPACE_CHECK_MULTIPLIER",
+                 "HF_SYNC_REPOS"):
+        assert f"| `{name}` |" in table, name
 
 
 # ------------------------------------------------- the data and the view --
@@ -175,6 +235,12 @@ def test_the_sync_service_downloads_what_the_readme_downloads():
     assert f"- HF_SYNC_INCLUDE=${{HF_SYNC_INCLUDE:-{','.join(INCLUDE)}}}" in sync
     assert f"- HF_SYNC_REPO=${{HF_SYNC_REPO:-{DATASET}}}" in sync
     assert "- HF_SYNC=${HF_SYNC:-1}" in sync and "- HF_SYNC_OVERWRITE=${HF_SYNC_OVERWRITE:-0}" in sync
+
+
+def test_the_sync_service_takes_extra_repositories_only_when_asked():
+    """The 10x dataset is opt-in: HF_SYNC_REPOS reaches hf-sync, and empty means HF_SYNC_REPO alone."""
+    sync = _service(_read("docker-compose.yml"), "hf-sync")
+    assert "HF_SYNC_REPOS=${HF_SYNC_REPOS:-}" in _list_items(sync, "environment")
 
 
 def test_the_sync_service_hears_a_stop_and_can_reach_a_private_copy():

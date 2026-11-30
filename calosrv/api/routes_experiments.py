@@ -6,6 +6,7 @@ from fastapi import APIRouter, Query
 
 from ..db import bootstrap as bootstrap_mod
 from ..db import registry
+from ..db import settings as db_settings
 from ..modelruns import jobs as modelruns_jobs
 from ..query import cache as cache_mod
 from ..models.common import json_safe
@@ -49,6 +50,14 @@ def list_experiments(
         "defaults": request.app.state.defaults.boot_block(records),
         "compute": {
             "duckdb_memory_gb": settings.memory_gb,
+            # The container's memory in GiB (None outside a container with
+            # nothing set) and what set DuckDB's ceiling, so the header badge's
+            # number can be traced to a variable or to the cgroup.
+            "container_memory_gb": settings.container_memory_gb,
+            "memory_source": settings.memory_source,
+            # The spill cap as it would be applied now: it follows the free
+            # space, and the ingest worker re-applies it at every job start.
+            "temp_cap_bytes": db_settings.temp_cap_bytes(settings),
             "threads": settings.threads,
             "cpu_cores": settings.cpu_cores,
             "debounce_ms": settings.debounce_ms,

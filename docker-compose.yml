@@ -17,6 +17,11 @@ services:
       - HF_SYNC=${HF_SYNC:-1}
       - HF_SYNC_REPO=${HF_SYNC_REPO:-martinsandor707/particles_combined_all_models}
       - HF_SYNC_REVISION=${HF_SYNC_REVISION:-main}
+      # Extra Hugging Face dataset repositories, opt-in: the 10x hit tables
+      # live in a dataset of their own, never fetched unless named here.
+      # `owner/name[@revision]=pattern,pattern;owner2/name2=...`, each with its
+      # own patterns. Empty (the default) syncs HF_SYNC_REPO alone, the 1x data.
+      - HF_SYNC_REPOS=${HF_SYNC_REPOS:-}
       # Comma-separated globs, matched against the dataset's paths with `*`
       # crossing `/`: the same patterns as the README's `hf download`.
       - HF_SYNC_INCLUDE=${HF_SYNC_INCLUDE:-ingest/*.parquet,xgboost_models/*.json}
@@ -61,10 +66,27 @@ services:
       - ./ingest:/app/ingest:ro
       - ./xgboost_models:/app/xgboost_models:ro
     environment:
-      # DuckDB's memory ceiling in GB. 16 by default; `--env-file laptop.env`
-      # lowers it for a computer that can give Docker 8 GB (README, Quick
-      # start), and the production server sets 100.
-      - DUCKDB_MEMORY_GB=${DUCKDB_MEMORY_GB:-16}
+      # The container's memory in GiB, the one number a server is sized by:
+      # it sets mem_limit below, and the service gives DuckDB that minus 4 GB
+      # (20 -> 16, 64 -> 60, 128 -> 124). Empty here, the service reads the
+      # container's cgroup limit instead, which is the same number.
+      - CONTAINER_MEMORY_GB=${CONTAINER_MEMORY_GB:-}
+      # DuckDB's memory ceiling in GB, an explicit override of the rule above
+      # (empty = follow the container). `--env-file laptop.env` sets 4 in a
+      # 7 GiB container for a computer that can give Docker 8 GB (README,
+      # Quick start).
+      - DUCKDB_MEMORY_GB=${DUCKDB_MEMORY_GB:-}
+      # DuckDB's worker threads, 1 to the host's cores (empty = derived from
+      # the cores and the memory ceiling).
+      - DUCKDB_THREADS=${DUCKDB_THREADS:-}
+      # Upper bound on DuckDB's spill in GB (empty = half the free space of
+      # ./data, re-measured at every ingest, at least 1 GiB).
+      - CALOSRV_MAX_TEMP_GB=${CALOSRV_MAX_TEMP_GB:-}
+      # The drag preview's sample: at most this many hits per experiment.
+      - CALOSRV_PREVIEW_CAP_ROWS=${CALOSRV_PREVIEW_CAP_ROWS:-10000000}
+      # Scales the free space an ingest requires before it starts; 0 skips
+      # the check.
+      - CALOSRV_SPACE_CHECK_MULTIPLIER=${CALOSRV_SPACE_CHECK_MULTIPLIER:-1}
       - PORT=8000
       # Uploads are spooled by Starlette before the route stages them; keep
       # that on the data volume, never in a tmpfs /tmp (which is RAM).
@@ -83,12 +105,14 @@ services:
       # whatever the Admin Settings panel saves: the production dataset the
       # drop folder ingests from ingest/hits_all_models.parquet.
       - CALOSRV_DEFAULT_DATASET=hits_all_models
-    # DuckDB's memory_limit accounts for its buffer manager only - not the Python
-    # heap, NumPy result conversion or the bundle caches. Give the container
-    # DUCKDB_MEMORY_GB + 4 GB of headroom or ingest will be OOM-killed;
-    # laptop.env sets both together.
-    mem_limit: ${CONTAINER_MEMORY_LIMIT:-20g}
+    # CONTAINER_MEMORY_GB GiB, 20 by default. DuckDB's memory_limit accounts
+    # for its buffer manager only - not the Python heap, NumPy result
+    # conversion or the bundle caches - which is why the service keeps 4 GB of
+    # the container outside it. CONTAINER_MEMORY_LIMIT (a size such as 20g)
+    # still wins when set, so an older .env keeps working; the service then
+    # reads the limit from its cgroup.
+    mem_limit: ${CONTAINER_MEMORY_LIMIT:-${CONTAINER_MEMORY_GB:-20}g}
     # Without this the container may use as much swap again, and on a host
     # whose swap is zram that swap is compressed RAM.
-    memswap_limit: ${CONTAINER_MEMORY_LIMIT:-20g}
+    memswap_limit: ${CONTAINER_MEMORY_LIMIT:-${CONTAINER_MEMORY_GB:-20}g}
     restart: unless-stopped
