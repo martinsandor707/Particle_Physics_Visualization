@@ -686,6 +686,12 @@ a.mini:hover:visited { color: var(--accent); }
 .source-detail, .source-job { font-size: 10px; line-height: 1.4; margin-top: 3px; }
 .source-detail { color: var(--muted); }
 .source-file { font-family: var(--mono); overflow-wrap: anywhere; word-break: break-all; }
+/* Layout only, no colour: the extra flags of a row, its log links and the reason Rebuild is shut. */
+.source-flag { margin-top: 3px; }
+.source-reference, .source-detail { overflow-wrap: anywhere; }
+.source-logs { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
+.source-logs:first-child { margin-top: 0; }
+.rebuild-reason { margin-top: 3px; }
 
 .mini:disabled { opacity: 0.45; cursor: not-allowed; }
 .hint.is-error, .admin-error { color: var(--danger); }

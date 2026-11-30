@@ -133,16 +133,24 @@ def rebuild(table_name: str, request: Request, con: CursorDep, settings: Setting
     return {"job": job.as_dict(), "poll": f"/api/upload/{job.job_id}"}
 
 
+#: The fields of ``IngestJob.as_dict()`` the Source files table reads, with the live stage ones.
+_JOB_FIELDS = (
+    "job_id", "mode", "status", "progress", "stage", "stage_label", "stage_detail", "stage_index",
+    "stage_count", "stage_elapsed_s", "elapsed_s", "error", "finished_at", "log",
+)
+
+
 def _job_view(job: jobs_mod.IngestJob | None) -> dict[str, Any] | None:
-    """The newest job of an experiment, as much of it as the Source files table shows."""
+    """The newest job of an experiment, as much of it as the Source files table shows.
+
+    Every value is the job's own ``as_dict()``, so the live stage line (the stage, its detail
+    such as "copying part 3 of 16", how long it and the job have run) and the ``log`` links
+    read the same here and on ``GET /api/upload/{job_id}``.
+    """
     if job is None:
         return None
-    return {
-        "job_id": job.job_id, "mode": job.mode, "status": job.status,
-        "progress": round(job.progress, 4), "stage_label": job.stage_label,
-        "error": job.error,
-        "finished_at": job.finished_at.isoformat() if job.finished_at else None,
-    }
+    whole = job.as_dict()
+    return {key: whole[key] for key in _JOB_FIELDS}
 
 
 def _manifest(settings, name: str):

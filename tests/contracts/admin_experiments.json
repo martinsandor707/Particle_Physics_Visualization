@@ -283,9 +283,16 @@
     "mode",
     "status",
     "progress",
+    "stage",
     "stage_label",
+    "stage_detail",
+    "stage_index",
+    "stage_count",
+    "stage_elapsed_s",
+    "elapsed_s",
     "error",
-    "finished_at"
+    "finished_at",
+    "log"
    ],
    "properties": {
     "job_id": {
@@ -313,8 +320,45 @@
      "minimum": 0,
      "maximum": 1
     },
+    "stage": {
+     "type": "string"
+    },
     "stage_label": {
      "type": "string"
+    },
+    "stage_detail": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "stage_index": {
+     "type": [
+      "integer",
+      "null"
+     ],
+     "minimum": 1
+    },
+    "stage_count": {
+     "type": [
+      "integer",
+      "null"
+     ],
+     "minimum": 1
+    },
+    "stage_elapsed_s": {
+     "type": [
+      "number",
+      "null"
+     ],
+     "minimum": 0
+    },
+    "elapsed_s": {
+     "type": [
+      "number",
+      "null"
+     ],
+     "minimum": 0
     },
     "error": {
      "type": [
@@ -326,6 +370,32 @@
      "type": [
       "string",
       "null"
+     ]
+    },
+    "log": {
+     "anyOf": [
+      {
+       "type": "null"
+      },
+      {
+       "type": "object",
+       "required": [
+        "job_id",
+        "url",
+        "json_url"
+       ],
+       "properties": {
+        "job_id": {
+         "type": "string"
+        },
+        "url": {
+         "type": "string"
+        },
+        "json_url": {
+         "type": "string"
+        }
+       }
+      }
      ]
     }
    }
