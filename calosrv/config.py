@@ -33,6 +33,12 @@ DEFAULT_MEMORY_GB = 16
 #: ``memory_limit`` (7.4-7.7 GB), so 4 GB leaves room for the caches on top.
 CONTAINER_HEADROOM_GB = 4
 
+#: An explicit ``DUCKDB_MEMORY_GB`` is warned about only below this headroom:
+#: the floor the deployment tests hold every shipped profile to. The laptop
+#: profile keeps 4 GB of DuckDB in a 7 GiB container on purpose, measured to
+#: ingest the production file there, and must boot without a warning.
+OVERRIDE_HEADROOM_WARN_GB = 3
+
 #: The smallest memory ceiling derived from a container size: 2 GB is what the
 #: test suite runs every booted server at, so nothing below it is exercised.
 MIN_DERIVED_MEMORY_GB = 2
@@ -278,10 +284,11 @@ def resolve_memory(duckdb_raw: str | None, container_raw: str | None,
                 _warn(warnings, f"DUCKDB_MEMORY_GB={explicit} is not below the container's "
                                 f"{container_gb:g} GiB, which can only end in an OOM kill; "
                                 f"lowered to {memory_gb}.")
-            elif container_gb - explicit < CONTAINER_HEADROOM_GB:
+            elif container_gb - explicit < OVERRIDE_HEADROOM_WARN_GB:
                 _warn(warnings, f"DUCKDB_MEMORY_GB={explicit} leaves the {container_gb:g} GiB "
-                                f"container less than {CONTAINER_HEADROOM_GB} GB for the "
-                                "Python heap, NumPy conversions and the bundle caches.")
+                                f"container less than {OVERRIDE_HEADROOM_WARN_GB} GB for the "
+                                "Python heap, NumPy conversions and the bundle caches "
+                                f"({CONTAINER_HEADROOM_GB} GB is the recommended headroom).")
     elif container_gb is not None:
         memory_gb, source = duckdb_memory_for_container(container_gb), container_source
         if container_gb - memory_gb < CONTAINER_HEADROOM_GB:

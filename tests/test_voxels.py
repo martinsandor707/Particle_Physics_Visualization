@@ -160,7 +160,7 @@ def _steps(body: dict) -> list[tuple[int, int, int, int]]:
 def _one_step_size(response: routes_voxels.VoxelResponse, size: int, limit: int, cap: int) -> int:
     """The body at ``cap`` as served after one disclosed step from the requested cap."""
     step = response.step_sentence(response.cap, cap, size, limit)
-    return density.wire_size(response.build(cap, [step]))
+    return density.budget_size(response.build(cap, [step]))
 
 
 # ------------------------------------------------------------- client --
@@ -343,7 +343,7 @@ def test_a_fitting_rendering_is_found_whenever_one_exists(client, monkeypatch, f
     response = _response(client, frame=frame, channel=channel)
     n_above = response.classified.n_above
     assert n_above > 2
-    size = density.wire_size(response.build(response.cap, []))
+    size = density.budget_size(response.build(response.cap, []))
     # The smallest limit L the cap-1 body fits under, with the sentence of the
     # step that brought it there (whose digits depend on L).
     lowest = _one_step_size(response, size, size, 1) + 1
@@ -377,7 +377,7 @@ def test_a_fitting_rendering_is_found_whenever_one_exists(client, monkeypatch, f
     for limit in np.unique(np.linspace(lowest, size, 9).astype(int)):
         monkeypatch.setattr(density, "RESPONSE_LIMIT", int(limit))
         body = response.serve()
-        served = density.wire_size(body)
+        served = density.budget_size(body)
         assert served < limit, (limit, served)
         if limit > size:
             assert _steps(body) == []
@@ -396,7 +396,7 @@ def test_every_step_of_a_several_step_guard_is_disclosed_in_order(client, monkey
     response = _response(client)
     n_above = response.classified.n_above
     target = max(1, n_above // 10)
-    limit = density.wire_size(response.build(target, [])) + 1_500
+    limit = density.budget_size(response.build(target, [])) + 1_500
     monkeypatch.setattr(density, "RESPONSE_LIMIT", limit)
 
     def halve(cap: int, size: int, limit_: int) -> int | None:

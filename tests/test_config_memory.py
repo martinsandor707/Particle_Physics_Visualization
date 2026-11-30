@@ -151,12 +151,15 @@ def test_the_smaller_of_the_variable_and_the_cgroup_wins():
 # ----------------------------------------------- the explicit override --
 
 
-def test_an_explicit_ceiling_is_honoured_and_warned_below_four_gigabytes_of_headroom():
+def test_an_explicit_ceiling_is_honoured_and_warned_below_three_gigabytes_of_headroom():
     roomy = resolve_memory("16", "20", None)
     assert (roomy.memory_gb, roomy.source, roomy.warnings) == (16, "DUCKDB_MEMORY_GB", ())
+    # The shipped laptop profile: 3 GB of headroom, the deployment floor, boots quietly.
     laptop = resolve_memory("4", "7", None)
-    assert (laptop.memory_gb, laptop.source) == (4, "DUCKDB_MEMORY_GB")
-    assert len(laptop.warnings) == 1 and "less than 4 GB" in laptop.warnings[0]
+    assert (laptop.memory_gb, laptop.source, laptop.warnings) == (4, "DUCKDB_MEMORY_GB", ())
+    short = resolve_memory("5", "7", None)
+    assert short.memory_gb == 5
+    assert len(short.warnings) == 1 and "less than 3 GB" in short.warnings[0]
     tight = resolve_memory("19", "20", None)
     assert tight.memory_gb == 19 and len(tight.warnings) == 1
 
