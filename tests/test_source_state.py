@@ -936,8 +936,10 @@ def test_get_admin_experiments_satisfies_its_contract_and_lists_every_experiment
     assert view["experiment_baseline"]["source"]["origin"] == "seed"
     assert view["experiment_baseline"]["source"]["path"] is None
     assert dropped["job"]["mode"] == "create_new" and dropped["job"]["status"] == "done"
-    assert set(dropped["job"]) == {"job_id", "mode", "status", "progress", "stage_label",
-                                   "error", "finished_at"}
+    # The live stage fields and the log links joined with the ingest logs (Wave 4).
+    assert set(dropped["job"]) == {"job_id", "mode", "status", "progress", "stage", "stage_label",
+                                   "stage_detail", "stage_index", "stage_count", "stage_elapsed_s",
+                                   "elapsed_s", "error", "finished_at", "log"}
 
 
 def test_the_get_marks_a_changed_file_and_reads_nothing_else(source_client):
