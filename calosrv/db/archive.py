@@ -66,6 +66,8 @@ import logging
 import os
 import re
 import shutil
+import threading
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -623,7 +625,16 @@ def relation(settings: Settings, name: str) -> str:
 # ---------------------------------------------------------------- references --
 
 
-def sample_fingerprint(path: Path) -> dict[str, Any]:
+#: Sampled digests already read, keyed by the file's identity and state:
+#: ``(path, device, inode, size, mtime_ns, ctime_ns)``. Any write to a file moves
+#: its mtime and its ctime, and no tool can set a ctime back, so a key that
+#: matches is the file as it was read. Bounded: the oldest entries go first.
+_DIGESTS: "OrderedDict[tuple, dict[str, Any]]" = OrderedDict()
+_DIGESTS_MAX = 4096
+_DIGESTS_LOCK = threading.Lock()
+
+
+def sample_fingerprint(path: Path, *, cached: bool = False) -> dict[str, Any]:
     """``bytes``, ``mtime_ns`` and the sampled ``digest`` of a file, from one open handle.
 
     The digest is BLAKE2b (16 bytes, hex) over the size as eight little-endian
@@ -631,9 +642,23 @@ def sample_fingerprint(path: Path) -> dict[str, Any]:
     ``min(1 MiB, size)``: two reads whatever the file weighs, and the second
     holds a Parquet file's footer, which every re-packaging rewrites. The
     source-file check (``source_state.fingerprint``) takes the same digest.
+
+    ``cached=True`` returns the digest of an earlier read when the file's
+    identity and state (``_DIGESTS``) are unchanged, without reading it again.
+    Only the Admin view asks for it: it polls every 1.5 s while a job runs, and
+    a 10× dataset folder has tens of parts. The checks that guard a rebuild,
+    an append or a commit always read the file.
     """
     with Path(path).open("rb") as handle:
         status = os.fstat(handle.fileno())
+        key = (str(path), status.st_dev, status.st_ino, status.st_size, status.st_mtime_ns,
+               status.st_ctime_ns)
+        if cached:
+            with _DIGESTS_LOCK:
+                hit = _DIGESTS.get(key)
+                if hit is not None:
+                    _DIGESTS.move_to_end(key)
+                    return dict(hit)
         size = status.st_size
         window = min(SAMPLE_BYTES, size)
         hasher = hashlib.blake2b(digest_size=16)
@@ -642,7 +667,13 @@ def sample_fingerprint(path: Path) -> dict[str, Any]:
         if size > SAMPLE_BYTES:
             handle.seek(size - window)
             hasher.update(handle.read(window))
-    return {"bytes": size, "mtime_ns": status.st_mtime_ns, "digest": hasher.hexdigest()}
+    found = {"bytes": size, "mtime_ns": status.st_mtime_ns, "digest": hasher.hexdigest()}
+    with _DIGESTS_LOCK:
+        _DIGESTS[key] = found
+        _DIGESTS.move_to_end(key)
+        while len(_DIGESTS) > _DIGESTS_MAX:
+            _DIGESTS.popitem(last=False)
+    return dict(found)
 
 
 def folder_manifest_digest(folder: Path) -> str:
@@ -674,7 +705,8 @@ class ReferenceProblem:
     reason: str
 
 
-def _part_problem(settings: Settings, part: ArchivePart) -> ReferenceProblem | None:
+def _part_problem(settings: Settings, part: ArchivePart,
+                  cached: bool = False) -> ReferenceProblem | None:
     label = _label(part)
     single = dataset_of(part.source_name) is None
     file = Path(part.source_relpath or part.source_name).name
@@ -687,7 +719,7 @@ def _part_problem(settings: Settings, part: ArchivePart) -> ReferenceProblem | N
                                 "it now leads out of the drop folder" if single
                                 else f"{file} now leads out of the drop folder")
     try:
-        found = sample_fingerprint(path)
+        found = sample_fingerprint(path, cached=cached)
     except FileNotFoundError:
         return ReferenceProblem(label, REFERENCE_MISSING,
                                 "it is not in the drop folder" if single
@@ -703,7 +735,8 @@ def _part_problem(settings: Settings, part: ArchivePart) -> ReferenceProblem | N
     return None
 
 
-def reference_problems(settings: Settings, manifest: "Manifest | None") -> list[ReferenceProblem]:
+def reference_problems(settings: Settings, manifest: "Manifest | None", *,
+                       cached: bool = False) -> list[ReferenceProblem]:
     """Each referenced part of ``manifest`` that is missing, or no longer the file it recorded.
 
     A part has changed when its size or its sampled digest differs; its time is
@@ -711,12 +744,13 @@ def reference_problems(settings: Settings, manifest: "Manifest | None") -> list[
     nothing. For the dataset folder the manifest's ``source_dataset`` names,
     the folder's ``_manifest.json`` must also still have the digest recorded:
     a re-packaging is a new source even where a part's sample is unchanged.
-    O(1) in the sources' size: a stat and two mebibytes per part.
+    O(1) in the sources' size: a stat and two mebibytes per part, or a stat
+    alone with ``cached`` while a part is unchanged (:func:`sample_fingerprint`).
     """
     if manifest is None:
         return []
     referenced = manifest.referenced_parts
-    problems = [found for found in (_part_problem(settings, p) for p in referenced)
+    problems = [found for found in (_part_problem(settings, p, cached) for p in referenced)
                 if found is not None]
     block = manifest.source_dataset or {}
     recorded = block.get("manifest_digest")
@@ -774,7 +808,8 @@ def reference_state(settings: Settings, manifest: "Manifest | None",
         return None
     parts = manifest.referenced_parts
     if problems is None:
-        problems = reference_problems(settings, manifest)
+        # The Admin view polls this: an unchanged part is not read again.
+        problems = reference_problems(settings, manifest, cached=True)
     if problems:
         state = (REFERENCE_MISSING if any(p.state == REFERENCE_MISSING for p in problems)
                  else REFERENCE_CHANGED)

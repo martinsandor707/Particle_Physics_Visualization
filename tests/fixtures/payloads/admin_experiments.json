@@ -25,6 +25,7 @@
     "detail": "The demonstration dataset ships in the image (<seed>).",
     "dataset": null
    },
+   "reference": null,
    "actions": {
     "reingest": {
      "available": false,
@@ -33,6 +34,10 @@
     "retry": {
      "available": false,
      "reason": "Only a failed experiment is retried."
+    },
+    "rebuild": {
+     "available": true,
+     "reason": null
     }
    },
    "job": {
@@ -71,6 +76,7 @@
     "detail": "",
     "dataset": null
    },
+   "reference": null,
    "actions": {
     "reingest": {
      "available": false,
@@ -79,6 +85,10 @@
     "retry": {
      "available": false,
      "reason": "Only a failed experiment is retried."
+    },
+    "rebuild": {
+     "available": true,
+     "reason": null
     }
    },
    "job": {
@@ -117,6 +127,7 @@
     "detail": "",
     "dataset": null
    },
+   "reference": null,
    "actions": {
     "reingest": {
      "available": false,
@@ -125,6 +136,10 @@
     "retry": {
      "available": false,
      "reason": "Only a failed experiment is retried."
+    },
+    "rebuild": {
+     "available": true,
+     "reason": null
     }
    },
    "job": {
@@ -163,6 +178,7 @@
     "detail": "",
     "dataset": null
    },
+   "reference": null,
    "actions": {
     "reingest": {
      "available": false,
@@ -171,6 +187,10 @@
     "retry": {
      "available": false,
      "reason": "Only a failed experiment is retried."
+    },
+    "rebuild": {
+     "available": true,
+     "reason": null
     }
    },
    "job": {
@@ -209,6 +229,7 @@
     "detail": "",
     "dataset": null
    },
+   "reference": null,
    "actions": {
     "reingest": {
      "available": false,
@@ -217,6 +238,10 @@
     "retry": {
      "available": false,
      "reason": "Only a failed experiment is retried."
+    },
+    "rebuild": {
+     "available": true,
+     "reason": null
     }
    },
    "job": {
@@ -255,6 +280,7 @@
     "detail": "",
     "dataset": null
    },
+   "reference": null,
    "actions": {
     "reingest": {
      "available": false,
@@ -263,6 +289,10 @@
     "retry": {
      "available": false,
      "reason": "Only a failed experiment is retried."
+    },
+    "rebuild": {
+     "available": true,
+     "reason": null
     }
    },
    "job": {

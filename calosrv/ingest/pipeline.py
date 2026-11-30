@@ -35,7 +35,7 @@ refused before anything is written (``archive.refuse_if_references_broken``),
 and every deletion of an archive part goes through ``archive.unlink_owned``.
 
 **Free space.** The worker repeats the queue points' preflight
-(``space.check``) before its first write, whatever ``check_space`` says.
+(``space.check``) before its first write: the job workers no longer opt out.
 """
 
 from __future__ import annotations
@@ -210,16 +210,15 @@ def run_ingest(
     has it. A replacing ingest always rewrites the row's source record; an
     append leaves it describing the file the experiment was created from.
 
-    The free-space preflight (``space.check``) runs before the first write
-    whatever ``check_space`` says: the job may have waited in the queue behind
-    a long ingest, and the disk the route checked can have filled since.
-    ``check_space`` is kept for its callers; ``CALOSRV_SPACE_CHECK_MULTIPLIER=0``
-    is the one way to skip the check. A referenced source's fingerprints are
+    The free-space preflight (``space.check``) runs before the first write,
+    in the worker too: the job may have waited in the queue behind a long
+    ingest, and the disk the route checked can have filled since. Only a
+    caller that has just made the same check passes ``check_space=False``;
+    ``CALOSRV_SPACE_CHECK_MULTIPLIER=0`` skips it everywhere. A referenced source's fingerprints are
     compared again just before the experiment is marked served (create_new)
     or its manifest committed (append); a source that changed in between fails
     the job, and an append leaves the experiment as it was.
     """
-    del check_space  # see the docstring: the worker always checks
     progress = progress or _no_progress
     watch = _Stopwatch(con)
     source_name = source_name or default_source_name(source)
@@ -229,8 +228,10 @@ def run_ingest(
         raise IngestError(
             f"A dataset folder keeps the event numbers its parts carry; an event_offset "
             f"({event_offset}) is not applied to {source_name}.", table_name=name)
-    space.check(settings, source, fmt, copied=not load.is_referenced(settings, source, fmt, check),
-                name=name, source_check=check)
+    if check_space:
+        space.check(settings, source, fmt,
+                    copied=not load.is_referenced(settings, source, fmt, check),
+                    name=name, source_check=check)
 
     appending = mode == load.MODE_APPEND
     if appending:

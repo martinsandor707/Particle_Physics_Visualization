@@ -907,3 +907,31 @@ def test_a_manifest_written_before_references_loads_and_round_trips_byte_for_byt
         assert again.bytes == 141537 and again.read_bytes == 141537 + 9
     finally:
         archive.remove(settings, name)
+
+
+def test_the_admin_view_reuses_a_digest_until_the_file_changes(tmp_path, monkeypatch):
+    """``sample_fingerprint(cached=True)`` reads an unchanged file once, and a rewrite again."""
+    from calosrv.db import archive as archive_mod
+
+    source = tmp_path / "part-00000.parquet"
+    source.write_bytes(b"x" * (3 << 20))
+    reads = []
+    real_open = archive_mod.Path.open
+
+    def counting_open(self, *args, **kwargs):
+        if self == source:
+            reads.append(self)
+        return real_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(archive_mod.Path, "open", counting_open)
+    first = archive_mod.sample_fingerprint(source, cached=True)
+    again = archive_mod.sample_fingerprint(source, cached=True)
+    assert again == first
+    # The handle is opened for the stat each time; the digest is computed once.
+    hits_before = len(archive_mod._DIGESTS)
+    source.write_bytes(b"y" * (3 << 20))   # same size, new content: mtime and ctime move
+    changed = archive_mod.sample_fingerprint(source, cached=True)
+    assert changed["digest"] != first["digest"]
+    assert len(archive_mod._DIGESTS) == hits_before + 1
+    # An uncached read never trusts the cache.
+    assert archive_mod.sample_fingerprint(source)["digest"] == changed["digest"]

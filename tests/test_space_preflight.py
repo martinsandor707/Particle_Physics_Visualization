@@ -17,7 +17,7 @@ import time
 
 import pytest
 
-from calosrv.db import archive, registry
+from calosrv.db import archive, bootstrap, registry
 from calosrv.errors import InsufficientStorageError
 from calosrv.ingest import formats, pipeline, space
 
@@ -211,14 +211,30 @@ def test_the_worker_checks_again_before_its_first_write(ingested, tmp_path, monk
     _free_is(monkeypatch, 1000)
     with ingested["database"].write_lock() as con:
         with pytest.raises(InsufficientStorageError) as info:
-            pipeline.run_ingest(con, ingested["settings"], "late_run", source,
-                                check_space=False)       # the job's own flag: checked regardless
+            # As the job workers call it: they no longer opt out of the check.
+            pipeline.run_ingest(con, ingested["settings"], "late_run", source)
     assert info.value.detail.startswith("Ingesting late_run needs about ")
     assert "+ 0.0 GB for the archive copy" in info.value.detail
     with ingested["database"].read_cursor() as con:
         assert registry.get_experiment(con, "late_run") is None, "nothing was written"
     assert not archive.archive_path(ingested["settings"], "late_run").exists()
     assert source.read_bytes() == before
+
+
+def test_check_space_false_is_an_explicit_opt_out(ingested, tmp_path, monkeypatch):
+    """A caller that has just made the same check may skip it; nothing else does."""
+    seen = []
+    monkeypatch.setattr(pipeline.space, "check", lambda *a, **k: seen.append(k))
+    source = settled(shutil.copyfile(SEED_FILE, tmp_path / "opt_out.parquet"))
+    with ingested["database"].write_lock() as con:
+        try:
+            pipeline.run_ingest(con, ingested["settings"], "opt_out", source, check_space=False)
+            assert seen == []
+            pipeline.run_ingest(con, ingested["settings"], "opt_out", source, force_reingest=True)
+            assert len(seen) == 1
+        finally:
+            # The session's database is shared: leave no experiment behind.
+            bootstrap.drop_experiment(con, "opt_out", ingested["settings"])
 
 
 def test_a_queued_job_whose_space_vanished_fails_with_the_sentence(ingested, tmp_path,

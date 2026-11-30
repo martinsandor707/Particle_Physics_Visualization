@@ -487,12 +487,22 @@ def wait_for_model_runs(client, names, timeout_s: float = 240.0) -> dict:
     import time
 
     settled = ("done", "failed", "unpaired", "stale")
+
+    def is_settled(row: dict | None) -> bool:
+        # A ready, paired experiment reads "stale: no stored analysis" between its
+        # ingest's commit and the queueing of its first analysis (the job's
+        # after-commit step): that row is about to run, not settled.
+        if row is None or row["status"] not in settled:
+            return False
+        return not (row["status"] == "stale"
+                    and list(row.get("stale_reasons") or []) == ["no stored analysis"])
+
     deadline = time.monotonic() + timeout_s
     payload: dict = {}
     while time.monotonic() < deadline:
         payload = client.get("/api/admin/model-runs").json()
-        states = {r["table_name"]: r["status"] for r in payload["runs"]}
-        if all(states.get(n) in settled for n in names):
+        rows = {r["table_name"]: r for r in payload["runs"]}
+        if all(is_settled(rows.get(n)) for n in names):
             return payload
         time.sleep(0.2)
     raise AssertionError(f"model analyses did not settle: {payload.get('runs')}")

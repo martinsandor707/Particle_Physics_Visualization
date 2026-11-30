@@ -380,9 +380,9 @@ class JobStore:
                     mode=job.mode,
                     event_offset=event_offset,
                     display_name=display_name,
-                    # An upload was already checked against the 3x headroom
-                    # before it was staged; ingest-local checks in its route.
-                    check_space=False,
+                    # The routes checked the space when they queued the job;
+                    # run_ingest checks again here, before its first write, since
+                    # the job may have waited behind a long ingest.
                     created_at=job.started_at.replace(tzinfo=None),
                     progress=lambda stage, kind, detail=None, fraction=None: self._advance(
                         job, stage, kind, detail, fraction),
@@ -518,7 +518,6 @@ class JobStore:
                         mode="create_new",
                         event_offset=event_offset,
                         display_name=display_name,
-                        check_space=False,
                         created_at=job.started_at.replace(tzinfo=None),
                         progress=lambda stage, kind, detail=None, fraction=None: self._advance(
                             job, stage, kind, detail, fraction),

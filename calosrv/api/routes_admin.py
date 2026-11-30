@@ -184,8 +184,10 @@ def _experiment_view(record, settings, store, active: set[str]) -> dict[str, Any
     parts, sources = _parts(manifest)
     source = source_state.inspect(record, settings, manifest=manifest)
     busy = record.table_name in active
-    # One look at the referenced sources serves the block and the Rebuild action.
-    problems = archive.reference_problems(settings, manifest)
+    # One look at the referenced sources serves the block and the Rebuild action. The
+    # panel polls every 1.5 s while a job runs: an unchanged part is not read again
+    # (``cached``), while the rebuild route itself reads every part before it starts.
+    problems = archive.reference_problems(settings, manifest, cached=True)
     actions = source_state.actions(record, source, settings, parts=parts, job_active=busy,
                                    sources=sources)
     actions["rebuild"] = _rebuild_action(record, settings, manifest, problems, busy)
