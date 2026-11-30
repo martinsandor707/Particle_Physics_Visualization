@@ -908,16 +908,22 @@ def start_models_server(data_dir: Path, drop: Path, sources: dict, *, port: int 
         assert result.ok, result.warnings
     # The aggregate arrives through the drop folder; its analysis follows on the model-run worker.
     while True:
-        runs = {}
+        runs, reasons = {}, {}
         if MODELS_XGB_TABLE in ready():
             try:
                 listed = httpx.get(f"{base}/api/admin/model-runs", timeout=5).json()["runs"]
                 runs = {r["table_name"]: r["status"] for r in listed}
+                reasons = {r["table_name"]: list(r.get("stale_reasons") or []) for r in listed}
             except Exception:
-                runs = {}
-        if runs.get(MODELS_XGB_TABLE) == "done":
+                runs, reasons = {}, {}
+        status = runs.get(MODELS_XGB_TABLE)
+        if status == "done":
             break
-        if runs.get(MODELS_XGB_TABLE) in ("failed", "unpaired", "stale") or time.monotonic() > deadline:
+        # "stale: no stored analysis" is the moment between the aggregate's commit and the
+        # queueing of its first analysis (the ingest job's after-commit step): keep waiting.
+        about_to_run = status == "stale" and reasons.get(MODELS_XGB_TABLE) == ["no stored analysis"]
+        if (status in ("failed", "unpaired", "stale") and not about_to_run) \
+                or time.monotonic() > deadline:
             stop_models_server(handle)
             raise RuntimeError(f"the paired aggregate's analysis did not finish: {runs}")
         time.sleep(0.25)
