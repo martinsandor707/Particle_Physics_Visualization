@@ -108,11 +108,52 @@ def test_group1_rebuilds_the_producers_features(single):
     assert max(report.max_rel.values()) < 1e-12
 
 
+#: The frame coordinates Group-1 reads, per feature-suffix code.
+_FRAME_XYZ = {"abs": ("x", "y", "z"), "trn": ("x_trans", "y_trans", "z_trans"),
+              "loc": ("x_local", "y_local", "z_local")}
+
+#: The features derived version 3 computes under the two-shower direction rule.
+_DIRECTION_FEATURES = ("avg_theta", "avg_phi", "angular_spread")
+
+
+def _direction_features(part: pd.DataFrame, code: str) -> dict:
+    """avg_theta, avg_phi and angular_spread of each event, as derived version 3 computes them.
+
+    core.py's own formulas (θ = arccos(clip(z / (r or 10⁻⁶))), φ = atan2(y, x), SDs with
+    ddof = 1, all three zero when every hit sits at the origin), with version 3's two rules
+    for two showers: a hit within ``group1.DIRECTION_FLOOR_MM`` of the frame's axis has no φ
+    and one within it of the origin no θ, and φ reads −0.0 as +0.0.
+    """
+    floor = group1.DIRECTION_FLOOR_MM
+    out = {}
+    for event_id, hits in part.groupby("event_number"):
+        x, y, z = (hits[c].to_numpy(np.float64) for c in _FRAME_XYZ[code])
+        r = np.sqrt(x * x + y * y + z * z)
+        if r.sum() == 0:
+            out[event_id] = dict.fromkeys(_DIRECTION_FEATURES, 0.0)
+            continue
+        theta = np.arccos(np.clip(z / np.where(r == 0, 1e-6, r), -1.0, 1.0))[r > floor]
+        phi = np.arctan2(y + 0.0, x + 0.0)[np.sqrt(x * x + y * y) > floor]
+
+        def sd(values):
+            return float(np.std(values, ddof=1)) if values.size > 1 else float("nan")
+
+        out[event_id] = {
+            "avg_theta": float(theta.mean()) if theta.size else float("nan"),
+            "avg_phi": float(phi.mean()) if phi.size else float("nan"),
+            "angular_spread": sd(theta) + sd(phi),
+        }
+    return out
+
+
 def test_two_shower_group1_against_core_port(ingested):
     """Each shower of the demonstration file, through the producer's own function.
 
     The two-shower schema stores coordinates as 32-bit REAL, so the port is
-    fed the values the archive holds, not the CSV's longer text.
+    fed the values the archive holds, not the CSV's longer text. From derived
+    version 3 the direction features follow the two-shower direction rule
+    (``tests/test_group1_direction.py``), so they are held to core.py's
+    formulas with that rule applied; every other feature to core.py itself.
     """
     from conftest import SEED_CSV
 
@@ -123,19 +164,25 @@ def test_two_shower_group1_against_core_port(ingested):
             df[column] = df[column].astype(np.float32).astype(np.float64)
     with ingested["database"].read_cursor() as con:
         record = registry.require_ready(con, ingested["table"])
-        assert record.derived_version == 2
+        assert record.derived_version == 3
         event = quote(naming.event_table(ingested["table"]))
         for shower, member in (("a", df.particle_origin == "A"), ("b", df.particle_origin != "A")):
             part = df[member].rename(columns={f"incoming_momentum_{shower.upper()}": "incoming_momentum"})
             expected = core_port.calc_all_features_v3(part).set_index("event_id")
             for code, suffix in ddl.FEATURE_SUFFIX.items():
+                direction = _direction_features(part, code)
                 for feature in group1.FEATURES:
                     got = dict(con.execute(
-                        f"SELECT event_number, {group1.feature_sql(feature, code, shower)} "
+                        f"SELECT event_number, {group1.feature_sql(feature, code, shower, counts=True)} "
                         f"FROM {event} WHERE n_hits_{shower} > 0").fetchall())
                     for event_id, value in expected[f"{feature}{suffix}"].items():
-                        assert got[event_id] == pytest.approx(value, rel=1e-9, abs=1e-9), \
-                            (shower, feature, suffix, event_id)
+                        if feature in _DIRECTION_FEATURES:
+                            value = direction[event_id][feature]
+                        if value != value:  # NaN: no hit with a direction, or one value for an SD
+                            assert got[event_id] is None, (shower, feature, suffix, event_id)
+                        else:
+                            assert got[event_id] == pytest.approx(value, rel=1e-9, abs=1e-9), \
+                                (shower, feature, suffix, event_id)
 
 
 # ------------------------------------------------------- layers and profiles --
