@@ -17,7 +17,12 @@ narrowed to REAL is reported with what it costs: float32 round-off, at most
 
 Two Parquet spellings are normalised to what the CSV reader produces: an empty
 string in a text column the schema allows to be empty is NULL, as an empty CSV
-field is, and a BOOLEAN where the schema stores 0/1 becomes 0/1.
+field is, and a BOOLEAN where the schema stores 0/1 becomes 0/1. A schema with
+``normalise_zero`` (the two-shower layouts) also reads every float as
+``value + 0.0``, so a −0.0 is stored as +0.0, exactly as the CSV reader does:
+DuckDB's dictionary-encoded Parquet writer merges +0.0 and −0.0 into whichever
+it met first, so an archive that kept both signs would hand φ = atan2(±0, x < 0)
+= ±π to the derive at random, and two ingests of one sorted file would differ.
 
 DuckDB's own Parquet reader does all of this; pyarrow is not needed.
 """
@@ -45,6 +50,9 @@ _TARGET_INTEGERS = frozenset({"INTEGER", "SMALLINT", "BIGINT", "UTINYINT"})
 
 #: pandas writes a non-default index as a column like this. It is not data.
 _PANDAS_INDEX = re.compile(r"^__index_level_\d+__$")
+
+#: The pinned float types, the targets a −0.0 can reach.
+FLOAT_TARGETS = frozenset({"REAL", "DOUBLE"})
 
 
 def _literal(path: Path) -> str:
@@ -218,22 +226,70 @@ def select_sql(path: Path, event_offset: int = 0, check: SourceCheck | None = No
     INT64 part beside INT32 ones. NaN becomes NULL in the undefined-separation
     columns the check found it in, an empty string NULL in the text columns
     the schema allows to be empty, and the rows are written in the schema's
-    archive order when it has one.
+    archive order when it has one. A schema with ``normalise_zero`` reads every
+    float as ``CAST(value + 0.0 AS type)``: the addition turns −0.0 into +0.0
+    and nothing else, and sits inside the cast so the column keeps its pinned
+    type (DuckDB 1.5.5 does not fold it away).
     """
     schema = check.schema if check else schemas.DEFAULT
     to_null = set(check.nan_as_null) if check else set()
     projected = []
     for name, sql_type in schema.columns:
         column = quote(name)
-        if name == schema.event_key and event_offset:
-            value = f"CAST({column} + {int(event_offset)} AS {sql_type})"
-        elif name in schema.empty_is_null:
-            value = f"NULLIF(CAST({column} AS VARCHAR), '')"
-        else:
-            value = f"CAST({column} AS {sql_type})"
+        value = _typed(name, sql_type, schema, event_offset)
         if name in to_null:
             value = f"CASE WHEN isnan({column}) THEN NULL ELSE {value} END"
         projected.append(f"{value} AS {column}")
-    order = (" ORDER BY " + ", ".join(quote(c) for c in schema.archive_order)
-             if schema.archive_order else "")
-    return f"SELECT {', '.join(projected)} FROM {_relation(path)}{order}"
+    return f"SELECT {', '.join(projected)} FROM {_relation(path)}{_order(schema)}"
+
+
+def _typed(name: str, sql_type: str, schema: InputSchema, event_offset: int) -> str:
+    """One column cast to its pinned type, as the archive stores it (see :func:`select_sql`)."""
+    column = quote(name)
+    if name == schema.event_key and event_offset:
+        return f"CAST({column} + {int(event_offset)} AS {sql_type})"
+    if name in schema.empty_is_null:
+        return f"NULLIF(CAST({column} AS VARCHAR), '')"
+    if schema.normalise_zero and sql_type in FLOAT_TARGETS:
+        return f"CAST({column} + 0.0 AS {sql_type})"
+    return f"CAST({column} AS {sql_type})"
+
+
+def _order(schema: InputSchema) -> str:
+    return (" ORDER BY " + ", ".join(quote(c) for c in schema.archive_order)
+            if schema.archive_order else "")
+
+
+def read_projection(paths: list[Path], schema: InputSchema, event_offset: int = 0, *,
+                    ordered: bool = True) -> str:
+    """The SELECT that reads referenced source files as the archive would have stored them.
+
+    A part referenced in place (``archive.read_relation``) is read through the
+    projection :func:`select_sql` writes into a copied part, so every reader
+    sees the same rows of the same types whichever way the part was archived:
+    every column in the schema's order, cast to its pinned type; the event
+    offset on the event key; ``''`` as NULL in ``empty_is_null``; ``value +
+    0.0`` under ``normalise_zero``; and the schema's ``archive_order``, so a
+    standalone file reads in the order its copy would have been written
+    (``ordered=False`` drops it, for an aggregate such as the event range). The
+    two-shower layouts have no order, so their read streams.
+
+    NaN is read as NULL in every ``nan_as_null`` column, tested on the value
+    cast to DOUBLE. A copy tests only the columns its check found NaN in, so on
+    every other column - an integer one, or a float one without NaN - the two
+    agree, and the test costs one comparison per row of a handful of columns.
+    The paths are one source's parts, read by one scan: one file, or one
+    dataset folder's parts at one event offset.
+    """
+    if not paths:
+        raise ValueError("no source files to read")
+    projected = []
+    for name, sql_type in schema.columns:
+        column = quote(name)
+        value = _typed(name, sql_type, schema, event_offset)
+        if name in schema.nan_as_null:
+            value = f"CASE WHEN isnan(CAST({column} AS DOUBLE)) THEN NULL ELSE {value} END"
+        projected.append(f"{value} AS {column}")
+    listed = ", ".join(_literal(p) for p in paths)
+    scan = f"read_parquet([{listed}], hive_partitioning = false, union_by_name = false)"
+    return f"SELECT {', '.join(projected)} FROM {scan}{_order(schema) if ordered else ''}"

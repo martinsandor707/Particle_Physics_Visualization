@@ -346,9 +346,20 @@ def _mask_admin_experiments(body: dict) -> dict:
                 action["reason"] = action["reason"].replace(drop, "<drop folder>")
         job = entry.get("job")
         if job:
+            real_id = job["job_id"]
             job["job_id"] = "0123456789abcdef"
             if job.get("finished_at"):
                 job["finished_at"] = "2026-11-11T12:00:05+00:00"
+            # The live stage fields count wall-clock seconds of this run.
+            for key in ("elapsed_s", "stage_elapsed_s"):
+                if job.get(key) is not None:
+                    job[key] = 0.0
+            # The log links carry the job id in their paths.
+            log = job.get("log")
+            if isinstance(log, dict):
+                for key, value in list(log.items()):
+                    if isinstance(value, str):
+                        log[key] = value.replace(real_id, "0123456789abcdef")
     return body
 
 

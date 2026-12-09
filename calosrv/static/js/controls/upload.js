@@ -21,6 +21,7 @@
 
 import { ApiError, getJson, postForm, uploadDataset } from '../api.js';
 import { formatBytes, formatInt } from '../scale.js';
+import { serverFileOption, stageLine } from './admin.js';
 
 const POLL_INTERVAL_MS = 1200;
 
@@ -117,17 +118,32 @@ export class UploadForm {
     try {
       const local = await getJson('/api/local-files', {}, 'local-files');
       this.localRoot = local.root;
-      this.serverSelect.innerHTML = local.files.length
-        ? local.files.map((f) =>
-          `<option value="${escapeAttribute(f.path)}">${escapeAttribute(f.relative)}` +
-          ` — ${formatBytes(f.size_bytes)}</option>`).join('')
-        : '<option value="">No CSV or Parquet files found on the server</option>';
+      // One option per file, and one per dataset folder (its parts are not listed): `serverFileOption`.
+      const options = local.files.map(serverFileOption).map((entry) => {
+        const option = document.createElement('option');
+        option.value = entry.value;
+        option.textContent = entry.label;
+        option.disabled = entry.disabled;
+        option.dataset.format = entry.format;
+        if (entry.title) option.title = entry.title;
+        return option;
+      });
+      if (!options.length) {
+        const none = document.createElement('option');
+        none.value = '';
+        none.textContent = 'No CSV, Parquet or dataset folder found on the server';
+        options.push(none);
+      }
+      this.serverSelect.replaceChildren(...options);
+      // The first one that can be ingested is selected: a folder with a part missing is listed, not offered.
+      const offered = options.find((option) => option.value && !option.disabled);
+      if (offered) this.serverSelect.value = offered.value;
       this.serverInfo.textContent = local.enabled
         ? `Read in place from ${local.root}. Nothing is transferred, so this is ` +
           'the right route for multi-gigabyte datasets.'
         : 'Server-side ingestion is not enabled on this deployment.';
       for (const input of document.querySelectorAll('input[name="upload-source"][value="server"]')) {
-        input.disabled = !local.enabled || !local.files.length;
+        input.disabled = !local.enabled || !offered;
       }
     } catch {
       this.serverInfo.textContent = 'Could not list server-side files.';
@@ -326,6 +342,11 @@ export class UploadForm {
   async startServerSide(fields) {
     const path = this.serverSelect.value;
     if (!path) return this.fail('No server-side file selected.');
+    // The route refuses it too (a dataset folder keeps its parts' event numbers); ask before queueing anything.
+    const chosen = this.serverSelect.selectedOptions?.[0]?.dataset.format;
+    if (chosen === 'dataset' && Number(fields.event_offset) > 0) {
+      return this.fail('A dataset folder keeps the event numbers its parts carry: set the event offset to 0.');
+    }
 
     this.setBusy();
     this.submit.textContent = 'Ingesting…';
@@ -347,7 +368,8 @@ export class UploadForm {
       try {
         const job = await getJson(`/api/upload/${jobId}`, {}, `job-${jobId}`);
         this.progressBar.style.width = `${(job.progress * 100).toFixed(1)}%`;
-        this.status.textContent = job.stage_label;
+        // The stage, its detail and how long it and the job have run: a 10x ingest takes hours.
+        this.status.textContent = stageLine(job) || job.stage_label;
 
         if (job.status === 'done') {
           const result = job.result || {};

@@ -18,7 +18,8 @@ class SourceCheck:
     conversion did.
     """
 
-    #: ``csv`` or ``parquet`` - decided from the file's content, not its name.
+    #: ``csv`` or ``parquet`` - decided from the file's content, not its name -
+    #: or ``dataset`` for a folder of parts with its ``_manifest.json``.
     format: str
     #: Data rows the source holds, when that is known without a full scan.
     rows: int | None = None
@@ -30,9 +31,12 @@ class SourceCheck:
     notices: list[str] = field(default_factory=list)
     #: The accepted input schema the file was recognised as.
     schema: InputSchema = schemas.DEFAULT
+    #: The checked manifest of a dataset folder (``dataset_folder.Dataset``),
+    #: whose parts the loader writes one by one; None for a single file.
+    dataset: Any | None = None
 
     def as_dict(self) -> dict[str, Any]:
-        return {
+        data = {
             "format": self.format,
             "schema": {"name": self.schema.name, "version": self.schema.version,
                        "kind": self.schema.kind},
@@ -41,3 +45,7 @@ class SourceCheck:
             "nan_as_null": dict(self.nan_as_null),
             "notices": list(self.notices),
         }
+        # Only for a folder, so a file's report keeps the keys it always had.
+        if self.dataset is not None:
+            data["dataset"] = self.dataset.summary()
+        return data

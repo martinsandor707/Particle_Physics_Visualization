@@ -91,14 +91,14 @@ def get_response(
     # response is served over the contract with the size stated.
     steps = response.FIDELITY_STEPS
     body = respond(steps[0], [])
-    first = size = density.wire_size(body)
+    first = size = density.budget_size(body)
     used = steps[0]
     for step in steps[1:]:
         if size < density.RESPONSE_LIMIT:
             break
         used = step
         body = respond(step, [_guard_note(step, first, result.bins(step))])
-        size = density.wire_size(body)
+        size = density.budget_size(body)
     if size >= density.RESPONSE_LIMIT:
         body = respond(used, [
             _guard_note(used, first, result.bins(used)),

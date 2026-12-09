@@ -125,6 +125,15 @@ def _ints(arrays: dict[str, Any], name: str) -> np.ndarray:
     return np.asarray(np.ma.filled(masked.astype(np.int64), -1), dtype=np.int64)
 
 
+def direction_counts(record: ExperimentRecord) -> bool:
+    """Whether the event table holds the hit-direction counts (two-shower, derived version 3).
+
+    A derived-version-2 table has none and is served exactly as before, its
+    means over every hit, until it is rebuilt.
+    """
+    return record.kind == ddl.KIND_TWO_SHOWER and (record.derived_version or 1) >= 3
+
+
 def _fetch(con: duckdb.DuckDBPyConnection, record: ExperimentRecord, spec: FilterSpec,
            coord_system: str, shower: str) -> FeatureBundle:
     start = time.perf_counter()
@@ -133,7 +142,7 @@ def _fetch(con: duckdb.DuckDBPyConnection, record: ExperimentRecord, spec: Filte
     hits = catalog.hits_sql(kind, s)
     stored_label = catalog.label_sql(kind)
     label_sql = f"CAST({stored_label} AS INTEGER)" if stored_label else "CAST(NULL AS INTEGER)"
-    columns = catalog.select_list(kind, coord_system, s)
+    columns = catalog.select_list(kind, coord_system, s, counts=direction_counts(record))
     select = ",\n               ".join(f"{sql} AS v_{fid}" for fid, sql in columns)
     table = quote(naming.event_table(record.table_name))
     arrays = con.execute(

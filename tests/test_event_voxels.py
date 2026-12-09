@@ -1765,3 +1765,65 @@ def test_a_cell_that_holds_a_non_finite_row_is_summed_by_its_rows(single_client)
     cubes = builder.cubes(None)
     by_cell = float((cubes.energy * cubes.value).sum())
     assert by_cell != pytest.approx(expected, rel=1e-6)   # the shortcut the profile does not take
+
+
+# --------------------------------------- the coordinates note, v1 and v2 --
+
+
+@pytest.fixture(scope="module")
+def v2_voxel_experiment(ingested, tmp_path_factory):
+    """The two-part v2 dummy folder ingested as an experiment of its own, dropped afterwards."""
+    from test_dataset_folder import V2, copy_fixture
+
+    from calosrv.db.bootstrap import drop_experiment
+    from calosrv.ingest import pipeline
+
+    name = "v2_voxel_notes"
+    folder = copy_fixture(tmp_path_factory.mktemp("v2voxnotes") / name, V2)
+    database, settings = ingested["database"], ingested["settings"]
+    with database.write_lock() as con:
+        outcome = pipeline.run_ingest(con, settings, name, folder, build_sample=False)
+    assert outcome.ok, outcome.warnings
+    yield name
+    with database.write_lock() as con:
+        drop_experiment(con, name, settings)
+
+
+def _note(database, table: str, frame: str) -> str:
+    """The coordinates note of the first event of ``table`` with a defined D, shower A, in ``frame``."""
+    with database.read_cursor() as con:
+        record = registry.require_ready(con, table)
+        event = con.execute(
+            f"SELECT min(event_number) FROM {quote(naming.event_table(table))} WHERE d IS NOT NULL").fetchone()[0]
+        builder = voxel_event.build(con, record, filters.build(record), event, frame, "a", "energy",
+                                    footprint=canonical.cell_footprint(con, record))
+        return builder.assemble(voxel_event.MAX_CAP, builder.first_pitch)["coordinates"]["note"]
+
+
+def test_a_v2_experiments_local_note_says_calosrv_rebuilt_the_coordinates(ingested, v2_voxel_experiment):
+    note = _note(ingested["database"], v2_voxel_experiment, "local")
+    assert note.startswith(typographic(
+        "Coordinates: calosrv's rebuild at ingest of x/y/z_local from x, y, z, P₀ and (θ, φ) (the file carries "
+        "none); the motion (P₀ subtracted, then R(θ, φ) applied) was also applied to every cell here, and the "
+        "two differ by at most "))
+    assert "the file's own" not in note
+
+
+def test_a_v2_experiments_translated_note_names_the_rebuilt_columns(ingested, v2_voxel_experiment):
+    note = _note(ingested["database"], v2_voxel_experiment, "trans")
+    assert note.startswith(typographic(
+        "Cube positions are the laboratory lattice coordinates minus P₀; calosrv's rebuilt x/y_trans and "
+        "own-shower layers differ from them by at most "))
+    assert "the file's x/y_trans" not in note
+
+
+def test_a_v1_experiments_notes_keep_the_files_own_wording(ingested):
+    table = ingested["table"]
+    with ingested["database"].read_cursor() as con:
+        assert not registry.require_ready(con, table).schema.frames_rebuilt
+    assert _note(ingested["database"], table, "local").startswith(typographic(
+        "Coordinates: the file's own x/y/z_local; the motion (P₀ subtracted, then R(θ, φ) applied) was also "
+        "applied to every cell here, and the two differ by at most "))
+    assert _note(ingested["database"], table, "trans").startswith(typographic(
+        "Cube positions are the laboratory lattice coordinates minus P₀; the file's x/y_trans and own-shower "
+        "layers differ from them by at most "))

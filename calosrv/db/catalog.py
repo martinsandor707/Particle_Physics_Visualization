@@ -6,6 +6,10 @@ experiment exists: both need the same answer, and "exists" has to mean more
 than a registry row. A crash can leave tables without one, and an archive
 directory can outlive both; replacing any of them silently is the clobbering
 this module exists to prevent.
+
+A source already archived is recognised too: a file by its name and size
+(:func:`archived_as`), a dataset folder by its manifest's digest
+(:func:`dataset_archived_as`).
 """
 
 from __future__ import annotations
@@ -79,4 +83,27 @@ def archived_as(settings: Settings, source_name: str, source_bytes: int) -> str 
         for part in manifest.parts:
             if part.source_name == source_name and part.source_bytes == source_bytes:
                 return directory.name
+    return None
+
+
+def dataset_archived_as(settings: Settings, manifest_digest: str) -> str | None:
+    """The experiment whose archive was written from this dataset folder, if any.
+
+    A folder is recognised by its manifest's digest, which each archive manifest
+    written from one records in ``source_dataset``. Its name is no evidence (it
+    is what the experiment is named after) and neither is its size alone; the
+    manifest holds every part's SHA-256, so an equal digest is the same data.
+    """
+    root = settings.archive_dir
+    if not root.is_dir() or not manifest_digest:
+        return None
+    for directory in sorted(p for p in root.iterdir() if p.is_dir()):
+        try:
+            manifest = archive.read_manifest(settings, directory.name)
+        except (OSError, ValueError, TypeError, KeyError):
+            continue  # a directory that is not an experiment's archive
+        if manifest is None or not manifest.source_dataset:
+            continue
+        if manifest.source_dataset.get("manifest_digest") == manifest_digest:
+            return directory.name
     return None

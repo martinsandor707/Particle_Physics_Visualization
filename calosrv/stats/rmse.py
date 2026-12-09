@@ -69,7 +69,11 @@ def bootstrap_interval(
     ``B × n`` indices at once; the draws are the same whatever the chunking.
     """
     r = np.asarray(residuals, dtype=np.float64)
-    sq = r[np.isfinite(r)] ** 2
+    # Sorted, because the replicates index by position: residuals arrive in
+    # fetch order, which follows storage order, so two ingests of one file
+    # would otherwise resample different values under one seed (as median.py's
+    # ``_sorted_finite`` prevents for the median).
+    sq = np.sort(r[np.isfinite(r)] ** 2)
     n = int(sq.size)
     if n < MIN_BOOTSTRAP_N:
         return None
@@ -93,7 +97,9 @@ def rmse_estimate(residuals: np.ndarray, seed: int | Sequence[int] = BOOTSTRAP_S
     large-sample standard error under normality, RMSE / √(2n), for reference.
     """
     r = np.asarray(residuals, dtype=np.float64)
-    r = r[np.isfinite(r)]
+    # Sorted so the point estimate's summation order, and with it the last
+    # bits of the RMSE, do not follow the storage order of the fetch.
+    r = np.sort(r[np.isfinite(r)])
     n = int(r.size)
     if n == 0:
         return Estimate(None, n=0, note="No showers in this selection.")

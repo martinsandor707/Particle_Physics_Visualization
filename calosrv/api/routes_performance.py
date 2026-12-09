@@ -182,7 +182,7 @@ def get_model_performance(
     # more bins than the producers write: it sheds the order-statistic cross-check
     # arrays and then two significant figures, and says so. A body still over the
     # contract after both is served as it is, with that said too.
-    first = size = density.wire_size(body)
+    first = size = density.budget_size(body)
     disclosed: list[str] = []
     for step in range(1, len(BUDGET_STEPS)):
         if size < density.RESPONSE_LIMIT:
@@ -192,7 +192,7 @@ def get_model_performance(
             f"{BUDGET_STEPS[step][2]}; the whiskers keep their meaning."
         )
         body = respond(step, disclosed)
-        size = density.wire_size(body)
+        size = density.budget_size(body)
     if size >= density.RESPONSE_LIMIT:
         disclosed.append(
             f"Served as it is: {size:,} bytes against the {density.RESPONSE_LIMIT:,}-byte "
@@ -254,7 +254,7 @@ def _xgboost(con, record, spec, model: str, coord_system: str, slice_by: str, ti
         )
 
     body = respond()
-    first = size = density.wire_size(body)
+    first = size = density.budget_size(body)
     disclosed: list[str] = []
     for step in range(1, len(BUDGET_STEPS)):
         if size < density.RESPONSE_LIMIT:
@@ -263,7 +263,7 @@ def _xgboost(con, record, spec, model: str, coord_system: str, slice_by: str, ti
             f"Over the {density.RESPONSE_LIMIT:,}-byte contract at {first:,} bytes, so "
             f"{BUDGET_STEPS[step][2]}; the whiskers keep their meaning.")
         body = respond(step, disclosed)
-        size = density.wire_size(body)
+        size = density.budget_size(body)
     if size >= density.RESPONSE_LIMIT:
         disclosed.append(
             f"Served as it is: {size:,} bytes against the {density.RESPONSE_LIMIT:,}-byte "

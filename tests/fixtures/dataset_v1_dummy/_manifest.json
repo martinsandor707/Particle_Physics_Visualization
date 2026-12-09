@@ -1,0 +1,577 @@
+{
+ "schema": "hits_all_models",
+ "schema_version": 1,
+ "columns": [
+  {
+   "name": "event_number",
+   "type": "int32",
+   "encoding": "plain"
+  },
+  {
+   "name": "overlap",
+   "type": "int16",
+   "encoding": "dict"
+  },
+  {
+   "name": "cellID",
+   "type": "int64",
+   "encoding": "plain"
+  },
+  {
+   "name": "x",
+   "type": "float",
+   "encoding": "dict"
+  },
+  {
+   "name": "y",
+   "type": "float",
+   "encoding": "plain"
+  },
+  {
+   "name": "z",
+   "type": "float",
+   "encoding": "dict"
+  },
+  {
+   "name": "x_local",
+   "type": "float",
+   "encoding": "bss"
+  },
+  {
+   "name": "y_local",
+   "type": "float",
+   "encoding": "plain"
+  },
+  {
+   "name": "z_local",
+   "type": "float",
+   "encoding": "bss"
+  },
+  {
+   "name": "x_trans",
+   "type": "float",
+   "encoding": "plain"
+  },
+  {
+   "name": "y_trans",
+   "type": "float",
+   "encoding": "plain"
+  },
+  {
+   "name": "z_trans",
+   "type": "float",
+   "encoding": "dict"
+  },
+  {
+   "name": "energy",
+   "type": "double",
+   "encoding": "bss"
+  },
+  {
+   "name": "particle_origin",
+   "type": "string",
+   "encoding": "dict"
+  },
+  {
+   "name": "earliest_contribution_time_A",
+   "type": "float",
+   "encoding": "bss"
+  },
+  {
+   "name": "earliest_contribution_time_B",
+   "type": "float",
+   "encoding": "bss"
+  },
+  {
+   "name": "incoming_momentum_A",
+   "type": "float",
+   "encoding": "plain"
+  },
+  {
+   "name": "incoming_momentum_B",
+   "type": "float",
+   "encoding": "plain"
+  },
+  {
+   "name": "incoming_momentum_bin_A",
+   "type": "uint8",
+   "encoding": "dict"
+  },
+  {
+   "name": "incoming_momentum_bin_B",
+   "type": "uint8",
+   "encoding": "dict"
+  },
+  {
+   "name": "incoming_theta_A",
+   "type": "float",
+   "encoding": "plain"
+  },
+  {
+   "name": "incoming_theta_B",
+   "type": "float",
+   "encoding": "plain"
+  },
+  {
+   "name": "incoming_phi_A",
+   "type": "float",
+   "encoding": "plain"
+  },
+  {
+   "name": "incoming_phi_B",
+   "type": "float",
+   "encoding": "plain"
+  },
+  {
+   "name": "centroid_A_x",
+   "type": "float",
+   "encoding": "plain"
+  },
+  {
+   "name": "centroid_A_y",
+   "type": "float",
+   "encoding": "plain"
+  },
+  {
+   "name": "centroid_A_z",
+   "type": "float",
+   "encoding": "plain"
+  },
+  {
+   "name": "centroid_B_x",
+   "type": "float",
+   "encoding": "plain"
+  },
+  {
+   "name": "centroid_B_y",
+   "type": "float",
+   "encoding": "plain"
+  },
+  {
+   "name": "centroid_B_z",
+   "type": "float",
+   "encoding": "plain"
+  },
+  {
+   "name": "centroid_AB_distance",
+   "type": "float",
+   "encoding": "plain"
+  },
+  {
+   "name": "centroid_A_x_trans",
+   "type": "float",
+   "encoding": "plain"
+  },
+  {
+   "name": "centroid_A_y_trans",
+   "type": "float",
+   "encoding": "plain"
+  },
+  {
+   "name": "centroid_A_z_trans",
+   "type": "float",
+   "encoding": "plain"
+  },
+  {
+   "name": "centroid_B_x_trans",
+   "type": "float",
+   "encoding": "plain"
+  },
+  {
+   "name": "centroid_B_y_trans",
+   "type": "float",
+   "encoding": "plain"
+  },
+  {
+   "name": "centroid_B_z_trans",
+   "type": "float",
+   "encoding": "plain"
+  },
+  {
+   "name": "centroid_AB_distance_trans",
+   "type": "float",
+   "encoding": "plain"
+  },
+  {
+   "name": "centroid_A_x_local",
+   "type": "float",
+   "encoding": "plain"
+  },
+  {
+   "name": "centroid_A_y_local",
+   "type": "float",
+   "encoding": "plain"
+  },
+  {
+   "name": "centroid_A_z_local",
+   "type": "float",
+   "encoding": "plain"
+  },
+  {
+   "name": "centroid_B_x_local",
+   "type": "float",
+   "encoding": "plain"
+  },
+  {
+   "name": "centroid_B_y_local",
+   "type": "float",
+   "encoding": "plain"
+  },
+  {
+   "name": "centroid_B_z_local",
+   "type": "float",
+   "encoding": "plain"
+  },
+  {
+   "name": "centroid_AB_distance_local",
+   "type": "float",
+   "encoding": "plain"
+  },
+  {
+   "name": "angle_absolute_pred",
+   "type": "float",
+   "encoding": "plain"
+  },
+  {
+   "name": "angle_absolute_true",
+   "type": "float",
+   "encoding": "plain"
+  },
+  {
+   "name": "angle_absolute_gradcam",
+   "type": "float",
+   "encoding": "plain"
+  },
+  {
+   "name": "angle_absolute_gradcam_energy",
+   "type": "float",
+   "encoding": "plain"
+  },
+  {
+   "name": "angle_absolute_shapcam",
+   "type": "float",
+   "encoding": "plain"
+  },
+  {
+   "name": "angle_absolute_shapcam_energy",
+   "type": "float",
+   "encoding": "plain"
+  },
+  {
+   "name": "angle_local_pred",
+   "type": "float",
+   "encoding": "plain"
+  },
+  {
+   "name": "angle_local_true",
+   "type": "float",
+   "encoding": "plain"
+  },
+  {
+   "name": "angle_local_gradcam",
+   "type": "float",
+   "encoding": "dict"
+  },
+  {
+   "name": "angle_local_gradcam_energy",
+   "type": "float",
+   "encoding": "dict"
+  },
+  {
+   "name": "angle_local_shapcam",
+   "type": "float",
+   "encoding": "plain"
+  },
+  {
+   "name": "angle_local_shapcam_energy",
+   "type": "float",
+   "encoding": "dict"
+  },
+  {
+   "name": "angle_trans_pred",
+   "type": "float",
+   "encoding": "plain"
+  },
+  {
+   "name": "angle_trans_true",
+   "type": "float",
+   "encoding": "plain"
+  },
+  {
+   "name": "angle_trans_gradcam",
+   "type": "float",
+   "encoding": "plain"
+  },
+  {
+   "name": "angle_trans_gradcam_energy",
+   "type": "float",
+   "encoding": "dict"
+  },
+  {
+   "name": "angle_trans_shapcam",
+   "type": "float",
+   "encoding": "plain"
+  },
+  {
+   "name": "angle_trans_shapcam_energy",
+   "type": "float",
+   "encoding": "dict"
+  },
+  {
+   "name": "energy_absolute_pred",
+   "type": "float",
+   "encoding": "plain"
+  },
+  {
+   "name": "energy_absolute_true",
+   "type": "float",
+   "encoding": "plain"
+  },
+  {
+   "name": "energy_absolute_gradcam",
+   "type": "float",
+   "encoding": "plain"
+  },
+  {
+   "name": "energy_absolute_gradcam_energy",
+   "type": "float",
+   "encoding": "plain"
+  },
+  {
+   "name": "energy_absolute_shapcam",
+   "type": "float",
+   "encoding": "plain"
+  },
+  {
+   "name": "energy_absolute_shapcam_energy",
+   "type": "float",
+   "encoding": "plain"
+  },
+  {
+   "name": "energy_local_pred",
+   "type": "float",
+   "encoding": "plain"
+  },
+  {
+   "name": "energy_local_true",
+   "type": "float",
+   "encoding": "plain"
+  },
+  {
+   "name": "energy_local_gradcam",
+   "type": "float",
+   "encoding": "plain"
+  },
+  {
+   "name": "energy_local_gradcam_energy",
+   "type": "float",
+   "encoding": "dict"
+  },
+  {
+   "name": "energy_local_shapcam",
+   "type": "float",
+   "encoding": "dict"
+  },
+  {
+   "name": "energy_local_shapcam_energy",
+   "type": "float",
+   "encoding": "dict"
+  },
+  {
+   "name": "energy_trans_pred",
+   "type": "float",
+   "encoding": "plain"
+  },
+  {
+   "name": "energy_trans_true",
+   "type": "float",
+   "encoding": "plain"
+  },
+  {
+   "name": "energy_trans_gradcam",
+   "type": "float",
+   "encoding": "plain"
+  },
+  {
+   "name": "energy_trans_gradcam_energy",
+   "type": "float",
+   "encoding": "dict"
+  },
+  {
+   "name": "energy_trans_shapcam",
+   "type": "float",
+   "encoding": "dict"
+  },
+  {
+   "name": "energy_trans_shapcam_energy",
+   "type": "float",
+   "encoding": "dict"
+  },
+  {
+   "name": "segmentation_absolute_pred",
+   "type": "float",
+   "encoding": "plain"
+  },
+  {
+   "name": "segmentation_absolute_true",
+   "type": "float",
+   "encoding": "plain"
+  },
+  {
+   "name": "segmentation_absolute_gradcam",
+   "type": "float",
+   "encoding": "plain"
+  },
+  {
+   "name": "segmentation_absolute_gradcam_energy",
+   "type": "float",
+   "encoding": "plain"
+  },
+  {
+   "name": "segmentation_absolute_shapcam",
+   "type": "float",
+   "encoding": "plain"
+  },
+  {
+   "name": "segmentation_absolute_shapcam_energy",
+   "type": "float",
+   "encoding": "plain"
+  },
+  {
+   "name": "segmentation_local_pred",
+   "type": "float",
+   "encoding": "plain"
+  },
+  {
+   "name": "segmentation_local_true",
+   "type": "float",
+   "encoding": "plain"
+  },
+  {
+   "name": "segmentation_local_gradcam",
+   "type": "float",
+   "encoding": "dict"
+  },
+  {
+   "name": "segmentation_local_gradcam_energy",
+   "type": "float",
+   "encoding": "dict"
+  },
+  {
+   "name": "segmentation_local_shapcam",
+   "type": "float",
+   "encoding": "dict"
+  },
+  {
+   "name": "segmentation_local_shapcam_energy",
+   "type": "float",
+   "encoding": "dict"
+  },
+  {
+   "name": "segmentation_trans_pred",
+   "type": "float",
+   "encoding": "plain"
+  },
+  {
+   "name": "segmentation_trans_true",
+   "type": "float",
+   "encoding": "plain"
+  },
+  {
+   "name": "segmentation_trans_gradcam",
+   "type": "float",
+   "encoding": "dict"
+  },
+  {
+   "name": "segmentation_trans_gradcam_energy",
+   "type": "float",
+   "encoding": "plain"
+  },
+  {
+   "name": "segmentation_trans_shapcam",
+   "type": "float",
+   "encoding": "dict"
+  },
+  {
+   "name": "segmentation_trans_shapcam_energy",
+   "type": "float",
+   "encoding": "plain"
+  }
+ ],
+ "dropped_derivable": {},
+ "rebuilt_at_ingest": [],
+ "rebuild_rule": "P0 = energy-weighted (x, y) centroid of the shower's first populated layer, at that layer's z; 'A+B' rows count for both showers and sit at the origin; trans = (x, y, z) - P0 of the row's shower; local = R(theta, phi) applied to trans, calosrv's verify.py convention",
+ "rebuild_check": {},
+ "not_carried": [],
+ "not_carried_reason": "",
+ "derivation_rules_checked_at": "float32 precision of the stored columns; 0 exceptions",
+ "sort_key": [
+  "event_number",
+  "particle_origin",
+  "z",
+  "cellID"
+ ],
+ "zero_sign": "-0.0 normalised to +0.0 in every float column",
+ "nan_as_null": [
+  "centroid_AB_distance",
+  "centroid_AB_distance_local",
+  "centroid_AB_distance_trans",
+  "centroid_A_x",
+  "centroid_A_x_local",
+  "centroid_A_x_trans",
+  "centroid_A_y",
+  "centroid_A_y_local",
+  "centroid_A_y_trans",
+  "centroid_A_z",
+  "centroid_A_z_local",
+  "centroid_A_z_trans"
+ ],
+ "compression": "zstd level 9",
+ "row_group_rows": 128,
+ "rows": 1000,
+ "events": 2,
+ "parts": [
+  {
+   "file": "part-00000.parquet",
+   "rows": 921,
+   "event_min": 0,
+   "event_max": 0,
+   "bytes": 272405,
+   "sha256": "7e21aab9b58f4cc8d69d4f01d203e137b13c80c4ec7ede39ba1b29f9dd19ed4e"
+  },
+  {
+   "file": "part-00001.parquet",
+   "rows": 79,
+   "event_min": 1,
+   "event_max": 1,
+   "bytes": 42509,
+   "sha256": "648f4780d95a7520e4826c9a4a4c60bd688d9138d23011d4c37107edf492247f"
+  }
+ ],
+ "rows_checked": "CSV rows (pass 0) = staged rows (pass 1) = written rows (pass 2)",
+ "event_offset_per_file": 0,
+ "inputs": [
+  {
+   "file": "hits_all_models_dummy.csv",
+   "bytes": 843476,
+   "rows": 1000,
+   "events": 2,
+   "event_min": 0,
+   "event_max": 1,
+   "event_offset": 0
+  }
+ ],
+ "staging": {
+  "bucket_events": 1,
+  "buckets": 2,
+  "sweeps": 1
+ },
+ "tool": {
+  "name": "pack_hits.py",
+  "version": "1.3",
+  "duckdb": "1.5.5",
+  "pyarrow": "23.0.1",
+  "python": "3.11.16"
+ },
+ "created": "2026-11-30T12:07:01+00:00"
+}

@@ -41,6 +41,18 @@
  * are the two rules that follow the jobs: `finishedJobs` (a re-ingest or retry
  * seen active on one read and over on a later one, whoever started it, is
  * reported once) and `nextSourceRead` (when to read again).
+ * Source files also shows what the server now keeps for each ingest: a dataset
+ * folder as one row (`pion_hits_10x/ · 16 parts · 101.2 GB`, with an
+ * "incomplete" chip when a part is missing), the state of the parts read in
+ * place from the drop folder (`referenceNote`: a quiet "read in place", or a
+ * warn / danger chip with the server's sentence), the live stage line of a
+ * running job (`stageLine`: the stage, its detail, how long it and the whole
+ * job have run) and, from GET /api/admin/ingest-logs, a Download log and a JSON
+ * link per row (`logLinks`). The logs list is read when the sources are loaded
+ * and again when a job of a table ends (`endedJobTables`), never on the
+ * 1.5 s poll. A table whose first ingest failed has no experiment row, only
+ * its log: `logOnlyRows` gives it a row of its own. The Derived tables section
+ * shuts Rebuild with the server's reason (`rebuildAction`).
  * The Models page has no Admin Settings of its own: its header link opens
  * this panel on the Physics page (`/?admin=1`, main.js).
  */
@@ -94,6 +106,8 @@ const RESULT = {
   unsettled: 'skipped: still being written',
   rejected: 'rejected',
   no_space: 'skipped: not enough disk space',
+  incomplete: 'skipped: incomplete dataset folder',
+  not_dataset: 'skipped: not a dataset folder',
 };
 
 /** Where each XGBoost analysis stands, as the model-runs table says it. */
@@ -201,15 +215,262 @@ function utcText(iso) {
 const bytesText = (value) => (Number.isFinite(value) ? `${formatInt(value)} bytes` : '');
 
 /**
+ * A size as the server's sentences write it (`ingest/dataset_folder.py` `size_text`):
+ * GB of 10^9 bytes with one decimal from a gigabyte up, MB below, bytes under 100 000.
+ */
+export function sizeText(bytes) {
+  if (!Number.isFinite(bytes) || bytes < 0) return '';
+  if (bytes >= 1e9) return `${(bytes / 1e9).toFixed(1)} GB`;
+  if (bytes >= 1e6) return `${(bytes / 1e6).toFixed(1)} MB`;
+  if (bytes >= 1e5) return `${(bytes / 1e6).toFixed(2)} MB`;
+  return `${formatInt(bytes)} bytes`;
+}
+
+/** `16 parts`, `1 part`. */
+const partsText = (n) => `${formatInt(n)} part${n === 1 ? '' : 's'}`;
+
+/**
+ * A dataset folder as one entry: `pion_hits_10x/ · 16 parts · 101.2 GB`. `dataset` is the
+ * `source.dataset` block `{parts, bytes, …}` (null for a file, which reads as its own name).
+ */
+export function datasetFileText(file, dataset) {
+  const name = file ?? '—';
+  if (!dataset || !Number.isFinite(dataset.parts)) return name;
+  const size = sizeText(dataset.bytes);
+  return `${name} · ${partsText(dataset.parts)}${size ? ` · ${size}` : ''}`;
+}
+
+/** The warn chip of a dataset folder with a part missing or short, or null. */
+export function incompleteText(dataset) {
+  if (!dataset?.incomplete || !Number.isFinite(dataset.parts)) return null;
+  const present = Number.isFinite(dataset.present) ? dataset.present : 0;
+  return `incomplete: ${formatInt(present)} of ${formatInt(dataset.parts)} parts present`;
+}
+
+/**
+ * The note for parts read in place from the drop folder (`row.reference`, from
+ * `archive.reference_state`): `{text, kind, title, showDetail}` or null. `ok` is a quiet note,
+ * never a chip; `changed` is a warn chip and `missing` a danger chip, each with the server's
+ * sentence (what is wrong, that the experiment is served as ingested, that Rebuild and Append
+ * are blocked until a Re-ingest) shown in the row and not only in a title.
+ */
+export function referenceNote(reference) {
+  if (!reference || typeof reference !== 'object') return null;
+  const title = reference.detail || '';
+  switch (reference.state) {
+    case 'ok': return { text: 'read in place', kind: 'note', title, showDetail: false };
+    case 'changed': return { text: 'source changed', kind: 'changed', title, showDetail: true };
+    case 'missing': return { text: 'source missing', kind: 'failed', title, showDetail: true };
+    default: return null;
+  }
+}
+
+/** Seconds as a duration: `45 s`, `12 min`, `1 h 41 min` (`2 h` on the hour); '' when there is none. */
+export function durationText(seconds) {
+  if (!Number.isFinite(seconds) || seconds < 0) return '';
+  const whole = Math.round(seconds);
+  if (whole < 60) return `${whole} s`;
+  const minutes = Math.round(whole / 60);
+  if (minutes < 60) return `${minutes} min`;
+  const hours = Math.floor(minutes / 60);
+  const rest = minutes % 60;
+  return rest ? `${hours} h ${rest} min` : `${hours} h`;
+}
+
+/**
+ * The live line of a queued or running job (`IngestJob.as_dict`): the stage's label, its
+ * detail when it has one ("part 3 of 16"), how long it has run and how long the job has:
+ * `Archiving the parts · part 3 of 16 · 12 min in this stage · 1 h 41 min in all`.
+ * '' when the job names no stage.
+ */
+export function stageLine(job) {
+  const label = job?.stage_label;
+  if (!label) return '';
+  const parts = [label];
+  if (job.stage_detail) parts.push(job.stage_detail);
+  const inStage = durationText(job.stage_elapsed_s);
+  if (inStage) parts.push(`${inStage} in this stage`);
+  const inAll = durationText(job.elapsed_s);
+  if (inAll) parts.push(`${inAll} in all`);
+  return parts.join(' · ');
+}
+
+/** What a job's mode is called in a log line. */
+const MODE_NAMES = {
+  create_new: 'ingest', append: 'append', rebuild: 'rebuild', reingest: 're-ingest', retry: 'retry',
+};
+
+/** The log entry (`GET /api/admin/ingest-logs`, `logs[]`) of a job id, or null. */
+export function logEntry(logs, jobId) {
+  const list = Array.isArray(logs?.logs) ? logs.logs : [];
+  return (jobId && list.find((entry) => entry.job_id === jobId)) || null;
+}
+
+/** The title of the muted text shown where an ingest has no log. */
+export const NO_LOG_TITLE = 'No ingest log yet: logs are kept from this version on.';
+
+/**
+ * The log a row offers: the newest job of its table (`logs.latest[table]`). `null` while the
+ * list has not been read (nothing is claimed); `{available: false, title}` when the table has
+ * none; else `{available: true, job_id, url, json_url, status}` (`json_url` null when the
+ * job wrote no summary).
+ */
+export function logLinks(logs, table, job = null) {
+  // A job under way already writes its own log, which the listing read before it began does
+  // not hold yet: link that one, not the previous job's (review W5 #5).
+  if (jobActive(job) && job.log?.url) {
+    return { available: true, job_id: job.job_id, url: job.log.url, json_url: job.log.json_url ?? null,
+      status: job.status ?? null };
+  }
+  if (!logs || typeof logs !== 'object') return null;
+  const entry = logEntry(logs, logs.latest?.[table]);
+  if (!entry?.url) return { available: false, title: NO_LOG_TITLE };
+  return { available: true, job_id: entry.job_id, url: entry.url, json_url: entry.json_url ?? null,
+    status: entry.status ?? null };
+}
+
+/** How a table whose newest log is not a finished one reads: its chip, by that log's status. */
+const LOG_ONLY_CHIP = {
+  failed: 'first ingest failed',
+  unknown: 'first ingest did not finish',
+  interrupted: 'first ingest did not finish',
+};
+
+/**
+ * The newest log of each table that has a log and no experiment row: `[{table, entry}]`, in the
+ * list's order (newest first). Pure.
+ */
+export function logsWithoutRow(payload, logs) {
+  const { experiments } = payload ?? {};
+  const list = Array.isArray(experiments) ? experiments : [];
+  const known = new Set(list.map((e) => e.table_name));
+  const found = [];
+  for (const table of Object.keys(logs?.latest ?? {})) {
+    if (known.has(table)) continue;
+    const entry = logEntry(logs, logs.latest[table]);
+    if (entry) found.push({ table, entry });
+  }
+  return found;
+}
+
+/**
+ * The tables that have a log but no experiment row, and whose newest log is `failed` or did
+ * not finish (`unknown`, or `interrupted`, which the server reports for a log whose process
+ * is gone): an ingest that failed before any registry row existed. One row each, with the
+ * log's mode and times and its links. A table whose newest log is `done` (deleted later) has
+ * none. `live` (a Set or Map keyed by job id) names the jobs the server still has queued or running: a
+ * first ingest has a log, and no JSON summary (so `unknown`), from its first second but no
+ * registry row until the worker makes one, and is not reported as unfinished. Pure.
+ */
+export function logOnlyRows(payload, logs, live = null) {
+  const rows = [];
+  for (const { table, entry } of logsWithoutRow(payload, logs)) {
+    const text = LOG_ONLY_CHIP[entry.status];
+    // Only a first ingest (create_new) can leave a log without a registry row; any other
+    // mode's log belongs to an experiment deleted since, which no chip should outlive
+    // (review W5 #6).
+    if (!text || entry.mode !== 'create_new' || live?.has?.(entry.job_id)) continue;
+    const started = utcText(entry.started_at);
+    const finished = utcText(entry.finished_at);
+    const detail = `Ingest log of the ${MODE_NAMES[entry.mode] ?? entry.mode ?? 'ingest'}`
+      + `${started ? `, started ${started}` : ''}${finished ? `, finished ${finished}` : ''}.`;
+    rows.push({
+      table_name: table, name: table, logOnly: true, state: 'untracked', badge: { text, kind: 'failed' },
+      mode: entry.mode ?? null, started_at: entry.started_at ?? null, finished_at: entry.finished_at ?? null,
+      detail, log: logLinks(logs, table),
+    });
+  }
+  return rows;
+}
+
+/**
+ * Which tables had a job that has ended since the last read. `previouslyBusy` is a Map (table
+ * -> job id) of the tables whose newest job was queued or running, `rows` the rows of the read
+ * just made. Returns `{ended, busy}`: `ended` lists the names that were busy and are not now
+ * (their log is complete, so the logs list is read again), `busy` the Map to keep. Pure.
+ */
+export function endedJobTables(previouslyBusy, rows) {
+  const busy = new Map();
+  const ended = [];
+  for (const row of Array.isArray(rows) ? rows : []) {
+    const name = row?.table_name;
+    if (!name) continue;
+    if (jobActive(row.job)) busy.set(name, row.job.job_id);
+    else if (previouslyBusy?.has(name)) ended.push(name);
+  }
+  return { ended, busy };
+}
+
+/** How many times, and how soon, the logs list is read again for a job that has just ended. */
+export const LOG_SETTLE_READS = 5;
+export const LOG_SETTLE_MS = 1500;
+
+/**
+ * Of `names` (tables whose job has just ended), those whose newest log is not complete yet: no
+ * log listed, or one still `queued` / `running`, or one without its JSON summary. The worker
+ * writes the summary a moment after it settles the job's status, so a read made at that moment
+ * may see the log before its summary. Pure.
+ */
+export function unsettledLogs(logs, names) {
+  return (Array.isArray(names) ? names : []).filter((name) => {
+    const link = logLinks(logs, name);
+    if (!link?.available) return true;
+    return !link.json_url || link.status === 'queued' || link.status === 'running';
+  });
+}
+
+/**
+ * Rebuild derived tables for one experiment, from its Source files row (`actions.rebuild`):
+ * `{disabled, title, reason}`. The server shuts it with a sentence (a job active, a half-finished
+ * re-ingest, no archive, a source read in place that changed or is missing); the button is then
+ * disabled and the sentence is its title and shown beside it. Without the row (not read yet) it
+ * is as it always was.
+ */
+export function rebuildAction(sourceRow, busy = false) {
+  if (busy) return { disabled: true, title: 'A rebuild of this experiment is under way.', reason: null };
+  const verdict = sourceRow?.actions?.rebuild;
+  if (verdict && verdict.available === false) {
+    const reason = verdict.reason || 'The server does not offer a rebuild of this experiment.';
+    return { disabled: true, title: reason, reason };
+  }
+  return { disabled: false, reason: null,
+    title: 'Re-derive every table of this experiment from its Parquet archive, atomically.' };
+}
+
+/**
+ * One option of the upload form's "Already on the server" list (`GET /api/local-files`):
+ * `{value, format, label, disabled, title}`. A dataset folder is one entry, `pion_hits_10x/ · 16 parts ·
+ * 101.2 GB`, ingested by its path; one with a part missing, or a manifest that cannot be read,
+ * carries the server's `problem` and is not offered.
+ */
+export function serverFileOption(file) {
+  const relative = file?.relative ?? file?.path ?? '';
+  const size = sizeText(file?.size_bytes);
+  if (file?.format === 'dataset') {
+    if (file.problem) {
+      return { value: file.path, format: 'dataset', label: `${relative} — ${file.problem}`, disabled: true,
+        title: file.problem };
+    }
+    const parts = Number.isFinite(file.parts) ? ` · ${partsText(file.parts)}` : '';
+    return { value: file.path, format: 'dataset', label: `${relative}${parts}${size ? ` · ${size}` : ''}`, disabled: false,
+      title: 'A dataset folder: its listed parts are ingested as one dataset, read in place.' };
+  }
+  return { value: file.path, format: file?.format ?? 'file', label: `${relative}${size ? ` — ${size}` : ''}`, disabled: false,
+    title: '' };
+}
+
+/**
  * The experiments against their source files, from GET /api/admin/experiments
  * (`payload.experiments`, tests/contracts/admin_experiments.json): one entry
  * per experiment with its `source` block, the two `actions` the server offers
  * and the newest `job` of that name. Each row: `{table_name, name, file, path,
  * origin, status, state, source_changed, settling, detail, recorded, current,
- * badge: {text, kind}, actions, job, error}`. A missing `source` reads as an
- * untracked experiment. Pure; `null` or `{}` gives no rows.
+ * badge: {text, kind}, actions, job, error, dataset, fileText, incomplete,
+ * reference, log}`. A missing `source` reads as an untracked experiment. `logs` is
+ * GET /api/admin/ingest-logs (null until read, which `logLinks` answers with null).
+ * Pure; `null` or `{}` gives no rows.
  */
-export function sourceRows(payload) {
+export function sourceRows(payload, logs = null) {
   const { experiments } = payload ?? {};
   const list = Array.isArray(experiments) ? experiments : [];
   return list.map((experiment) => {
@@ -230,7 +491,12 @@ export function sourceRows(payload) {
       actions: experiment.actions ?? {},
       job: experiment.job ?? null,
       error: experiment.error ?? null,
+      dataset: source.dataset ?? null,
+      reference: referenceNote(experiment.reference),
+      log: logLinks(logs, experiment.table_name, experiment.job ?? null),
     };
+    row.fileText = datasetFileText(row.file, row.dataset);
+    row.incomplete = incompleteText(row.dataset);
     row.badge = sourceBadge(row);
     return row;
   });
@@ -273,13 +539,19 @@ export function sourceJobText(row) {
   switch (job.status) {
     case 'queued':
       return 'Waiting for the ingest worker';
-    case 'running':
+    case 'running': {
+      // The live stage line, when the server names a stage; else the mode and the fraction done.
+      const live = stageLine(job);
+      if (live) {
+        return job.mode === 'reingest' ? `${live} — served from its previous data until the new tables verify` : live;
+      }
       if (job.mode === 'reingest') {
         return `Re-ingesting (${percent}) — served from its previous data until the new tables verify`;
       }
       if (job.mode === 'rebuild') return `Rebuilding (${percent})`;
       if (job.mode === 'append') return `Appending (${percent})`;
       return job.mode === 'retry' ? `Retrying (${percent})` : `Ingesting (${percent})`;
+    }
     case 'done':
       if (job.mode === 'rebuild') return 'Rebuilt — ready';
       if (job.mode === 'append') return 'Appended — ready';
@@ -335,15 +607,22 @@ export function sourceAction(row, starting = null) {
 }
 
 /** The section's hint line: where the files are, what changed, and the rule that nothing is automatic. */
-export function sourcesSummary(rows, roots) {
+export function sourcesSummary(rows, roots, logOnly = 0) {
   const where = roots?.drop_folder ? `Drop folder ${roots.drop_folder}`
     : roots?.local ? `Local folder ${roots.local}` : 'No drop folder is set';
   const list = Array.isArray(rows) ? rows : [];
-  if (!list.length) return `${where} · No experiment to compare with its source file.`;
+  const firstFailed = logOnly > 0
+    ? `${formatInt(logOnly)} first ingest${logOnly === 1 ? '' : 's'} did not finish, with no experiment (log below)` : '';
+  if (!list.length) {
+    return `${where} · ${firstFailed ? `${firstFailed}.` : 'No experiment to compare with its source file.'}`;
+  }
   const changed = list.filter((row) => row.state === 'changed').length;
   const failed = list.filter((row) => row.status === 'failed').length;
-  if (!changed && !failed) return `${where} · Every experiment with a tracked source matches its file on disk.`;
+  if (!changed && !failed) {
+    return `${where} · Every experiment with a tracked source matches its file on disk.${firstFailed ? ` ${firstFailed}.` : ''}`;
+  }
   const parts = [where];
+  if (firstFailed) parts.push(firstFailed);
   if (changed) parts.push(`${formatInt(changed)} experiment${changed === 1 ? ' has' : 's have'} a newer file on disk`);
   if (failed) parts.push(`${formatInt(failed)} failed`);
   return `${parts.join(' · ')}. Nothing is re-ingested until its button is pressed; a re-ingest runs on the `
@@ -408,6 +687,10 @@ export function nextSourceRead(rows, roots, open = true) {
 /** What a row's file cell says on hover: the full path, and the file as recorded and as found. */
 function sourceFileTitle(row) {
   const lines = [row.path || row.file || ''];
+  if (row.dataset) {
+    lines.push(`Dataset folder: ${formatInt(row.dataset.present)} of ${formatInt(row.dataset.parts)} parts present, `
+      + `${bytesText(row.dataset.bytes)} listed`);
+  }
   for (const [label, entry] of [['Recorded', row.recorded], ['On disk now', row.current]]) {
     if (!entry) continue;
     const when = utcText(entry.modified);
@@ -454,6 +737,9 @@ export class AdminModal {
     this.sources = {
       rows: [], payload: null, error: null, starting: new Set(), errors: new Map(),
       active: new Map(), timer: null, loop: null,
+      // The ingest logs (GET /api/admin/ingest-logs; null until read) and the tables whose job is on
+      // the worker, so the list is read again when one ends, not on every poll.
+      logs: null, live: new Map(), busy: new Map(), logWait: new Map(), logDone: new Set(), // logWait: table -> reads left for its log to complete
     };
     this.rebuilds = new Map(); // table_name -> {job, error}
     this.rebuildTimer = null;
@@ -564,7 +850,9 @@ export class AdminModal {
    * form: an upload that finished while the panel is open must not discard
    * unsaved default edits, as `load()` would.
    */
-  async refreshDatasets() {
+  async refreshDatasets({ sources = true } = {}) {
+    // An ingest that ended elsewhere (the upload form) has a new log: the sources and logs are read again.
+    if (sources && this.shell.isOpen) this.loadSources();
     if (!this.config) return;
     try {
       const config = await getJson('/api/admin/config', {}, 'admin-datasets');
@@ -748,6 +1036,15 @@ export class AdminModal {
         cell.textContent = text;
         row.append(cell);
       }
+      // The log of the job this entry queued, once it has one (the column is empty otherwise).
+      const logCell = document.createElement('td');
+      logCell.className = 'source-action';
+      const log = logEntry(this.sources.logs, entry.job_id);
+      if (log?.url) {
+        const box = this.logCell({ available: true, job_id: log.job_id, url: log.url, json_url: log.json_url ?? null });
+        logCell.append(box);
+      }
+      row.append(logCell);
       if (entry.detail) row.title = entry.detail;
       return row;
     }));
@@ -828,7 +1125,7 @@ export class AdminModal {
    * retry jobs that finished since the last read, and keep polling while a job
    * is queued or running. A newer read supersedes an older one.
    */
-  async loadSources() {
+  async loadSources({ poll = false } = {}) {
     if (!this.sourcesRows || !this.sourcesWhere) return;
     this.stopSourcePolling();
     const loop = {};
@@ -846,12 +1143,83 @@ export class AdminModal {
     if (this.sources.loop !== loop) return;
     this.sources.error = null;
     this.sources.payload = payload;
-    this.sources.rows = sourceRows(payload);
+    // The logs are read with the sources, and on a poll only when a job of a table has ended since
+    // (or no read has succeeded yet): never every 1.5 s.
+    const current = sourceRows(payload);
+    const { ended, busy } = endedJobTables(this.sources.busy, current);
+    this.sources.busy = busy;
+    for (const name of ended) this.sources.logWait.set(name, LOG_SETTLE_READS);
+    // A job that ended before this page looked (a short ingest, a page opened a moment after it): its
+    // log is checked once for completeness too.
+    for (const row of current) {
+      const job = row.job;
+      if (job?.log && !jobActive(job) && !this.sources.logDone.has(job.job_id) && !this.sources.logWait.has(row.table_name)) {
+        this.sources.logWait.set(row.table_name, LOG_SETTLE_READS);
+      }
+    }
+    if (!poll || ended.length || this.sources.logWait.size || this.sources.logs === null) await this.loadLogs();
+    if (this.sources.loop !== loop) return;
+    // A first ingest has a log, and no summary yet, before it has an experiment row: it is not "unfinished".
+    let live = await this.liveFirstIngests(payload);
+    const over = [...this.sources.live].filter(([id]) => !live.has(id));
+    if (over.length) {
+      // One of them ended since the last read: its log is complete now, or a moment from it.
+      for (const [, table] of over) this.sources.logWait.set(table, LOG_SETTLE_READS);
+      await this.loadLogs();
+      live = await this.liveFirstIngests(payload);
+    }
+    this.sources.live = live;
+    if (this.sources.loop !== loop) return;
+    // A job that has just ended: its log may be listed before its summary is written; read once more soon.
+    const waiting = unsettledLogs(this.sources.logs, [...this.sources.logWait.keys()]);
+    for (const name of [...this.sources.logWait.keys()]) {
+      const left = this.sources.logWait.get(name) - 1;
+      if (!waiting.includes(name) || left <= 0) {
+        this.sources.logWait.delete(name);
+        const finished = current.find((row) => row.table_name === name)?.job;
+        if (finished && !jobActive(finished)) this.sources.logDone.add(finished.job_id);
+      } else {
+        this.sources.logWait.set(name, left);
+      }
+    }
+    this.sources.rows = sourceRows(payload, this.sources.logs);
     await this.reportSourceJobs();
     this.renderSources();
+    if (this.config) this.renderIngest();
     if (this.sources.loop !== loop) return;
-    const wait = nextSourceRead(this.sources.rows, payload?.roots, this.shell.isOpen);
-    if (wait !== null) this.sources.timer = setTimeout(() => this.loadSources(), wait);
+    let wait = nextSourceRead(this.sources.rows, payload?.roots, this.shell.isOpen);
+    if (wait === null && this.sources.logWait.size && this.shell.isOpen) wait = LOG_SETTLE_MS;
+    if (wait === null && live.size && this.shell.isOpen) wait = JOB_POLL_MS;
+    if (wait !== null) this.sources.timer = setTimeout(() => this.loadSources({ poll: true }), wait);
+  }
+
+  /**
+   * The job ids (to their table), among the newest logs of tables with no experiment row, that the server
+   * still has queued or running (the list says so, or, for a log with no summary yet, the job's own status) (GET /api/upload/{id}; a restart forgets its jobs, which is a 404).
+   */
+  async liveFirstIngests(payload) {
+    const live = new Map();
+    if (!this.sources.logs) return live;
+    await Promise.all(logsWithoutRow(payload, this.sources.logs).map(async ({ table, entry }) => {
+      // A log that says it is under way, or has no summary yet, is asked of the job store: the list may be a poll old.
+      if (!['queued', 'running', 'unknown'].includes(entry.status)) return;
+      try {
+        const job = await getJson(`/api/upload/${entry.job_id}`, {}, `admin-log-job-${entry.job_id}`);
+        if (jobActive(job)) live.set(entry.job_id, table);
+      } catch {
+        // Not a job of this process: its log is what is left of it.
+      }
+    }));
+    return live;
+  }
+
+  /** Read the ingest logs list; a failed read keeps the last one (rows then claim nothing new). */
+  async loadLogs() {
+    try {
+      this.sources.logs = await getJson('/api/admin/ingest-logs', {}, 'admin-ingest-logs');
+    } catch {
+      // The rows keep what they had; with nothing read yet they offer no link and no claim.
+    }
   }
 
   stopSourcePolling() {
@@ -872,7 +1240,7 @@ export class AdminModal {
     for (const { row, job } of finished) {
       if (job.status === 'done') {
         await this.onIngested(job);
-        this.refreshDatasets();
+        this.refreshDatasets({ sources: false });
         this.renderRebuild();
         this.loadModelRuns();
         this.setStatus(job.mode === 'retry' ? `${row.name} was ingested again from ${row.file}.`
@@ -891,9 +1259,73 @@ export class AdminModal {
       this.sourcesRows.replaceChildren();
       return;
     }
-    this.sourcesWhere.textContent = sourcesSummary(rows, this.sources.payload?.roots);
-    if (this.sourcesTable) this.sourcesTable.hidden = rows.length === 0;
-    this.sourcesRows.replaceChildren(...rows.map((row) => this.sourceRow(row)));
+    // A table whose first ingest failed has no experiment, only its log.
+    const logOnly = this.sources.logs ? logOnlyRows(this.sources.payload, this.sources.logs, this.sources.live) : [];
+    this.sourcesWhere.textContent = sourcesSummary(rows, this.sources.payload?.roots, logOnly.length);
+    if (this.sourcesTable) this.sourcesTable.hidden = rows.length + logOnly.length === 0;
+    this.sourcesRows.replaceChildren(...rows.map((row) => this.sourceRow(row)),
+      ...logOnly.map((row) => this.logOnlyRow(row)));
+    // Rebuild's availability is the Source files row's.
+    this.renderRebuild();
+  }
+
+  /** The Download log and JSON links of a row, or the muted note where it has no log; null before the read. */
+  logCell(log) {
+    if (!log) return null;
+    const box = document.createElement('div');
+    box.className = 'source-logs';
+    if (!log.available) {
+      const none = document.createElement('span');
+      none.className = 'source-detail';
+      none.textContent = 'No log';
+      none.title = log.title;
+      box.append(none);
+      return box;
+    }
+    const link = (text, href, title, attr) => {
+      const a = document.createElement('a');
+      a.className = 'mini';
+      a.href = href;
+      a.setAttribute('download', '');
+      a.textContent = text;
+      a.title = title;
+      a.dataset[attr] = log.job_id;
+      return a;
+    };
+    box.append(link('Download log', log.url, 'The ingest log of the newest job of this table (a text file).', 'log'));
+    if (log.json_url) {
+      box.append(link('JSON', log.json_url, 'The same job as a JSON summary: its stages, their seconds, peak memory, '
+        + 'peak spill and the size of the database.', 'logJson'));
+    }
+    return box;
+  }
+
+  /** A table with a log and no experiment: its first ingest failed (or never finished) before a row existed. */
+  logOnlyRow(row) {
+    const tr = document.createElement('tr');
+    tr.dataset.table = row.table_name;
+    tr.dataset.state = 'log-only';
+    const name = document.createElement('td');
+    name.textContent = row.name;
+    const file = document.createElement('td');
+    file.className = 'source-file';
+    file.textContent = '—';
+    const state = document.createElement('td');
+    state.className = 'source-state';
+    const chip = document.createElement('span');
+    chip.className = 'chip';
+    chip.dataset.state = row.badge.kind;
+    chip.textContent = row.badge.text;
+    const detail = document.createElement('div');
+    detail.className = 'source-detail';
+    detail.textContent = row.detail;
+    state.append(chip, detail);
+    const cell = document.createElement('td');
+    cell.className = 'source-action';
+    const links = this.logCell(row.log);
+    if (links) cell.append(links);
+    tr.append(name, file, state, cell);
+    return tr;
   }
 
   sourceRow(row) {
@@ -907,7 +1339,7 @@ export class AdminModal {
 
     const file = document.createElement('td');
     file.className = 'source-file';
-    file.textContent = row.file ?? '—';
+    file.textContent = row.fileText ?? row.file ?? '—';
     file.title = sourceFileTitle(row);
 
     const state = document.createElement('td');
@@ -917,11 +1349,41 @@ export class AdminModal {
     chip.dataset.state = row.badge.kind;
     chip.textContent = row.badge.text;
     state.append(chip);
+    // What the folder and the references add, after the state chip (which stays the row's first chip).
+    const flag = (text, kind, title) => {
+      const box = document.createElement('div');
+      box.className = 'source-flag';
+      const extra = document.createElement('span');
+      extra.className = 'chip';
+      extra.dataset.state = kind;
+      extra.textContent = text;
+      if (title) extra.title = title;
+      box.append(extra);
+      return box;
+    };
+    if (row.incomplete) state.append(flag(row.incomplete, 'changed', 'A part the dataset folder lists is missing or short.'));
+    if (row.reference) {
+      if (row.reference.kind === 'note') {
+        const note = document.createElement('div');
+        note.className = 'source-detail source-reference';
+        note.textContent = row.reference.text;
+        note.title = row.reference.title;
+        state.append(note);
+      } else {
+        state.append(flag(row.reference.text, row.reference.kind, row.reference.title));
+      }
+    }
     if (row.detail) {
       const detail = document.createElement('div');
       detail.className = 'source-detail';
       detail.textContent = row.detail;
       state.append(detail);
+    }
+    if (row.reference?.showDetail && row.reference.title) {
+      const sentence = document.createElement('div');
+      sentence.className = 'source-detail source-reference-detail';
+      sentence.textContent = row.reference.title;
+      state.append(sentence);
     }
     const jobText = sourceJobText(row);
     if (jobText) {
@@ -929,6 +1391,9 @@ export class AdminModal {
       line.className = 'source-job';
       if (row.job.status === 'failed') line.classList.add('admin-error');
       line.textContent = jobText;
+      if (jobActive(row.job) && Number.isFinite(row.job.stage_index) && Number.isFinite(row.job.stage_count)) {
+        line.title = `Stage ${row.job.stage_index} of ${row.job.stage_count}`;
+      }
       state.append(line);
     }
     const message = this.sources.errors.get(row.table_name);
@@ -954,6 +1419,8 @@ export class AdminModal {
       button.addEventListener('click', () => this.reingest(row.table_name));
       cell.append(button);
     }
+    const links = this.logCell(row.log);
+    if (links) cell.append(links);
     tr.append(name, file, state, cell);
     return tr;
   }
@@ -1035,16 +1502,23 @@ export class AdminModal {
     }
     const busy = run?.job && (run.job.status === 'queued' || run.job.status === 'running');
     if (derived.status === 'stale' || busy || run?.error) {
+      // The server's own verdict (Source files row, `actions.rebuild`): when it shuts Rebuild, its reason is the title and is said here.
+      const gate = rebuildAction(this.sources.rows.find((r) => r.table_name === name), Boolean(busy));
       const button = document.createElement('button');
       button.type = 'button';
       button.className = 'mini';
       button.dataset.rebuild = name;
       button.textContent = 'Rebuild derived tables';
-      button.disabled = Boolean(busy);
-      button.title = busy ? 'A rebuild of this experiment is under way.'
-        : 'Re-derive every table of this experiment from its Parquet archive, atomically.';
+      button.disabled = gate.disabled;
+      button.title = gate.title;
       button.addEventListener('click', () => this.rebuild(name));
       action.append(button);
+      if (gate.reason) {
+        const why = document.createElement('div');
+        why.className = 'source-detail rebuild-reason';
+        why.textContent = gate.reason;
+        status.append(why);
+      }
     }
     row.append(label, status, action);
     return row;

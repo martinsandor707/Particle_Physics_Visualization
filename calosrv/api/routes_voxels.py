@@ -211,7 +211,8 @@ class VoxelResponse:
         timer = timer or Timer()
         self.record, self.spec, self.frame, self.channel = record, spec, frame, channel
         self.model, self.anchor, self.coordinates, self.cap = model, anchor, coordinates, cap
-        self.decision = sampling.decide(record, preview, settings.sample_percent)
+        self.decision = sampling.decide(record, preview, settings.sample_percent,
+                                        cap_rows=settings.preview_cap_rows)
         self.footprint = canonical.cell_footprint(con, record)
         bundle, stats, grid, k, was_cached = voxels.bundle_for(
             con, record, spec, settings, frame, self.footprint, self.decision.sampled,
@@ -521,7 +522,7 @@ class VoxelResponse:
         def fits(c: int) -> bool:
             if c not in measured:
                 body = self.build(c, taken + [self.step_sentence(cap_now, c, size, limit)])
-                measured[c] = density.wire_size(body) < limit
+                measured[c] = density.budget_size(body) < limit
             return measured[c]
 
         guess = self.priced_cap(cap_now, size, limit)
@@ -619,7 +620,8 @@ def get_voxels(
     ),
     preview: bool = Query(
         False,
-        description="Serve from the 10% unbiased sample for drag preview (exact=false).",
+        description=("Serve from the drag-preview hash sample (10%, or fewer above 100 M "
+                     "hits; exact=false)."),
     ),
 ):
     timer = Timer()

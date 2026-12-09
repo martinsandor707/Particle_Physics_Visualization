@@ -8,6 +8,10 @@ the normal in-house case - this reads the file in place.
         python -m calosrv.ingest --input /app/ingest/hits_all_models.parquet \\
                                  --table all_models
 
+``--input`` may also be a dataset folder (``tools/pack_hits.py``'s parts and
+their ``_manifest.json``): every listed part is checked, written to the archive
+and derived once, as one experiment.
+
 **How it reaches the database.** DuckDB holds its lock on the database file
 *across processes*, not merely within one, so a second process cannot open the
 database while the server has it - the attempt fails immediately with a lock
@@ -41,12 +45,12 @@ from pathlib import Path
 import duckdb
 
 from ..config import load_settings
-from ..db import naming
+from ..db import archive, naming
 from ..db.bootstrap import bootstrap
 from ..db.connection import get_database
 from ..errors import ApiError
 from ..logging_setup import configure_logging
-from . import load, pipeline, source_state
+from . import dataset_folder, formats, load, pipeline, source_state, space
 
 log = logging.getLogger("calosrv.ingest.cli")
 
@@ -58,7 +62,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--input", "-i", type=Path, default=None,
-        help="Path to the CSV or Parquet file to ingest (not needed with --rebuild).",
+        help=("Path to the CSV or Parquet file, or the dataset folder, to ingest (not needed "
+              "with --rebuild)."),
     )
     parser.add_argument(
         "--rebuild", action="store_true",
@@ -105,7 +110,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--no-sample", action="store_true",
-        help="Skip the 10%% preview sample table (saves time and disk).",
+        help="Skip the drag-preview hash sample table (saves time and disk).",
     )
     parser.add_argument(
         "--direct", action="store_true",
@@ -285,20 +290,38 @@ def run(args: argparse.Namespace) -> int:
         log.error("--input is required unless --rebuild is given.")
         return 2
     source: Path = args.input.expanduser().resolve()
-    if not source.is_file():
+    folder = source.is_dir()
+    if folder and not dataset_folder.is_dataset_folder(source):
+        log.error("Input folder holds no %s, so it is not a dataset folder: %s",
+                  dataset_folder.MANIFEST_NAME, source)
+        return 2
+    if not folder and not source.is_file():
         log.error("Input file does not exist: %s", source)
         return 2
+    source_name = pipeline.default_source_name(source)
+    size = (formats.source_bytes(source, formats.DATASET) if folder else source.stat().st_size)
 
     log.info(
         "Ingesting %s (%.2f GB) into experiment %r [mode=%s]",
-        source.name, source.stat().st_size / 1e9, name, args.mode,
+        source_name, size / 1e9, name, args.mode,
     )
 
     # DuckDB's lock spans processes, so if the server is up it owns the database
     # and this process cannot open it at all. Delegate rather than fail.
     base_url = (args.server_url or settings.server_url).rstrip("/")
     if not args.direct and _server_is_running(base_url):
+        # The server checks the free space on its own volume (/api/ingest-local).
         return run_delegated(args, base_url, source)
+
+    # The preflight, before the database is opened: a refusal is an answer, not a
+    # half-started ingest. run_ingest repeats it before its first write.
+    fmt = formats.detect_format(source)
+    members = [part.path for part in dataset_folder.read(source).parts] if folder else []
+    referenced = archive.should_reference(settings, source, fmt, members)
+    space.check(settings, source, fmt, copied=not referenced, size=size, name=name)
+    if referenced:
+        log.info("%s lies in the drop folder: it is read in place, and the archive keeps no "
+                 "copy", source_name)
 
     database = get_database(settings)
     started = time.monotonic()
@@ -306,6 +329,7 @@ def run(args: argparse.Namespace) -> int:
         bootstrap(con, settings)
         result = pipeline.run_ingest(
             con, settings, name, source,
+            source_name=source_name,
             mode=args.mode,
             event_offset=args.event_offset,
             display_name=args.display_name,
@@ -314,12 +338,13 @@ def run(args: argparse.Namespace) -> int:
             # Direct mode: the server is not running, so nothing says which folder
             # the file belongs to. Recorded as it was given, and tracked only if it
             # lies in a folder the server reads.
-            provenance=source_state.origin_spec(settings, source_state.ORIGIN_CLI, source),
+            provenance=source_state.origin_spec(settings, source_state.ORIGIN_CLI, source,
+                                                source_name),
         )
 
-    # The source file is left in place. It belongs to the host, not to the
-    # application, and deleting a user's dataset as a side effect of reading it
-    # would be indefensible.
+    # The source file (or folder) is left in place. It belongs to the host, not
+    # to the application, and deleting a user's dataset as a side effect of
+    # reading it would be indefensible.
     return _report(name, result, time.monotonic() - started)
 
 

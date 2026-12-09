@@ -4,7 +4,7 @@
  * interface feel fast on a multi-gigabyte dataset:
  *
  *   onInput   fires continuously while dragging or typing -> debounced preview
- *             request, served from the 10% unbiased sample
+ *             request, served from the preview sample (at most 10% of the hits)
  *   onCommit  fires on release, Enter or blur -> the exact query
  *
  * So a gesture produces a stream of cheap estimates and exactly one exact

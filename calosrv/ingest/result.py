@@ -7,6 +7,7 @@ other.
 
 from __future__ import annotations
 
+import datetime as dt
 import logging
 import resource
 import time
@@ -76,13 +77,29 @@ class IngestResult:
 
 
 class _Stopwatch:
+    """Times the stages of one ingest: each ``mark(stage)`` closes the interval since the last.
+
+    ``stages`` is what the ingest report and the job's ``timings`` carry, and
+    keeps its shape. ``started_at`` maps each stage to the wall-clock moment
+    (UTC) its interval began, so the timings can be laid against the job's log,
+    whose lines are stamped in the same clock.
+    """
+
     def __init__(self, con: duckdb.DuckDBPyConnection) -> None:
         self._con = con
         self._last = time.perf_counter()
+        self._last_wall = dt.datetime.now(dt.timezone.utc)
         self.stages: list[dict[str, Any]] = []
+        self.started_at: dict[str, dt.datetime] = {}
+
+    def start_of(self, stage: str) -> dt.datetime | None:
+        """When the interval ``stage`` closed began; None for a stage never marked."""
+        return self.started_at.get(stage)
 
     def mark(self, stage: str) -> None:
         now = time.perf_counter()
+        wall = dt.datetime.now(dt.timezone.utc)
+        self.started_at[stage] = self._last_wall
         try:
             duck_mem = self._con.execute(
                 "SELECT coalesce(sum(memory_usage_bytes), 0) FROM duckdb_memory()"
@@ -105,3 +122,4 @@ class _Stopwatch:
                  stage, entry["seconds"], entry["peak_rss_mb"],
                  entry["duckdb_memory_mb"], entry["spill_mb"])
         self._last = now
+        self._last_wall = wall

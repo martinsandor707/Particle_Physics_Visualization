@@ -125,6 +125,8 @@ export const CONSTANTS = Object.freeze({
     'Depth sub-deposits per cell of the Local frame’s ensemble splat.'),
   EVENT_LOCAL_K_Z: entry(4, 'py:calosrv.query.voxel_event:EVENT_LOCAL_K_Z',
     'Depth sub-deposits per cell of one event’s Local splat (3-D event view).'),
+  DIRECTION_FLOOR_MM: entry(0.001, 'py:calosrv.db.group1:DIRECTION_FLOOR_MM',
+    'A hit within this distance of its frame’s axis (φ) or origin (θ) has no direction and contributes to no hit-direction feature.'),
   ILL_CONDITIONED_D_MM: entry(80.0, 'py:calosrv.grid.frame:ILL_CONDITIONED_D_MM',
     'Below this entry separation the D-frame’s rotation ψ is effectively random.'),
   RAMP_DECADES: entry(3.0, 'py:calosrv.grid.frame:RAMP_DECADES', 'Decades of the co-registered relative colour ramp.'),
@@ -186,8 +188,12 @@ export const CONSTANTS = Object.freeze({
 
   /* ------------------------------------------- serving and interaction -- */
   DEBOUNCE_MS: entry(150, 'js:api.js:DEBOUNCE_MS', 'Slider input is debounced for this many milliseconds.'),
-  SAMPLE_PERCENT: entry(10, 'text:calosrv/config.py:sample_percent=10.0',
-    'Bernoulli sample of the projection table drawn while a slider is dragged, in per cent.'),
+  PREVIEW_MAX_FRACTION: entry(0.10, 'py:calosrv.ingest.derive_proj:PREVIEW_MAX_FRACTION',
+    'Largest share of a table’s hits the drag-preview hash sample keeps; the sample keeps min(this, cap / N).'),
+  PREVIEW_CAP_ROWS: entry(10000000, 'py:calosrv.config:DEFAULT_PREVIEW_CAP_ROWS',
+    'Default cap N_cap on the drag-preview sample, in hits (CALOSRV_PREVIEW_CAP_ROWS).'),
+  LEGACY_SAMPLE_PERCENT: entry(10, 'text:calosrv/config.py:sample_percent=10.0',
+    'Share, in per cent, at which an experiment ingested before the hash sample reads its drag-preview table: the Bernoulli sample it was built with.'),
   SAMPLE_THRESHOLD_ROWS: entry(2000000, 'py:calosrv.query.sampling:SAMPLE_THRESHOLD_ROWS',
     'Tables of at least this many rows draw the sampled preview while dragging.'),
   ARCHIVE_ROW_GROUP: entry(100000, 'py:calosrv.db.archive:ROW_GROUP_SIZE', 'Rows per row group of the Parquet archive.'),

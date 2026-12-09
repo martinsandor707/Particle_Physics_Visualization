@@ -174,8 +174,8 @@ def get_projections(
     preview: bool = Query(
         False,
         description=(
-            "Serve from the 10% unbiased sample for drag preview. The response "
-            "is marked exact=false."
+            "Serve from the drag-preview hash sample (10%, or fewer above 100 M hits). "
+            "The response is marked exact=false."
         ),
     ),
     frame: str = Query(
@@ -299,7 +299,8 @@ def get_projections(
             depth_groups=counts,
         )
 
-    decision = sampling.decide(record, preview, settings.sample_percent)
+    decision = sampling.decide(record, preview, settings.sample_percent,
+                               cap_rows=settings.preview_cap_rows)
     plan = plan_resolution(record.lattice, display, resolution)
 
     cache = cache_mod.get_cache(settings.cache_entries)
@@ -462,13 +463,13 @@ def get_projections(
         )
 
     body = assemble(plan, render(plan), [])
-    size = density.wire_size(body)
+    size = density.budget_size(body)
     # Over the contract, the layer block yields before the raster (brief §9.1):
     # trim it and measure the same plan again. Every later candidate keeps it
     # trimmed.
     trimmed = size >= density.RESPONSE_LIMIT and layer_profile.trim_body(body)
     if trimmed:
-        size = density.wire_size(body)
+        size = density.budget_size(body)
 
     def build(plan_used, budget_notes: list[str], coarsened: bool = False) -> dict:
         built = assemble(plan_used, render(plan_used), budget_notes)
@@ -504,7 +505,7 @@ def get_projections(
             plan_resolution(record.lattice, display, r), requested=resolution
         )
         body = build(candidate, list(notes), coarsened=True)
-        size = density.wire_size(body)
+        size = density.budget_size(body)
         if size < density.RESPONSE_LIMIT:
             return body
     if r == plan.r_x:

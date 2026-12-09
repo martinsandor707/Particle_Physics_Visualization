@@ -6,6 +6,7 @@ from fastapi import APIRouter, Query
 
 from ..db import bootstrap as bootstrap_mod
 from ..db import registry
+from ..db import settings as db_settings
 from ..modelruns import jobs as modelruns_jobs
 from ..query import cache as cache_mod
 from ..models.common import json_safe
@@ -49,10 +50,24 @@ def list_experiments(
         "defaults": request.app.state.defaults.boot_block(records),
         "compute": {
             "duckdb_memory_gb": settings.memory_gb,
+            # The container's memory in GiB (None outside a container with
+            # nothing set) and what set DuckDB's ceiling, so the header badge's
+            # number can be traced to a variable or to the cgroup.
+            "container_memory_gb": settings.container_memory_gb,
+            "memory_source": settings.memory_source,
+            # The spill cap as it would be applied now: it follows the free
+            # space, and the ingest worker re-applies it at every job start.
+            "temp_cap_bytes": db_settings.temp_cap_bytes(settings),
             "threads": settings.threads,
             "cpu_cores": settings.cpu_cores,
             "debounce_ms": settings.debounce_ms,
+            # The legacy preview share: what a sample built before the hash
+            # sample holds. A newer experiment's share is its own,
+            # min(10%, preview_cap_rows / n_hits), and a preview payload
+            # carries it in meta.sample_percent.
             "sample_percent": settings.sample_percent,
+            # The drag preview's fixed-size sample, in hits.
+            "preview_cap_rows": settings.preview_cap_rows,
             "large_upload_warn_bytes": settings.large_upload_warn_bytes,
             "cache": cache.info(),
             "canonical_cache": canonical_cache.info(),

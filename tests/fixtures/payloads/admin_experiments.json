@@ -22,8 +22,10 @@
     "settling": false,
     "recorded": null,
     "current": null,
-    "detail": "The demonstration dataset ships in the image (<seed>)."
+    "detail": "The demonstration dataset ships in the image (<seed>).",
+    "dataset": null
    },
+   "reference": null,
    "actions": {
     "reingest": {
      "available": false,
@@ -32,6 +34,10 @@
     "retry": {
      "available": false,
      "reason": "Only a failed experiment is retried."
+    },
+    "rebuild": {
+     "available": true,
+     "reason": null
     }
    },
    "job": {
@@ -39,9 +45,20 @@
     "mode": "create_new",
     "status": "done",
     "progress": 1.0,
+    "stage": "commit",
     "stage_label": "Ingestion complete",
+    "stage_detail": null,
+    "stage_index": 11,
+    "stage_count": 11,
+    "stage_elapsed_s": 0.0,
+    "elapsed_s": 0.0,
     "error": null,
-    "finished_at": "2026-11-11T12:00:05+00:00"
+    "finished_at": "2026-11-11T12:00:05+00:00",
+    "log": {
+     "job_id": "0123456789abcdef",
+     "url": "/api/admin/ingest-logs/0123456789abcdef",
+     "json_url": "/api/admin/ingest-logs/0123456789abcdef?format=json"
+    }
    }
   },
   {
@@ -67,8 +84,10 @@
      "bytes": 308149,
      "modified": "2026-11-11T12:00:00+00:00"
     },
-    "detail": ""
+    "detail": "",
+    "dataset": null
    },
+   "reference": null,
    "actions": {
     "reingest": {
      "available": false,
@@ -77,6 +96,10 @@
     "retry": {
      "available": false,
      "reason": "Only a failed experiment is retried."
+    },
+    "rebuild": {
+     "available": true,
+     "reason": null
     }
    },
    "job": {
@@ -84,9 +107,20 @@
     "mode": "create_new",
     "status": "done",
     "progress": 1.0,
+    "stage": "commit",
     "stage_label": "Ingestion complete",
+    "stage_detail": null,
+    "stage_index": 5,
+    "stage_count": 5,
+    "stage_elapsed_s": 0.0,
+    "elapsed_s": 0.0,
     "error": null,
-    "finished_at": "2026-11-11T12:00:05+00:00"
+    "finished_at": "2026-11-11T12:00:05+00:00",
+    "log": {
+     "job_id": "0123456789abcdef",
+     "url": "/api/admin/ingest-logs/0123456789abcdef",
+     "json_url": "/api/admin/ingest-logs/0123456789abcdef?format=json"
+    }
    }
   },
   {
@@ -112,8 +146,10 @@
      "bytes": 308149,
      "modified": "2026-11-11T12:00:00+00:00"
     },
-    "detail": ""
+    "detail": "",
+    "dataset": null
    },
+   "reference": null,
    "actions": {
     "reingest": {
      "available": false,
@@ -122,6 +158,10 @@
     "retry": {
      "available": false,
      "reason": "Only a failed experiment is retried."
+    },
+    "rebuild": {
+     "available": true,
+     "reason": null
     }
    },
    "job": {
@@ -129,9 +169,20 @@
     "mode": "create_new",
     "status": "done",
     "progress": 1.0,
+    "stage": "commit",
     "stage_label": "Ingestion complete",
+    "stage_detail": null,
+    "stage_index": 5,
+    "stage_count": 5,
+    "stage_elapsed_s": 0.0,
+    "elapsed_s": 0.0,
     "error": null,
-    "finished_at": "2026-11-11T12:00:05+00:00"
+    "finished_at": "2026-11-11T12:00:05+00:00",
+    "log": {
+     "job_id": "0123456789abcdef",
+     "url": "/api/admin/ingest-logs/0123456789abcdef",
+     "json_url": "/api/admin/ingest-logs/0123456789abcdef?format=json"
+    }
    }
   },
   {
@@ -157,8 +208,10 @@
      "bytes": 308149,
      "modified": "2026-11-11T12:00:00+00:00"
     },
-    "detail": ""
+    "detail": "",
+    "dataset": null
    },
+   "reference": null,
    "actions": {
     "reingest": {
      "available": false,
@@ -167,6 +220,10 @@
     "retry": {
      "available": false,
      "reason": "Only a failed experiment is retried."
+    },
+    "rebuild": {
+     "available": true,
+     "reason": null
     }
    },
    "job": {
@@ -174,9 +231,20 @@
     "mode": "create_new",
     "status": "done",
     "progress": 1.0,
+    "stage": "commit",
     "stage_label": "Ingestion complete",
+    "stage_detail": null,
+    "stage_index": 5,
+    "stage_count": 5,
+    "stage_elapsed_s": 0.0,
+    "elapsed_s": 0.0,
     "error": null,
-    "finished_at": "2026-11-11T12:00:05+00:00"
+    "finished_at": "2026-11-11T12:00:05+00:00",
+    "log": {
+     "job_id": "0123456789abcdef",
+     "url": "/api/admin/ingest-logs/0123456789abcdef",
+     "json_url": "/api/admin/ingest-logs/0123456789abcdef?format=json"
+    }
    }
   },
   {
@@ -202,8 +270,10 @@
      "bytes": 6850,
      "modified": "2026-11-11T12:00:00+00:00"
     },
-    "detail": ""
+    "detail": "",
+    "dataset": null
    },
+   "reference": null,
    "actions": {
     "reingest": {
      "available": false,
@@ -212,6 +282,10 @@
     "retry": {
      "available": false,
      "reason": "Only a failed experiment is retried."
+    },
+    "rebuild": {
+     "available": true,
+     "reason": null
     }
    },
    "job": {
@@ -219,9 +293,20 @@
     "mode": "create_new",
     "status": "done",
     "progress": 1.0,
+    "stage": "commit",
     "stage_label": "Ingestion complete",
+    "stage_detail": null,
+    "stage_index": 5,
+    "stage_count": 5,
+    "stage_elapsed_s": 0.0,
+    "elapsed_s": 0.0,
     "error": null,
-    "finished_at": "2026-11-11T12:00:05+00:00"
+    "finished_at": "2026-11-11T12:00:05+00:00",
+    "log": {
+     "job_id": "0123456789abcdef",
+     "url": "/api/admin/ingest-logs/0123456789abcdef",
+     "json_url": "/api/admin/ingest-logs/0123456789abcdef?format=json"
+    }
    }
   },
   {
@@ -247,8 +332,10 @@
      "bytes": 308149,
      "modified": "2026-11-11T12:00:00+00:00"
     },
-    "detail": ""
+    "detail": "",
+    "dataset": null
    },
+   "reference": null,
    "actions": {
     "reingest": {
      "available": false,
@@ -257,6 +344,10 @@
     "retry": {
      "available": false,
      "reason": "Only a failed experiment is retried."
+    },
+    "rebuild": {
+     "available": true,
+     "reason": null
     }
    },
    "job": {
@@ -264,9 +355,20 @@
     "mode": "create_new",
     "status": "done",
     "progress": 1.0,
+    "stage": "commit",
     "stage_label": "Ingestion complete",
+    "stage_detail": null,
+    "stage_index": 5,
+    "stage_count": 5,
+    "stage_elapsed_s": 0.0,
+    "elapsed_s": 0.0,
     "error": null,
-    "finished_at": "2026-11-11T12:00:05+00:00"
+    "finished_at": "2026-11-11T12:00:05+00:00",
+    "log": {
+     "job_id": "0123456789abcdef",
+     "url": "/api/admin/ingest-logs/0123456789abcdef",
+     "json_url": "/api/admin/ingest-logs/0123456789abcdef?format=json"
+    }
    }
   }
  ],

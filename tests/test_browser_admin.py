@@ -443,3 +443,358 @@ def test_the_state_chips_use_their_tokens_and_read_on_the_modal_ground(clean, sc
                                          "chip_current": "unchanged", "chip_muted": "touched"}
         browser.close()
 
+
+
+# -------------------------------------------- Logs, dataset folders, references (W4-ADMIN-UI)
+
+
+def _log_dir():
+    """The server's ingest-log folder: the live server is in this process and reads CALOSRV_DATA_DIR."""
+    from calosrv.config import load_settings
+
+    return Path(load_settings().ingest_log_dir)
+
+
+def _write_log(table, job_id, mode, status=None, stamp="20261129T200200Z"):
+    """A job's `.log` and, when `status` is given, its JSON summary, as `telemetry` leaves them."""
+    folder = _log_dir() / table
+    folder.mkdir(parents=True, exist_ok=True)
+    stem = folder / f"{stamp}_{job_id}_{mode}"
+    stem.with_suffix(".log").write_text(f"Ingest log of {table}, job {job_id}.\nFailed: the file is not a dataset.\n",
+                                        encoding="utf-8")
+    if status:
+        stem.with_suffix(".json").write_text(json.dumps({
+            "job_id": job_id, "table_name": table, "mode": mode, "status": status,
+            "started_at": "2026-11-29T20:02:00+00:00", "finished_at": "2026-11-29T21:10:00+00:00",
+            "stages": []}), encoding="utf-8")
+    return folder
+
+
+def _wait_row(page, table):
+    page.wait_for_selector(_row(table), timeout=30_000)
+
+
+def test_an_ingested_experiment_offers_its_log_and_summary(clean):
+    """Each row gets Download log and JSON, as `<a download href>`; the `.log` is an attachment that answers 200."""
+    import httpx
+
+    name = "log_links"
+    with clean["playwright"].sync_playwright() as p:
+        browser, page = _page(p, clean["base"])
+        _open_panel(page)
+        _ingest_copy(page, clean["drop"], name)
+        # The row is read again when its job ends, so the links arrive without Check again.
+        page.wait_for_selector(f'{_row(name)} a[data-log-json]', timeout=60_000)
+        links = page.eval_on_selector_all(
+            f"{_row(name)} .source-logs a",
+            "els => els.map((a) => ({text: a.textContent, href: a.getAttribute('href'), download: a.hasAttribute('download')}))")
+        assert [l["text"] for l in links] == ["Download log", "JSON"]
+        assert all(l["download"] and l["href"].startswith("/api/admin/ingest-logs/") for l in links)
+        assert links[1]["href"].endswith("?format=json")
+
+        log = httpx.get(clean["base"] + links[0]["href"], timeout=10)
+        assert log.status_code == 200
+        assert log.headers["content-disposition"].startswith("attachment")
+        assert log.headers["content-disposition"].endswith(".log\"")
+        summary = httpx.get(clean["base"] + links[1]["href"], timeout=10)
+        assert summary.status_code == 200 and summary.headers["content-disposition"].startswith("attachment")
+        assert summary.json()["table_name"] == name
+
+        # Every row either links or says it has no log; never an anchor without an href.
+        assert page.evaluate("() => document.querySelectorAll('#admin-sources-rows a:not([href])').length") == 0
+        for note in page.eval_on_selector_all(
+                '#admin-sources-rows .source-logs span', "els => els.map((e) => e.title)"):
+            assert note == "No ingest log yet: logs are kept from this version on."
+        browser.close()
+
+
+def test_the_logs_list_is_not_read_on_every_poll(clean):
+    """A running job is followed every 1.5 s; the logs list is read at load and when the job ends, not on those polls."""
+    served = _w4_payload()
+    served_logs = _w4_logs()
+    for e in served["experiments"]:
+        e["job"] = {**e["job"], "status": "running", "progress": 0.3} if e["job"] else None
+    with clean["playwright"].sync_playwright() as p:
+        browser, page = _page(p, clean["base"])
+        counts = {"experiments": 0, "logs": 0}
+
+        def experiments(route):
+            counts["experiments"] += 1
+            route.fulfill(status=200, content_type="application/json", body=json.dumps(served))
+
+        def logs(route):
+            counts["logs"] += 1
+            route.fulfill(status=200, content_type="application/json", body=json.dumps(served_logs))
+
+        page.route(re.compile(r"/api/admin/experiments(\?.*)?$"), experiments)
+        page.route(re.compile(r"/api/admin/ingest-logs(\?.*)?$"), logs)
+        _open_panel(page)
+        page.wait_for_selector(_row("w4_folder"), timeout=30_000)
+        # Route handlers run only inside Playwright calls, so the wait is Playwright's own.
+        page.wait_for_timeout(4500)  # three polls of the running jobs
+        assert counts["experiments"] >= 3, counts
+        assert counts["logs"] == 1, counts
+
+        # The jobs end: the next poll sees it and reads the logs again, once.
+        for e in served["experiments"]:
+            if e["job"]:
+                e["job"] = {**e["job"], "status": "done", "progress": 1.0}
+        for _ in range(40):  # up to 8 s, in steps Playwright dispatches the route handlers in
+            if counts["logs"] >= 2:
+                break
+            page.wait_for_timeout(200)
+        assert counts["logs"] == 2, counts
+        reads = counts["experiments"]
+        page.wait_for_timeout(3200)  # nothing is active any more: the polling stops
+        assert counts["experiments"] == reads and counts["logs"] == 2, counts
+        browser.close()
+
+
+def test_a_first_ingest_that_failed_has_a_row_of_its_own_with_its_log(clean):
+    """No registry row exists for it: the row comes from the log folder alone."""
+    import httpx
+
+    failed, unknown = "first_failed_demo", "first_unknown_demo"
+    folders = [_write_log(failed, "b0b0b0b0b0b0b0b0", "create_new", "failed"),
+               _write_log(unknown, "c1c1c1c1c1c1c1c1", "create_new", None, stamp="20261129T190000Z")]
+    try:
+        with clean["playwright"].sync_playwright() as p:
+            browser, page = _page(p, clean["base"])
+            _open_panel(page)
+            _wait_row(page, failed)
+            assert page.inner_text(f"{_row(failed)} .chip").strip() == "first ingest failed"
+            assert page.get_attribute(f"{_row(failed)} .chip", "data-state") == "failed"
+            assert "started 2026-11-29 20:02 UTC" in page.inner_text(f"{_row(failed)} .source-detail")
+            assert page.query_selector(f"{_row(failed)} button") is None
+            links = page.eval_on_selector_all(
+                f"{_row(failed)} .source-logs a", "els => els.map((a) => [a.textContent, a.getAttribute('href')])")
+            assert [l[0] for l in links] == ["Download log", "JSON"]
+            reply = httpx.get(clean["base"] + links[0][1], timeout=10)
+            assert reply.status_code == 200 and "is not a dataset" in reply.text
+
+            # A log with no summary: "did not finish", the log alone.
+            _wait_row(page, unknown)
+            assert page.inner_text(f"{_row(unknown)} .chip").strip() == "first ingest did not finish"
+            assert page.eval_on_selector_all(f"{_row(unknown)} .source-logs a", "els => els.map((a) => a.textContent)") == [
+                "Download log"]
+            assert "did not finish" in page.inner_text("#admin-sources-where")
+            browser.close()
+    finally:
+        for folder in folders:
+            shutil.rmtree(folder, ignore_errors=True)
+
+
+def test_a_first_ingest_still_running_is_not_reported_as_unfinished(clean):
+    """It has a log and no summary before it has a registry row: the row appears only if the server no longer knows the job."""
+    job_id, table = "d2d2d2d2d2d2d2d2", "first_running_demo"
+    folder = _write_log(table, job_id, "create_new", None)
+    state = {"running": True}
+
+    def job(route):
+        if state["running"]:
+            route.fulfill(status=200, content_type="application/json",
+                          body=json.dumps({"job_id": job_id, "status": "running", "progress": 0.2, "stage_label": "x"}))
+        else:
+            route.fulfill(status=404, content_type="application/json", body=json.dumps({"detail": "No such job."}))
+
+    try:
+        with clean["playwright"].sync_playwright() as p:
+            browser, page = _page(p, clean["base"])
+            page.route(re.compile(rf"/api/upload/{job_id}$"), job)
+            _open_panel(page)
+            page.wait_for_selector("#admin-sources-rows tr[data-table]", timeout=30_000)
+            page.wait_for_timeout(2000)
+            assert page.query_selector(_row(table)) is None
+            state["running"] = False
+            page.wait_for_selector(_row(table), timeout=15_000)
+            assert page.inner_text(f"{_row(table)} .chip").strip() == "first ingest did not finish"
+            browser.close()
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def _w4_payload():
+    """Source files with every new element: a dataset folder (whole and short), the three reference states,
+    a running job with its stage line, and a log on each, as `GET /api/admin/experiments` would send them."""
+    base = json.loads(RECORDING.read_text())
+    first = base["experiments"][0]
+    offer = {"available": True, "reason": None}
+    refused_rebuild = {"available": False, "reason": "Part 3 changed since the ingest. It is served as ingested; "
+                       "Rebuild and Append are blocked until a Re-ingest."}
+
+    def variant(table, state="unchanged", dataset=None, reference=None, job=None, rebuild=offer, file=None):
+        e = copy.deepcopy(first)
+        e["table_name"], e["display_name"] = table, f"W4 {table}"
+        e["status"], e["error"], e["source_changed"] = "ready", None, False
+        file = file or f"{table}.parquet"
+        e["source"] = {"origin": "drop_folder", "file": file, "path": f"/app/ingest/{file}", "state": state,
+                       "basis": "recorded", "settling": False, "recorded": None, "current": None,
+                       "detail": f"The detail of {table}.", "dataset": dataset}
+        e["reference"] = reference
+        e["actions"] = {"reingest": {"available": False, "reason": "Nothing to do."},
+                        "retry": {"available": False, "reason": "Nothing to do."}, "rebuild": rebuild}
+        e["job"] = job
+        return e
+
+    def job(status, **over):
+        return {"job_id": "feedfeedfeedfeed", "mode": "create_new", "status": status, "progress": 0.4, "stage": "archive",
+                "stage_label": "Archiving the Parquet parts", "stage_detail": "referencing part 3 of 16", "stage_index": 4,
+                "stage_count": 11, "stage_elapsed_s": 720.0, "elapsed_s": 6060.0, "error": None, "finished_at": None,
+                "log": {"job_id": "feedfeedfeedfeed", "url": "/api/admin/ingest-logs/feedfeedfeedfeed",
+                        "json_url": "/api/admin/ingest-logs/feedfeedfeedfeed?format=json"}, **over}
+
+    whole = {"parts": 16, "bytes": 101_200_000_000, "present": 16, "incomplete": False}
+    short = {"parts": 16, "bytes": 94_800_000_000, "present": 15, "incomplete": True}
+    experiments = [
+        variant("w4_folder", dataset=whole, file="pion_hits_10x/", job=job("done", progress=1.0, stage_label="Ingestion complete"),
+                reference={"parts": 16, "state": "ok", "detail": "16 parts are read in place from /app/ingest/pion_hits_10x/; "
+                           "the archive keeps no copy."}),
+        variant("w4_short", dataset=short, file="short_10x/"),
+        variant("w4_changed", reference={"parts": 2, "state": "changed", "detail": "Part 2 changed since the ingest. The "
+                "experiment is served as ingested; Rebuild and Append are blocked until a Re-ingest."}, rebuild=refused_rebuild),
+        variant("w4_missing", reference={"parts": 2, "state": "missing", "detail": "Part 1 is missing from /app/ingest. The "
+                "experiment is served as ingested; Rebuild and Append are blocked until a Re-ingest."}, rebuild=refused_rebuild),
+        variant("w4_running", job=job("running", job_id="0b0b0b0b0b0b0b0b",
+                                      log={"job_id": "0b0b0b0b0b0b0b0b", "url": "/api/admin/ingest-logs/0b0b0b0b0b0b0b0b",
+                                           "json_url": "/api/admin/ingest-logs/0b0b0b0b0b0b0b0b?format=json"})),
+    ]
+    # The first row's job is the one the polling test holds running; the rest finish.
+    return {"roots": {**base["roots"], "settle_s": 30}, "experiments": experiments, "states": base["states"],
+            "origins": base["origins"]}
+
+
+def _w4_logs():
+    def entry(job_id, table, status):
+        return {"job_id": job_id, "table_name": table, "mode": "create_new", "status": status,
+                "started_at": "2026-11-29T20:02:00+00:00", "finished_at": "2026-11-29T21:10:00+00:00", "bytes": 100,
+                "url": f"/api/admin/ingest-logs/{job_id}", "json_url": f"/api/admin/ingest-logs/{job_id}?format=json"}
+
+    return {"logs": [entry("feedfeedfeedfeed", "w4_folder", "done"), entry("0b0b0b0b0b0b0b0b", "w4_running", "done"),
+                     entry("0a0a0a0a0a0a0a0a", "w4_gone_first", "failed")],
+            "latest": {"w4_folder": "feedfeedfeedfeed", "w4_running": "0b0b0b0b0b0b0b0b",
+                       "w4_gone_first": "0a0a0a0a0a0a0a0a"}}
+
+
+@pytest.mark.parametrize("scheme", THEMES)
+def test_folders_references_stages_and_logs_render_without_overflow_at_1024(clean, scheme):
+    served, served_logs = _w4_payload(), _w4_logs()
+    with clean["playwright"].sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page(color_scheme=scheme, viewport={"width": 1024, "height": 800})
+        page.route(re.compile(r"/api/admin/experiments(\?.*)?$"),
+                   lambda r: r.fulfill(status=200, content_type="application/json", body=json.dumps(served)))
+        page.route(re.compile(r"/api/admin/ingest-logs(\?.*)?$"),
+                   lambda r: r.fulfill(status=200, content_type="application/json", body=json.dumps(served_logs)))
+        page.goto(f"{clean['base']}/")
+        page.wait_for_function("() => document.getElementById('plot-xy')?.querySelector('canvas')", timeout=30_000)
+        _open_panel(page)
+        page.wait_for_selector(_row("w4_running"), timeout=30_000)
+        page.wait_for_selector(_row("w4_gone_first"), timeout=30_000)
+
+        text = lambda sel: page.inner_text(sel).replace(" ", " ")  # noqa: E731
+        assert text(f"{_row('w4_folder')} .source-file") == "pion_hits_10x/ · 16 parts · 101.2 GB"
+        assert text(f"{_row('w4_short')} .source-file") == "short_10x/ · 16 parts · 94.8 GB"
+        short_chips = page.eval_on_selector_all(
+            f"{_row('w4_short')} .chip", "els => els.map((c) => [c.textContent.trim(), c.dataset.state])")
+        assert short_chips[1] == ["incomplete: 15 of 16 parts present", "changed"], "the state chip stays first"
+        # Reference ok: a quiet note, no chip beyond the state's, the sentence as its title.
+        assert page.eval_on_selector_all(f"{_row('w4_folder')} .chip", "els => els.length") == 1
+        note = page.query_selector(f"{_row('w4_folder')} .source-reference")
+        assert note.inner_text().strip() == "read in place" and "keeps no copy" in note.get_attribute("title")
+        # Changed / missing: a warn / danger chip and the sentence in the row.
+        changed = page.eval_on_selector_all(
+            f"{_row('w4_changed')} .chip", "els => els.map((c) => [c.textContent.trim(), c.dataset.state])")
+        missing = page.eval_on_selector_all(
+            f"{_row('w4_missing')} .chip", "els => els.map((c) => [c.textContent.trim(), c.dataset.state])")
+        assert changed[1] == ["source changed", "changed"] and missing[1] == ["source missing", "failed"]
+        assert "Rebuild and Append are blocked until a Re-ingest" in text(f"{_row('w4_changed')} .source-reference-detail")
+        assert "Part 1 is missing" in text(f"{_row('w4_missing')} .source-reference-detail")
+        # The live line, with the stage's index in its title.
+        job = page.query_selector(f"{_row('w4_running')} .source-job")
+        assert job.inner_text().strip() == ("Archiving the Parquet parts · referencing part 3 of 16 · 12 min in this stage · "
+                                            "1 h 41 min in all")
+        assert job.get_attribute("title") == "Stage 4 of 11"
+        # The log-only row, and the log links of the folder row.
+        assert page.inner_text(f"{_row('w4_gone_first')} .chip").strip() == "first ingest failed"
+        assert page.eval_on_selector_all(
+            f"{_row('w4_folder')} .source-logs a", "els => els.map((a) => a.textContent)") == ["Download log", "JSON"]
+        # No log for the others in the list: muted text with the title, no anchor.
+        assert page.get_attribute(f"{_row('w4_short')} .source-logs span", "title") == (
+            "No ingest log yet: logs are kept from this version on.")
+
+        # Both themes, 1024 px: nothing leaves the panel or the table.
+        geometry = page.evaluate(
+            """() => {
+              const modal = document.querySelector('#admin-modal .modal');
+              const box = modal.getBoundingClientRect();
+              const wide = [...modal.querySelectorAll('*')].filter((el) => {
+                const r = el.getBoundingClientRect();
+                return r.width > 0 && (r.right > box.right + 1 || r.left < box.left - 1);
+              }).map((el) => el.tagName + '.' + el.className);
+              return { scroll: modal.scrollWidth, client: modal.clientWidth, wide,
+                       page: document.documentElement.scrollWidth <= window.innerWidth };
+            }""")
+        assert geometry["scroll"] <= geometry["client"] + 1, geometry
+        assert geometry["wide"] == [], geometry
+        assert geometry["page"] is True
+
+        # The new marks use the existing tokens and read on the modal ground.
+        ground = page.evaluate("() => getComputedStyle(document.querySelector('#admin-modal .modal')).backgroundColor")
+        colours = page.evaluate(
+            """() => {
+              const c = (sel) => getComputedStyle(document.querySelector(sel)).color;
+              const tok = (t) => { const p = document.createElement('span'); p.style.color = `var(${t})`; document.body.append(p);
+                const v = getComputedStyle(p).color; p.remove(); return v; };
+              return { warn: c('#admin-sources-rows tr[data-table="w4_changed"] .source-flag .chip'),
+                       danger: c('#admin-sources-rows tr[data-table="w4_missing"] .source-flag .chip'),
+                       incomplete: c('#admin-sources-rows tr[data-table="w4_short"] .source-flag .chip'),
+                       note: c('#admin-sources-rows tr[data-table="w4_folder"] .source-reference'),
+                       none: c('#admin-sources-rows tr[data-table="w4_short"] .source-logs span'),
+                       tokens: { warn: tok('--warn'), danger: tok('--danger'), muted: tok('--muted') } };
+            }""")
+        assert colours["warn"] == colours["tokens"]["warn"] == colours["incomplete"]
+        assert colours["danger"] == colours["tokens"]["danger"]
+        assert colours["note"] == colours["tokens"]["muted"] == colours["none"]
+        for key in ("warn", "danger", "note", "none"):
+            assert _contrast(colours[key], ground) >= 4.5, key
+        browser.close()
+
+
+@pytest.mark.parametrize("scheme", THEMES)
+def test_rebuild_is_shut_with_the_servers_reason(clean, scheme):
+    """A stale experiment whose Source files row says Rebuild is not available: disabled, the reason as title and as text."""
+    reason = ("Part 3 changed since the ingest. It is served as ingested; Rebuild and Append are blocked until a "
+              "Re-ingest.")
+    with clean["playwright"].sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page(color_scheme=scheme, viewport={"width": 1024, "height": 800})
+
+        def catalogue(route):
+            body = route.fetch().json()
+            for e in body["experiments"]:
+                if e["table_name"] == "experiment_baseline":
+                    e["capabilities"]["derived"] = {"version": 1, "current": 3, "status": "stale", "notice": "Old."}
+            route.fulfill(status=200, content_type="application/json", body=json.dumps(body))
+
+        def sources(route):
+            body = route.fetch().json()
+            for e in body["experiments"]:
+                if e["table_name"] == "experiment_baseline":
+                    e["actions"]["rebuild"] = {"available": False, "reason": reason}
+            route.fulfill(status=200, content_type="application/json", body=json.dumps(body))
+
+        page.route(re.compile(r"/api/experiments(\?.*)?$"), catalogue)
+        page.route(re.compile(r"/api/admin/experiments(\?.*)?$"), sources)
+        page.goto(f"{clean['base']}/")
+        page.wait_for_function("() => document.getElementById('plot-xy')?.querySelector('canvas')", timeout=30_000)
+        _open_panel(page)
+        page.wait_for_function(
+            "() => document.querySelector('#admin-rebuild-rows .rebuild-reason')", timeout=30_000)
+        button = page.query_selector('#admin-rebuild-rows button[data-rebuild="experiment_baseline"]')
+        assert button.is_disabled()
+        assert button.get_attribute("title") == reason
+        assert page.inner_text("#admin-rebuild-rows .rebuild-reason").strip() == reason
+        ground = page.evaluate("() => getComputedStyle(document.querySelector('#admin-modal .modal')).backgroundColor")
+        colour = page.evaluate("() => getComputedStyle(document.querySelector('.rebuild-reason')).color")
+        assert _contrast(colour, ground) >= 4.5
+        browser.close()

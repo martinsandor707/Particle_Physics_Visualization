@@ -20,12 +20,14 @@ import traceback
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from ..db.connection import Database
 from ..db import registry
+from ..db import settings as db_settings
 from ..errors import ApiError, ConflictError
-from . import pipeline, source_state
+from . import pipeline, source_state, telemetry
 from .pipeline import STAGES
 from .recipes import stages as stages_of
 from .stream import StagedFile
@@ -76,8 +78,46 @@ class IngestJob:
     #: Where the source file came from (``source_state.ORIGINS``): what the
     #: registry row's source record says. Not in the payload.
     origin: str | None = None
+    #: What the submitter knew about the source (e.g. ``{"kind": "dataset",
+    #: "parts": 16, "bytes": ...}`` for a folder). Optional and free-form; the
+    #: telemetry log reads it. Not in the payload.
+    source_meta: dict[str, Any] | None = None
+    #: Where the stage is, in the pipeline's words ("part 3 of 16"); None when
+    #: the stage reported nothing finer than itself.
+    stage_detail: str | None = None
+    #: The stage's place in its kind's stage table, from 1, and the table's
+    #: length: "stage 3 of 11". None before the first stage.
+    stage_index: int | None = None
+    stage_count: int | None = None
+    #: When the current stage began, so a poll can say how long it has run.
+    stage_started_at: dt.datetime | None = None
+    #: The job's ``.log`` once ``telemetry.JobTelemetry`` has written it.
+    log_path: Path | None = None
+    #: The open telemetry of a running job: ``_advance`` reports to it.
+    telemetry: Any = field(default=None, repr=False, compare=False)
+    #: When the status first became ``done`` or ``failed``. The job's clocks
+    #: stop there: the optional steps after a commit (warming, the log's
+    #: summary) run before ``finished_at``, and a job whose outcome is settled
+    #: must read the same from one poll to the next.
+    settled_at: dt.datetime | None = field(default=None, repr=False, compare=False)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if (name == "status" and value in (JOB_DONE, JOB_FAILED)
+                and getattr(self, "settled_at", None) is None):
+            object.__setattr__(self, "settled_at", dt.datetime.now(dt.timezone.utc))
+        object.__setattr__(self, name, value)
+
+    def __post_init__(self) -> None:
+        # The generated __init__ assigns ``settled_at`` after ``status``, so a
+        # job built already settled is stamped here.
+        if self.settled_at is None and self.status in (JOB_DONE, JOB_FAILED):
+            self.settled_at = self.finished_at or dt.datetime.now(dt.timezone.utc)
 
     def as_dict(self) -> dict[str, Any]:
+        # The clocks run while the job is queued or running and stop when its
+        # outcome is settled, not at ``finished_at``, which comes later.
+        until = (self.settled_at or self.finished_at
+                 or dt.datetime.now(dt.timezone.utc))
         return {
             "job_id": self.job_id,
             "table_name": self.table_name,
@@ -97,6 +137,16 @@ class IngestJob:
             "result": self.result,
             "kind": self.kind,
             "schema": self.schema,
+            "stage_detail": self.stage_detail,
+            "stage_index": self.stage_index,
+            "stage_count": self.stage_count,
+            "stage_started_at": (self.stage_started_at.isoformat()
+                                 if self.stage_started_at else None),
+            "stage_elapsed_s": (round(max(0.0, (until - self.stage_started_at).total_seconds()), 1)
+                                if self.stage_started_at else None),
+            "elapsed_s": (round(max(0.0, (until - self.started_at).total_seconds()), 1)
+                          if self.started_at else None),
+            "log": telemetry.log_urls(self.job_id) if self.log_path is not None else None,
         }
 
 
@@ -158,6 +208,7 @@ class JobStore:
         kind: str | None = None,
         schema: str | None = None,
         origin: str | None = None,
+        source_meta: dict[str, Any] | None = None,
     ) -> IngestJob:
         job = IngestJob(
             job_id=uuid.uuid4().hex[:16],
@@ -169,6 +220,7 @@ class JobStore:
             kind=kind,
             schema=schema,
             origin=origin,
+            source_meta=source_meta,
         )
         with self._lock:
             self._jobs[job.job_id] = job
@@ -188,6 +240,7 @@ class JobStore:
         kind: str | None = None,
         schema: str | None = None,
         expected_job_id: Any = pipeline.UNCHECKED,
+        source_meta: dict[str, Any] | None = None,
     ) -> IngestJob:
         """Re-ingest ``table_name`` from its source file on the ingest worker.
 
@@ -215,6 +268,7 @@ class JobStore:
             kind=kind,
             schema=schema,
             origin=provenance.get("origin"),
+            source_meta=source_meta,
         )
         with self._lock:
             if any(j.table_name == table_name and j.status in (JOB_QUEUED, JOB_RUNNING)
@@ -241,19 +295,60 @@ class JobStore:
         self._executor.submit(self._run_rebuild, job)
         return job
 
-    def _advance(self, job: IngestJob, stage_key: str, kind: str | None = None) -> None:
+    @staticmethod
+    def _advance(job: IngestJob, stage_key: str, kind: str | None = None,
+                 detail: str | None = None, fraction: float | None = None) -> None:
+        """Move the job to ``stage_key``, or say where it is inside the stage it is in.
+
+        A call naming the stage the job is already in is not a transition: it
+        updates ``stage_detail`` (when given) and, with ``fraction`` (0-1 within
+        the stage), moves ``progress`` inside the stage's weight. A transition
+        resets the detail and the stage clock. ``progress`` never goes back,
+        because a poller draws it as a bar: a kind recognised late (``validate``
+        runs before the schema is known) may move the stage table under it.
+        """
         if kind:
             job.kind = kind
+        table = stages_of(job.kind, rebuild=job.mode == MODE_REBUILD)
+        transition = stage_key != job.stage
         completed = 0.0
-        for key, label, weight in stages_of(job.kind, rebuild=job.mode == MODE_REBUILD):
+        label = stage_key
+        for index, (key, key_label, weight) in enumerate(table, start=1):
             if key == stage_key:
-                job.stage = key
+                label = key_label
                 job.stage_label = label
-                job.progress = completed
-                log.info("[%s] %s", job.table_name, label)
-                return
+                job.stage_index, job.stage_count = index, len(table)
+                within = 0.0 if transition else max(0.0, job.progress - completed)
+                if fraction is not None:
+                    within = weight * min(1.0, max(0.0, float(fraction)))
+                job.progress = max(job.progress, completed + min(within, weight))
+                break
             completed += weight
+        else:
+            job.stage_index, job.stage_count = None, len(table)
         job.stage = stage_key
+        tele = job.telemetry
+        if transition:
+            job.stage_detail = detail
+            job.stage_started_at = dt.datetime.now(dt.timezone.utc)
+            # The telemetry writes its own, fuller line for the transition.
+            log.info("[%s] %s", job.table_name, label,
+                     extra={telemetry.SKIP_RECORD_ATTR: True})
+            if tele is not None:
+                tele.stage(stage_key, label, detail)
+        elif detail is not None and detail != job.stage_detail:
+            job.stage_detail = detail
+            log.info("[%s] %s: %s", job.table_name, label, detail,
+                     extra={telemetry.SKIP_RECORD_ATTR: True})
+            if tele is not None:
+                tele.detail(detail)
+
+    def _apply_temp_cap(self, con, tele: telemetry.JobTelemetry) -> None:
+        """Set the spill cap from the free space now: it changes between jobs as data come and go."""
+        try:
+            tele.temp_cap(db_settings.apply_temp_cap(con, self._db.settings))
+        except Exception:  # noqa: BLE001 - the session cap set at boot still holds
+            log.exception("Could not refresh the DuckDB spill cap; the previous cap holds")
 
     def _run(
         self,
@@ -265,21 +360,32 @@ class JobStore:
     ) -> None:
         job.status = JOB_RUNNING
         job.started_at = dt.datetime.now(dt.timezone.utc)
-        name = job.table_name
+        # The log is closed before ``_finish`` stamps ``finished_at``, so a job
+        # whose ``finished_at`` is set has its log and summary complete on disk.
+        try:
+            with telemetry.JobTelemetry(job, self._db.settings, source_path=staged.path) as tele:
+                self._run_logged(job, tele, staged, display_name, event_offset, delete_source)
+        finally:
+            self._finish(job)
 
+    def _run_logged(self, job: IngestJob, tele: telemetry.JobTelemetry, staged: StagedFile,
+                    display_name: str, event_offset: int, delete_source: bool) -> None:
+        name = job.table_name
         try:
             with self._db.write_lock() as con:
+                self._apply_temp_cap(con, tele)
                 result = pipeline.run_ingest(
                     con, self._db.settings, name, staged.path,
                     source_name=staged.original_name,
                     mode=job.mode,
                     event_offset=event_offset,
                     display_name=display_name,
-                    # An upload was already checked against the 3x headroom
-                    # before it was staged; ingest-local checks in its route.
-                    check_space=False,
+                    # The routes checked the space when they queued the job;
+                    # run_ingest checks again here, before its first write, since
+                    # the job may have waited behind a long ingest.
                     created_at=job.started_at.replace(tzinfo=None),
-                    progress=lambda stage, kind: self._advance(job, stage, kind),
+                    progress=lambda stage, kind, detail=None, fraction=None: self._advance(
+                        job, stage, kind, detail, fraction),
                     force_reingest=job.force_reingest,
                     provenance=self._provenance(job, staged),
                 )
@@ -287,14 +393,15 @@ class JobStore:
             self._complete(job, name, result)
 
         except ApiError as exc:
+            tele.record_error(exc)
             self._fail(job, name, exc.detail)
             self._invalidate(name)
         except Exception as exc:  # noqa: BLE001 - the worker must never die silently
+            tele.record_error(exc)
             log.error("Ingest of %r failed: %s\n%s", name, exc, traceback.format_exc())
             self._fail(job, name, str(exc))
             self._invalidate(name)
         finally:
-            self._finish(job)
             # Reclaim the staging space immediately: on the production file this
             # is 24 GB that nothing needs once the archive and derived tables exist.
             if delete_source:
@@ -316,14 +423,18 @@ class JobStore:
         job.stage_label = "Ingestion complete" if result.ok else "Verification failed"
         if result.ok:
             job.kind = result.record.kind
-            self._after_commit(name, result.record)
+            self._after_commit(name, result.record, job)
 
-    def _after_commit(self, name: str, record) -> None:
+    def _after_commit(self, name: str, record, job: IngestJob | None = None) -> None:
         """The optional steps after a data change that is already committed.
 
         The data are served whether or not these succeed, so a failure is logged
-        and the job stays what it is: ``done``, not ``failed``.
+        and the job stays what it is: ``done``, not ``failed``. In the job's log
+        they are a stage of their own, so their time is not charged to the commit.
         """
+        tele = job.telemetry if job is not None else None
+        if tele is not None:
+            tele.stage(*telemetry.AFTER_COMMIT_STAGE)
         try:
             # The co-registered frames' full-range scans are the queries
             # that take seconds; pay them now, off the request path.
@@ -374,16 +485,28 @@ class JobStore:
         """
         job.status = JOB_RUNNING
         job.started_at = dt.datetime.now(dt.timezone.utc)
+        try:
+            with telemetry.JobTelemetry(job, self._db.settings, source_path=staged.path) as tele:
+                self._run_reingest_logged(job, tele, staged, display_name, event_offset,
+                                          provenance, expected_job_id)
+        finally:
+            self._finish(job)
+
+    def _run_reingest_logged(self, job: IngestJob, tele: telemetry.JobTelemetry,
+                             staged: StagedFile, display_name: str, event_offset: int,
+                             provenance: dict[str, Any], expected_job_id: Any) -> None:
         name = job.table_name
         reingest = job.mode == MODE_REINGEST
         try:
             with self._db.write_lock() as con:
+                self._apply_temp_cap(con, tele)
                 if reingest:
                     result = pipeline.reingest_atomic(
                         con, self._db.settings, name, staged.path,
                         source_name=staged.original_name, provenance=provenance,
                         job_id=job.job_id, expected_job_id=expected_job_id,
-                        progress=lambda stage, kind: self._advance(job, stage, kind),
+                        progress=lambda stage, kind, detail=None, fraction=None: self._advance(
+                            job, stage, kind, detail, fraction),
                     )
                 else:
                     pipeline.ensure_unchanged_since(
@@ -395,9 +518,9 @@ class JobStore:
                         mode="create_new",
                         event_offset=event_offset,
                         display_name=display_name,
-                        check_space=False,
                         created_at=job.started_at.replace(tzinfo=None),
-                        progress=lambda stage, kind: self._advance(job, stage, kind),
+                        progress=lambda stage, kind, detail=None, fraction=None: self._advance(
+                            job, stage, kind, detail, fraction),
                         force_reingest=True,
                         provenance={**provenance, "job_id": job.job_id},
                     )
@@ -405,17 +528,18 @@ class JobStore:
             if reingest:
                 job.stage_label = "Re-ingest complete" if result.ok else "Re-ingest rolled back"
         except pipeline.ReingestCommittedError as exc:
+            tele.record_error(exc)
             # The database changed: the job failed, but the caches are stale all the same.
             job.status, job.error = JOB_FAILED, exc.detail
             job.stage_label = "Re-ingest committed; manifest pending"
             self._invalidate(name)
         except ApiError as exc:
+            tele.record_error(exc)
             self._fail_reingest(job, name, exc.detail, reingest)
         except Exception as exc:  # noqa: BLE001 - the worker must never die silently
+            tele.record_error(exc)
             log.error("%s of %r failed: %s\n%s", job.mode, name, exc, traceback.format_exc())
             self._fail_reingest(job, name, str(exc), reingest)
-        finally:
-            self._finish(job)
 
     def _fail_reingest(self, job: IngestJob, name: str, message: str, reingest: bool) -> None:
         """A failed re-ingest left the experiment as it was; a failed retry fails it again."""
@@ -430,12 +554,30 @@ class JobStore:
     def _run_rebuild(self, job: IngestJob) -> None:
         job.status = JOB_RUNNING
         job.started_at = dt.datetime.now(dt.timezone.utc)
+        from ..db import archive as archive_mod
+
+        if job.source_meta is None:
+            # A rebuild reads the experiment's own archive, not a source file.
+            job.source_meta = {"kind": "archive"}
+        try:
+            source = archive_mod.archive_path(self._db.settings, job.table_name)
+        except Exception:  # noqa: BLE001 - the log then names no source path
+            source = None
+        try:
+            with telemetry.JobTelemetry(job, self._db.settings, source_path=source) as tele:
+                self._run_rebuild_logged(job, tele)
+        finally:
+            self._finish(job)
+
+    def _run_rebuild_logged(self, job: IngestJob, tele: telemetry.JobTelemetry) -> None:
         name = job.table_name
         try:
             with self._db.write_lock() as con:
+                self._apply_temp_cap(con, tele)
                 result = pipeline.rebuild_atomic(
                     con, self._db.settings, name,
-                    progress=lambda stage, kind: self._advance(job, stage, kind),
+                    progress=lambda stage, kind, detail=None, fraction=None: self._advance(
+                        job, stage, kind, detail, fraction),
                 )
             from ..query import cache as cache_mod
 
@@ -449,14 +591,14 @@ class JobStore:
             job.progress = 1.0
             job.stage_label = "Rebuild complete" if result.ok else "Rebuild rolled back"
             if result.ok:
-                self._after_commit(name, result.record)
+                self._after_commit(name, result.record, job)
         except ApiError as exc:
+            tele.record_error(exc)
             job.status, job.error, job.stage_label = JOB_FAILED, exc.detail, "Rebuild failed"
         except Exception as exc:  # noqa: BLE001 - the worker must never die silently
+            tele.record_error(exc)
             log.error("Rebuild of %r failed: %s\n%s", name, exc, traceback.format_exc())
             job.status, job.error, job.stage_label = JOB_FAILED, str(exc), "Rebuild failed"
-        finally:
-            self._finish(job)
 
     @staticmethod
     def _queue_model_analysis(name: str) -> None:

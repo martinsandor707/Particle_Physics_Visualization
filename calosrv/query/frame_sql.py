@@ -19,7 +19,8 @@ than one cell footprint apart; the ingest report and every canonical response
 carry the figure, so the choice is a stated, measured one.
 
 The per-shower frames use the file's own P0 (``p0a*``, ``p0b*`` in the event
-table, recovered at ingest as ``x - x_trans`` and verified rigid) and the
+table, recovered at ingest as ``x - x_trans`` and verified rigid; rebuilt at
+ingest for v2, which carries no ``x_trans``) and the
 shower's own ``(theta, phi)``; their rotation entries are written exactly as
 the local scan always wrote them, so the rotated sub-deposits are unchanged
 bit for bit.
@@ -34,7 +35,8 @@ ANCHOR_BACKPROJECTED = "backprojected"
 ANCHOR_P0 = "p0"
 ANCHORS: tuple[str, ...] = (ANCHOR_BACKPROJECTED, ANCHOR_P0)
 
-#: Coordinate sources of a per-shower scan: the file's own columns, or the
+#: Coordinate sources of a per-shower scan: the file's own columns (rebuilt at
+#: ingest for v2, which carries none), or the
 #: motion applied to the laboratory lattice inside the scan.
 SOURCE_FILE = "file"
 SOURCE_COMPUTED = "computed"

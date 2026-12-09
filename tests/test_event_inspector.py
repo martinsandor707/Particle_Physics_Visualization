@@ -21,6 +21,7 @@ from calosrv.grid import footprint as footprint_mod
 from calosrv.grid import frame as frame_mod
 from calosrv.query import canonical, density, event_inspector, filters, frame_sql, particle
 from calosrv.stats import shape
+from calosrv.text import typographic
 
 
 @pytest.fixture(scope="module")
@@ -586,3 +587,71 @@ def test_the_route_reads_the_window_rule_and_refuses_another(client):
     for fmt in ("raster", "voxels"):
         bad = client.get("/api/event", params={"event_number": event, "format": fmt, "window": "widest"})
         assert bad.status_code == 422 and bad.json()["field"] == "window", bad.text[:300]
+
+
+# ------------------------------------------- the coordinates note, v1 and v2 --
+
+
+V1_COORDINATES_NOTE = (
+    "Coordinates: the file's own x/y_trans and x/y/z_local; the motions (P₀ subtracted, then R(θ, φ) applied) "
+    "were also applied to every cell here, and the two differ by at most {residual:.3g} mm (within the 0.01 mm "
+    "tolerance).")
+V2_COORDINATES_NOTE = (
+    "Coordinates: calosrv's rebuild at ingest of x/y_trans and x/y/z_local from x, y, z, P₀ and (θ, φ) (the file "
+    "carries none); the motions (P₀ subtracted, then R(θ, φ) applied) were also applied to every cell here, and "
+    "the two differ by at most {residual:.3g} mm (within the 0.01 mm tolerance).")
+
+
+@pytest.fixture(scope="module")
+def v2_experiment(ingested, tmp_path_factory):
+    """The two-part v2 dummy folder ingested as an experiment of its own, dropped afterwards."""
+    from test_dataset_folder import V2, copy_fixture
+
+    from calosrv.db import registry
+    from calosrv.db.bootstrap import drop_experiment
+    from calosrv.ingest import pipeline
+
+    name = "v2_notes"
+    folder = copy_fixture(tmp_path_factory.mktemp("v2notes") / name, V2)
+    database, settings = ingested["database"], ingested["settings"]
+    with database.write_lock() as con:
+        outcome = pipeline.run_ingest(con, settings, name, folder, build_sample=False)
+    assert outcome.ok, outcome.warnings
+    with database.read_cursor() as con:
+        record = registry.require_ready(con, name)
+        spec = filters.build(record)
+        footprint = canonical.cell_footprint(con, record)
+        events = [r[0] for r in con.execute(
+            f"SELECT event_number FROM {quote(naming.event_table(name))} "
+            "WHERE d IS NOT NULL ORDER BY event_number").fetchall()]
+        assert events, "the v2 dummy must hold an event with a defined D"
+        body = event_inspector.inspect(con, record, spec, events[0], "a", frame_sql.SOURCE_FILE, footprint)
+    yield {"record": record, "body": body, "con_args": (spec, footprint, events[0])}
+    with database.write_lock() as con:
+        drop_experiment(con, name, settings)
+
+
+def test_a_v2_experiment_says_calosrv_rebuilt_the_per_shower_coordinates(v2_experiment):
+    record, block = v2_experiment["record"], v2_experiment["body"]["coordinates"]
+    assert record.schema is not None and record.schema.frames_rebuilt
+    assert block["source"] == "file"
+    assert block["note"] == typographic(V2_COORDINATES_NOTE.format(residual=block["residual_max_mm"]))
+    assert "the file's own" not in block["note"]
+
+
+def test_a_v1_experiment_keeps_the_files_own_wording_byte_for_byte(inspected):
+    assert not inspected["record"].schema.frames_rebuilt
+    for body in inspected["bodies"].values():
+        block = body["coordinates"]
+        assert block["note"] == typographic(V1_COORDINATES_NOTE.format(residual=block["residual_max_mm"]))
+
+
+def test_the_computed_source_wording_does_not_depend_on_the_schema(ingested, v2_experiment):
+    from calosrv.db import registry
+
+    spec, footprint, event = v2_experiment["con_args"]
+    with ingested["database"].read_cursor() as con:
+        body = event_inspector.inspect(con, registry.require_ready(con, v2_experiment["record"].table_name),
+                                       spec, event, "a", frame_sql.SOURCE_COMPUTED, footprint)
+    assert body["coordinates"]["note"].startswith(
+        "Coordinates: recomputed from the laboratory lattice by the stated SE(3) motions; ")

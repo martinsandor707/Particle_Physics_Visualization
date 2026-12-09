@@ -159,3 +159,107 @@ def test_an_upload_survives_closing_and_reopening_the_panel(live_server, tmp_pat
         )
         assert not page.is_disabled("#upload-clear")
         browser.close()
+
+
+# ------------------------------------------- Dataset folders and the live stage line (W4-ADMIN-UI)
+
+DATASET = "/app/ingest/pion_hits_10x"
+STAGE_JOB_ID = "ab12ab12ab12ab12"
+
+
+def _served_files():
+    return {"root": "/app/ingest", "enabled": True, "files": [
+        {"path": "/app/ingest/small.parquet", "relative": "small.parquet", "size_bytes": 2_911_002_110, "modified": 3.0,
+         "format": "parquet"},
+        {"path": DATASET, "relative": "pion_hits_10x/", "size_bytes": 101_200_000_000, "modified": 2.0,
+         "format": "dataset", "parts": 16},
+        {"path": "/app/ingest/short_10x", "relative": "short_10x/", "size_bytes": 0, "modified": 1.0,
+         "format": "dataset", "parts": 16, "problem": "The dataset folder is incomplete: 15 of 16 parts present."},
+    ]}
+
+
+def _mocked_page(p, base, job_bodies):
+    """The panel open with a server file list holding a dataset folder, and a job that stays in a stage.
+
+    `job_bodies` is a list the job route reads from; the form's `POST /api/ingest-local` is answered with
+    the job and its fields are kept in the returned `sent` list.
+    """
+    import json
+    import re
+
+    browser = p.chromium.launch()
+    page = browser.new_page(color_scheme="dark", viewport={"width": 1600, "height": 900})
+    sent = []
+    page.route(re.compile(r"/api/local-files$"), lambda r: r.fulfill(
+        status=200, content_type="application/json", body=json.dumps(_served_files())))
+
+    def ingest(route):
+        sent.append(route.request.post_data)
+        route.fulfill(status=202, content_type="application/json", body=json.dumps(
+            {"job": {"job_id": STAGE_JOB_ID, "status": "queued"}, "poll": f"/api/upload/{STAGE_JOB_ID}"}))
+
+    page.route(re.compile(r"/api/ingest-local$"), ingest)
+    page.route(re.compile(rf"/api/upload/{STAGE_JOB_ID}$"), lambda r: r.fulfill(
+        status=200, content_type="application/json", body=json.dumps(job_bodies[-1])))
+    page.goto(f"{base}/")
+    page.wait_for_function("() => document.getElementById('plot-xy')?.querySelector('canvas')", timeout=30_000)
+    page.click("#open-admin")
+    page.wait_for_function("() => document.getElementById('upload-server-file').options.length > 1")
+    return browser, page, sent
+
+
+def _job(**over):
+    return {"job_id": STAGE_JOB_ID, "table_name": "pion_10x", "mode": "create_new", "status": "running", "progress": 0.3,
+            "stage": "archive", "stage_label": "Archiving the Parquet parts", "stage_detail": "referencing part 3 of 16",
+            "stage_index": 4, "stage_count": 11, "stage_elapsed_s": 720.0, "elapsed_s": 6060.0, "error": None,
+            "warnings": [], "result": {}, **over}
+
+
+def test_a_dataset_folder_is_one_entry_ingested_by_its_path_and_its_stage_is_shown(live_server):
+    bodies = [_job()]
+    with live_server["playwright"].sync_playwright() as p:
+        browser, page, sent = _mocked_page(p, live_server["base"], bodies)
+        labels = page.eval_on_selector_all(
+            "#upload-server-file option", "els => els.map((o) => [o.value, o.textContent.trim(), o.disabled])")
+        assert labels == [
+            ["/app/ingest/small.parquet", "small.parquet — 2.9 GB", False],
+            [DATASET, "pion_hits_10x/ · 16 parts · 101.2 GB", False],
+            ["/app/ingest/short_10x", "short_10x/ — The dataset folder is incomplete: 15 of 16 parts present.", True],
+        ]
+        # An incomplete folder is listed with the server's sentence and never offered.
+        page.check('input[name="upload-source"][value="server"]')
+        page.select_option("#upload-server-file", DATASET)
+        page.fill("#upload-table", "pion_10x")
+        page.click("#upload-submit")
+        page.wait_for_function(
+            "() => document.getElementById('upload-status').textContent.includes('referencing part 3 of 16')",
+            timeout=15_000)
+        assert page.inner_text("#upload-status") == (
+            "Archiving the Parquet parts · referencing part 3 of 16 · 12 min in this stage · 1 h 41 min in all")
+        from urllib.parse import parse_qs
+
+        assert len(sent) == 1, sent
+        form = parse_qs(sent[0])
+        assert form["path"] == [DATASET] and form["table_name"] == ["pion_10x"] and form["event_offset"] == ["0"], form
+
+        # The stage moves on: the line follows it, with the clocks.
+        bodies.append(_job(stage_label="Deriving events", stage_detail=None, stage_index=7, stage_elapsed_s=45.0,
+                           elapsed_s=7200.0))
+        page.wait_for_function(
+            "() => document.getElementById('upload-status').textContent === 'Deriving events · 45 s in this stage · 2 h in all'",
+            timeout=15_000)
+        browser.close()
+
+
+def test_a_dataset_folder_refuses_an_event_offset_before_anything_is_sent(live_server):
+    with live_server["playwright"].sync_playwright() as p:
+        browser, page, sent = _mocked_page(p, live_server["base"], [_job()])
+        page.check('input[name="upload-source"][value="server"]')
+        page.select_option("#upload-server-file", DATASET)
+        page.fill("#upload-table", "experiment_baseline")
+        page.check('input[name="upload-mode"][value="append"]')
+        page.fill("#upload-offset", "5")
+        page.click("#upload-submit")
+        assert "event offset to 0" in page.inner_text("#upload-warning")
+        assert sent == []
+        browser.close()

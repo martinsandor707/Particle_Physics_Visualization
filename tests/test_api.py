@@ -273,11 +273,12 @@ def test_upload_info_warns_about_large_files(client):
 def test_upload_info_lists_every_accepted_schema(client):
     body = client.get("/api/upload-info").json()
     assert [s["name"] for s in body["schemas"]] == [
-        "hits_all_models", "standalone_hits", "standalone_events"]
-    assert [s["n_columns"] for s in body["schemas"]] == [99, 21, 59]
+        "hits_all_models", "hits_all_models", "standalone_hits", "standalone_events"]
+    assert [(s["version"], s["n_columns"]) for s in body["schemas"]] == [(1, 99), (2, 69), (3, 21), (3, 59)]
     assert [s["kind"] for s in body["schemas"]] == [
-        "two_shower_hits", "single_shower_hits", "single_shower_events"]
-    assert body["accepted"].startswith("Accepted inputs: hits_all_models (99 columns)")
+        "two_shower_hits", "two_shower_hits", "single_shower_hits", "single_shower_events"]
+    assert body["accepted"].startswith("Accepted inputs: hits_all_models (99 columns), "
+                                       "hits_all_models v2 (69 columns)")
 
 
 def test_admin_rebuild_runs_as_a_job_and_keeps_the_experiment_ready(client):

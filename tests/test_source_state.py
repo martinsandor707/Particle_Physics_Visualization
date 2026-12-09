@@ -13,6 +13,7 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import os
+import shutil
 import time
 from pathlib import Path
 
@@ -23,7 +24,10 @@ from calosrv.config import load_settings
 from calosrv.db import archive, registry
 from calosrv.ingest import source_state as ss
 
+from calosrv.ingest import dataset_folder
+
 from conftest import SEED_CSV, SEED_FILE, rewrite_parquet, settled
+from test_dataset_folder import V2, copy_fixture, edit_manifest, repack, settle_folder
 
 NOW = 1_800_000_000.0  # a fixed "now", so ages are exact
 
@@ -563,6 +567,165 @@ def test_retry_says_why_not(folders, tmp_path):
         == "A job for this experiment is queued or running."
 
 
+# ------------------------------------------------------------ dataset folders --
+
+
+def _folder_info(settings, folder: Path, origin: str = "drop_folder") -> dict:
+    return ss.make_info(ss.origin_spec(settings, origin, folder, f"{folder.name}/"), folder, "jf")
+
+
+def test_a_folder_is_recorded_by_its_o1_fingerprint(folders):
+    settings, drop, _ = folders
+    folder = copy_fixture(drop / "fold")
+    info = _folder_info(settings, folder)
+    assert set(info) == {"origin", "name", "relpath", "path", "bytes", "mtime_ns", "digest",
+                         "recorded_at", "job_id"}
+    assert (info["name"], info["relpath"], info["path"]) == ("fold/", "fold", str(folder))
+    assert {k: info[k] for k in ("bytes", "mtime_ns", "digest")} == dataset_folder.fingerprint(folder)
+    source = _state(settings, _record("fold", info))
+    assert (source.state, source.basis, source.detail) == ("unchanged", "recorded", "")
+    assert source.file == "fold/" and source.resolved == folder.resolve()
+    assert source.as_dict()["dataset"] == {"parts": 2, "bytes": info["bytes"], "present": 2,
+                                           "incomplete": False}
+    assert source.current == source.recorded
+
+
+def test_a_file_has_no_dataset_block(folders):
+    settings, drop, _ = folders
+    info = _info(settings, "drop_folder", _file(drop, "plain.parquet"))
+    assert _state(settings, _record("plain", info)).as_dict()["dataset"] is None
+
+
+def test_a_re_packaged_folder_is_changed_and_a_touched_one_is_touched(folders, tmp_path):
+    settings, drop, _ = folders
+    folder = copy_fixture(drop / "fold")
+    record = _record("fold", _folder_info(settings, folder))
+    settled(folder / "part-00001.parquet", 600)
+    touched = _state(settings, record)
+    assert touched.state == "touched"
+    assert touched.detail.endswith("the manifest and the parts' sizes are unchanged.")
+
+    # The packer run again: new parts, a new manifest, an extra stale part left behind.
+    shutil.rmtree(folder)
+    repack(V2, folder)
+    (folder / "part-00002.parquet").write_bytes(b"stale")
+    changed = _state(settings, record)
+    assert changed.state == "changed" and changed.resolved == folder.resolve()
+    assert changed.detail.startswith("Re-packaged: 2 parts, ")
+
+    # Same total size, another manifest: still a change.
+    same = copy_fixture(drop / "same")
+    record = _record("same", _folder_info(settings, same))
+    edit_manifest(same, lambda m: m.update(created="2027-01-01T00:00:00+00:00"))
+    settle_folder(same)
+    assert _state(settings, record).state == "changed"
+    assert _state(settings, record).detail.startswith("Re-packaged: the manifest or a listed part")
+
+
+def test_an_incomplete_folder_is_missing_and_never_offered(folders):
+    settings, drop, _ = folders
+    folder = copy_fixture(drop / "fold")
+    info = _folder_info(settings, folder)
+    (folder / "part-00001.parquet").unlink()
+    record = _record("fold", info)
+    source = _state(settings, record)
+    assert source.state == "missing" and source.resolved is None
+    assert source.detail == "The dataset folder fold/ is incomplete: 1 of 2 parts present."
+    assert source.as_dict()["dataset"] == {"parts": 2, "bytes": info["bytes"], "present": 1,
+                                           "incomplete": True}
+    assert _actions(settings, record, source, parts=2)["reingest"] == {
+        "available": False, "reason": source.detail}
+    failed = _record("fold", info, status="failed")
+    assert _actions(settings, failed, source, parts=2)["retry"]["reason"] == (
+        f"{source.detail} It can be retried once every listed part is present.")
+    (folder / "_manifest.json").write_text("{ broken", encoding="utf-8")
+    broken = _state(settings, record)
+    assert broken.state == "missing" and "is not valid JSON" in broken.detail
+
+
+def test_a_folders_parts_are_one_source_never_an_append(folders, tmp_path):
+    settings, drop, _ = folders
+    folder = copy_fixture(drop / "fold")
+    record = _record("fold", _folder_info(settings, folder))
+    shutil.rmtree(folder)
+    repack(V2, folder)
+    source = _state(settings, record)
+    assert _actions(settings, record, source, parts=2)["reingest"] == {"available": True,
+                                                                         "reason": None}
+    assert ss.reingest_reason(record, source, settings, parts=2, job_active=False,
+                              sources=1) is None
+    # A folder whose experiment later had a file appended: two sources.
+    assert ss.reingest_reason(record, source, settings, parts=3, job_active=False, sources=2) == (
+        "It was assembled from 2 files by append; replace it from Upload dataset instead.")
+
+
+# --------------------------------------------------- a file replaced by a folder --
+
+
+def _replaced_by_folder(folders, *, keep_file: bool = True, name: str = "r"):
+    settings, drop, _ = folders
+    path = _file(drop, f"{name}.parquet")
+    record = _record(name, _info(settings, "drop_folder", path))
+    copy_fixture(drop / name)
+    if not keep_file:
+        path.unlink()
+    return settings, drop, record
+
+
+@pytest.mark.parametrize("keep_file", [True, False])
+def test_a_complete_settled_folder_of_the_files_stem_replaces_it(folders, keep_file):
+    settings, drop, record = _replaced_by_folder(folders, keep_file=keep_file)
+    source = _state(settings, record)
+    total = dataset_folder.read(drop / "r").total_bytes
+    assert (source.state, source.origin, source.basis) == ("changed", "drop_folder", "recorded")
+    assert source.file == "r/" and source.relpath == "r"
+    assert source.resolved == (drop / "r").resolve() and source.path == str(drop / "r")
+    assert source.detail == (f"Replaced by the dataset folder r/ (2 parts, "
+                             f"{dataset_folder.size_text(total)}, hits_all_models v2).")
+    assert source.recorded["bytes"] == 1000 and source.current["bytes"] == total
+    assert source.as_dict()["dataset"]["incomplete"] is False
+    assert _actions(settings, record, source)["reingest"] == {"available": True, "reason": None}
+
+
+def test_an_incomplete_unsettled_or_unreadable_folder_changes_nothing(folders):
+    settings, drop, record = _replaced_by_folder(folders)
+    (drop / "r" / "part-00001.parquet").unlink()
+    assert _state(settings, record).state == "unchanged", "incomplete: the file stays the source"
+    shutil.rmtree(drop / "r")
+    copy_fixture(drop / "r", age_s=5)
+    source = _state(settings, record)
+    assert (source.state, source.file) == ("unchanged", "r.parquet"), "still settling"
+    settle_folder(drop / "r")
+    edit_manifest(drop / "r", lambda m: m.update(schema="nothing_known"))
+    settle_folder(drop / "r")
+    assert _state(settings, record).state == "unchanged", "an unreadable manifest"
+
+
+def test_only_a_folder_deriving_the_experiments_name_and_in_the_drop_folder_replaces_it(
+        folders):
+    settings, drop, local = folders
+    # Another experiment's name: the folder r/ derives "r", the row is "other".
+    path = _file(drop, "r.parquet")
+    copy_fixture(drop / "r")
+    other = _record("other", _info(settings, "drop_folder", path))
+    assert _state(settings, other).state == "unchanged"
+    # The local folder is never searched for a replacement.
+    local_file = _file(local, "l.parquet")
+    copy_fixture(local / "l")
+    row = _record("l", _info(settings, "local", local_file))
+    assert _state(settings, row).file == "l.parquet"
+
+
+def test_a_legacy_row_is_replaced_by_a_folder_of_its_files_stem(folders):
+    settings, drop, _ = folders
+    _file(drop, "legacy_run.parquet", b"z" * 4000)
+    copy_fixture(drop / "legacy_run")
+    manifest = _manifest(_part("legacy_run.parquet", 4000))
+    source = _state(settings, _record("legacy_run", None), manifest=manifest)
+    assert (source.state, source.basis, source.file) == ("changed", "legacy", "legacy_run/")
+    assert source.recorded == {"bytes": 4000, "modified": None}
+
+
 def test_every_state_and_origin_the_contract_lists_is_the_one_the_module_names():
     contract = contract_check.load("admin_experiments")["$defs"]
     assert contract["state"]["enum"] == list(ss.STATES)
@@ -618,6 +781,47 @@ def test_the_ingest_local_route_records_its_source(source_client):
     assert info["origin"] == "local" and info["relpath"] == "local_run.parquet"
     assert info["path"] == str((local / "local_run.parquet").resolve())
     assert info["job_id"] == job["job_id"]
+
+
+def test_a_dataset_folder_is_listed_once_and_ingested_by_path(source_client):
+    client, local = source_client["client"], source_client["local"]
+    folder = copy_fixture(local / "local_fold")
+    listing = client.get("/api/local-files").json()["files"]
+    entries = [f for f in listing if f["relative"].startswith("local_fold")]
+    total = dataset_folder.read(folder).total_bytes
+    assert len(entries) == 1, "the folder's parts are not listed on their own"
+    entry = entries[0]
+    assert {k: entry[k] for k in ("path", "relative", "size_bytes", "format", "parts")} == {
+        "path": str(folder), "relative": "local_fold/", "size_bytes": total,
+        "format": "dataset", "parts": 2}
+
+    assert client.post("/api/ingest-local", data={
+        "path": "local_fold", "table_name": "local_fold", "event_offset": "5"}).status_code == 422
+    reply = client.post("/api/ingest-local", data={
+        "path": "local_fold", "table_name": "local_fold", "mode": "create_new"})
+    assert reply.status_code == 202, reply.text
+    assert reply.json()["job"]["source_name"] == "local_fold/"
+    assert reply.json()["job"]["size_bytes"] == total
+    job = _wait(client, reply.json()["job"]["job_id"])
+    assert job["status"] == "done", job
+    row = _row(source_client, "local_fold")
+    assert row.archive_parts == 2 and row.source_files == ["local_fold/"]
+    info = row.source_info
+    assert (info["origin"], info["name"], info["relpath"]) == ("local", "local_fold/", "local_fold")
+    assert info["digest"] == dataset_folder.fingerprint(folder)["digest"]
+    assert sorted(p.name for p in folder.iterdir()) == [
+        "_manifest.json", "part-00000.parquet", "part-00001.parquet"], "never deleted"
+
+    body = client.get("/api/admin/experiments").json()
+    contract_check.check(body, "admin_experiments")
+    view = {e["table_name"]: e for e in body["experiments"]}
+    assert view["local_fold"]["source"]["dataset"] == {"parts": 2, "bytes": total,
+                                                       "present": 2, "incomplete": False}
+    assert view["local_fold"]["source"]["state"] == "unchanged"
+    assert view["local_fold"]["archive_parts"] == 2
+    assert view["local_fold"]["actions"]["reingest"]["reason"] == (
+        "Its source file is unchanged since it was ingested.")
+    assert view["dropped_run"]["source"]["dataset"] is None
 
 
 def test_the_upload_route_records_its_source_without_a_path(source_client):
@@ -732,8 +936,10 @@ def test_get_admin_experiments_satisfies_its_contract_and_lists_every_experiment
     assert view["experiment_baseline"]["source"]["origin"] == "seed"
     assert view["experiment_baseline"]["source"]["path"] is None
     assert dropped["job"]["mode"] == "create_new" and dropped["job"]["status"] == "done"
-    assert set(dropped["job"]) == {"job_id", "mode", "status", "progress", "stage_label",
-                                   "error", "finished_at"}
+    # The live stage fields and the log links joined with the ingest logs (Wave 4).
+    assert set(dropped["job"]) == {"job_id", "mode", "status", "progress", "stage", "stage_label",
+                                   "stage_detail", "stage_index", "stage_count", "stage_elapsed_s",
+                                   "elapsed_s", "error", "finished_at", "log"}
 
 
 def test_the_get_marks_a_changed_file_and_reads_nothing_else(source_client):

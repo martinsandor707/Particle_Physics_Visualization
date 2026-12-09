@@ -6,6 +6,12 @@ reordered, retyped, with a column missing or NaN written in - and fed back
 through the real pipeline. The central property is equivalence: a Parquet
 file carrying the same data as a CSV must give the same archive and the same
 derived tables.
+
+A ``hits_all_models`` v2 file - the packed fixture's two parts, written as one
+file, since the folder form arrives with the next change - must give the
+tables the 99-column file gives for the same events: its archive keeps the 69
+columns it carries, and the read view adds back the six derivable columns and
+the six per-shower frame columns, rebuilt at ingest.
 """
 
 from __future__ import annotations
@@ -18,13 +24,15 @@ from pathlib import Path
 import duckdb
 import pytest
 
-from calosrv.db import archive, naming, registry
+from calosrv.db import archive, ddl, naming, registry, schemas
 from calosrv.db.ddl import HIT_COLUMN_NAMES, NULLABLE_COLUMNS
 from calosrv.db.naming import quote
 from calosrv.errors import IngestError
-from calosrv.ingest import formats, parquet_spec, pipeline
+from calosrv.ingest import derive_proj, formats, frames, parquet_spec, pipeline
 
-from conftest import FIXTURE_CSV, SEED_CSV
+from conftest import FIXTURE_CSV, REPO_ROOT, SEED_CSV
+
+V2_DIR = REPO_ROOT / "tests" / "fixtures" / "dataset_v2_dummy"
 
 
 @pytest.fixture(scope="module")
@@ -359,3 +367,203 @@ def test_upload_info_lists_both_formats_and_their_headroom(client):
     assert body["formats"] == ["csv", "parquet"]
     assert body["headroom_factors"]["parquet"] > body["local_headroom_factors"]["parquet"]
     assert "Parquet" in body["warning"] and "no resume" in body["warning"]
+
+
+# ------------------------------------------------------- hits_all_models v2 --
+
+
+@pytest.fixture(scope="module")
+def v2_file(tmp_path_factory) -> Path:
+    """The packed v2 fixture's two parts as one Parquet file, in their sorted order."""
+    out = tmp_path_factory.mktemp("v2") / "hits_all_models_v2.parquet"
+    parts = ", ".join(f"'{p}'" for p in sorted(V2_DIR.glob("part-*.parquet")))
+    con = duckdb.connect()
+    con.execute("SET threads = 1")
+    con.execute(f"COPY (SELECT * FROM read_parquet([{parts}])) TO '{out}' (FORMAT parquet)")
+    return out
+
+
+def _float_columns(columns) -> list[str]:
+    return [n for n, t in columns if t.split()[0] in ("REAL", "DOUBLE")]
+
+
+def _frame_derived(name: str) -> bool:
+    """Event-table columns computed from the per-shower frame coordinates."""
+    return (name.endswith(("_trn", "_loc")) and not name.startswith(("e_", "sum_abs", "sum_wabs",
+                                                                       "sum_sq", "en_", "th_"))
+            or name.startswith(("sum_e_rl", "p0")))
+
+
+def _mismatched_event_columns(con, left: str, right: str) -> dict[str, int]:
+    """Event-table columns that differ beyond their tolerance, with the events they differ in.
+
+    Integers exactly; the frame-derived floats within 10⁻⁵ relative (the
+    rebuilt local coordinates differ from the producer's by float32 rounding,
+    0.24 µm at most); every other float within 10⁻¹², the order of a DOUBLE sum
+    over the same hits in another order (the v2 file is sorted, v1 is not).
+    """
+    floats = set(_float_columns(ddl.EVENT_COLUMNS_V3))
+    out = {}
+    for name, _ in ddl.EVENT_COLUMNS_V3:
+        a, b = f"a.{name}", f"b.{name}"
+        if name not in floats:
+            bad = f"{a} IS DISTINCT FROM {b}"
+        else:
+            rtol = 1e-5 if _frame_derived(name) else 1e-12
+            bad = (f"({a} IS NULL) <> ({b} IS NULL) OR abs(CAST({a} AS DOUBLE) - CAST({b} AS DOUBLE)) "
+                   f"> {rtol} * greatest(abs(CAST({a} AS DOUBLE)), abs(CAST({b} AS DOUBLE))) + 1e-12")
+        n = con.execute(
+            f"SELECT count(*) FILTER (WHERE {bad}) FROM {quote(left)} a "
+            f"FULL JOIN {quote(right)} b USING (event_number)").fetchone()[0]
+        if n:
+            out[name] = int(n)
+    return out
+
+
+def test_a_v2_file_ingests_to_the_tables_of_its_99_column_twin(ingested, v2_file):
+    assert parquet_spec.validate(duckdb.connect(), v2_file).schema is schemas.HITS_ALL_MODELS_V2
+    v1 = ingested["table"]
+    with _experiment(ingested, "packed_v2", v2_file) as result:
+        assert result.ok, result.warnings
+        record = result.record
+        assert (record.schema_name, record.schema_version, record.derived_version) == (
+            "hits_all_models", 2, schemas.DERIVED_VERSION[ddl.KIND_TWO_SHOWER])
+        verification = result.verification
+        assert verification.checks["frame_rebuild"] == "PASS"
+        assert verification.values["frames_rebuilt"] is True
+        assert verification.values["rebuild_check"] is None
+        assert any("rebuilt them from x, y, z" in n and "No packer check" in n
+                   for n in verification.notices)
+        assert any("does not carry incoming_momentum_bin_A/B (hits_all_models v2)" in n
+                   for n in verification.notices)
+        for key in ("local_rotation", "trans_layers", "p0_constancy", "p0_definition", "ab_rows",
+                    "finite_model_columns", "truth_consistency"):
+            assert verification.checks[key] == "PASS", key
+        assert "frames" in [t["stage"] for t in result.timings]
+
+        # The archive keeps what the file carries; the view adds back twelve columns.
+        settings = ingested["settings"]
+        parts = archive.part_paths(settings, "packed_v2")
+        con = duckdb.connect()
+        stored = [r[0] for r in con.execute(
+            f"DESCRIBE SELECT * FROM {archive.relation_sql(parts)}").fetchall()]
+        assert stored == [n for n, _ in ddl.HIT_COLUMNS_V2] and len(stored) == 69
+        table = frames.p0_table_name("packed_v2")
+        frames.build_p0_table(con, archive.relation_sql(parts), table)
+        view = archive.relation_sql(parts, derived=schemas.HITS_ALL_MODELS_V2.derived_on_read,
+                                    frames=frames.frame_columns(table))
+        viewed = [r[0] for r in con.execute(f"DESCRIBE SELECT * FROM {view}").fetchall()]
+        assert len(viewed) == 81 and set(viewed) - set(stored) == (
+            set(ddl.DERIVED_ON_READ) | set(ddl.FRAME_REBUILT))
+
+        with ingested["database"].read_cursor() as cur:
+            # The projection: identical but for the rebuilt frame coordinates, within 1 µm.
+            rebuilt = ("xt", "yt", "xl", "yl", "zl")
+            same = ", ".join(c for c in ddl.PROJ_COLUMN_NAMES if c not in rebuilt)
+            proj_a, proj_b = quote(naming.proj_table(v1)), quote(naming.proj_table("packed_v2"))
+            assert cur.execute(
+                f"SELECT count(*) FROM (SELECT {same} FROM {proj_a} EXCEPT ALL "
+                f"SELECT {same} FROM {proj_b})").fetchone()[0] == 0
+            row = cur.execute(
+                f"SELECT count(*), " + ", ".join(f"max(abs(a.{c} - b.{c}))" for c in rebuilt)
+                + f" FROM {proj_a} a JOIN {proj_b} b USING (event_number, ix, iy, iz, org)"
+            ).fetchone()
+            assert row[0] == ingested["n_hits"]
+            assert all(v <= 1e-3 for v in row[1:]), row
+            # The event table: the momentum bins exactly, P0 and the frame sums at round-off.
+            assert _mismatched_event_columns(cur, naming.event_table(v1),
+                                             naming.event_table("packed_v2")) == {}
+            bins = cur.execute(
+                f"SELECT count(*) FROM {quote(naming.event_table(v1))} a "
+                f"JOIN {quote(naming.event_table('packed_v2'))} b USING (event_number) "
+                "WHERE a.e1_bin = b.e1_bin AND a.e2_bin = b.e2_bin").fetchone()[0]
+            assert bins == ingested["n_events"]
+            # The per-layer table holds the same layers and cells.
+            key = "event_number, shower, kt, n_cells"
+            assert cur.execute(
+                f"SELECT count(*) FROM (SELECT {key} FROM {quote(naming.layers_table(v1))} "
+                f"EXCEPT ALL SELECT {key} FROM {quote(naming.layers_table('packed_v2'))})"
+            ).fetchone()[0] == 0
+
+
+def test_a_v2_csv_and_its_parquet_write_the_same_archive(ingested, v2_file, tmp_path):
+    csv = tmp_path / "hits_all_models_v2.csv"
+    duckdb.connect().execute(f"COPY (SELECT * FROM read_parquet('{v2_file}')) TO '{csv}' (HEADER)")
+    with _experiment(ingested, "packed_v2_csv", csv) as from_csv:
+        assert from_csv.ok, from_csv.warnings
+        assert from_csv.record.schema_version == 2
+        with _experiment(ingested, "packed_v2_pq", v2_file) as from_parquet:
+            assert from_parquet.ok
+            settings = ingested["settings"]
+            a = archive.relation_sql(archive.part_paths(settings, "packed_v2_csv"))
+            b = archive.relation_sql(archive.part_paths(settings, "packed_v2_pq"))
+            con = duckdb.connect()
+            assert _types(archive.part_paths(settings, "packed_v2_csv")[0]) == \
+                _types(archive.part_paths(settings, "packed_v2_pq")[0])
+            assert con.execute(f"SELECT count(*) FROM (SELECT * FROM {a} EXCEPT ALL "
+                               f"SELECT * FROM {b})").fetchone()[0] == 0
+
+
+def test_a_v1_experiment_refuses_a_v2_append(ingested, v2_file):
+    with _experiment(ingested, "v1_then_v2", SEED_CSV):
+        with pytest.raises(IngestError, match="hits_all_models v2 file.*hits_all_models schema"):
+            with ingested["database"].write_lock() as con:
+                pipeline.run_ingest(con, ingested["settings"], "v1_then_v2", v2_file,
+                                    mode="append", event_offset=2, build_sample=False)
+
+
+def _temp_p0_tables(con) -> list[str]:
+    return [r[0] for r in con.execute(
+        "SELECT table_name FROM duckdb_tables() WHERE temporary AND starts_with(table_name, '_p0_')"
+    ).fetchall()]
+
+
+def test_a_rebuild_reports_the_packers_check_and_drops_its_p0_table(ingested, v2_file):
+    """The dataset manifest's ``rebuild_check`` reaches the report; the TEMP table never outlives
+    the derive, whether it commits, fails verification or raises inside the transaction."""
+    import json
+
+    check = json.loads((V2_DIR / "_manifest.json").read_text(encoding="utf-8"))["rebuild_check"]
+    settings, database = ingested["settings"], ingested["database"]
+    with _experiment(ingested, "packed_v2_rebuild", v2_file):
+        manifest = archive.read_manifest(settings, "packed_v2_rebuild")
+        manifest.source_dataset = {"dataset": "dataset_v2_dummy", "rebuild_check": check}
+        archive.write_manifest(settings, "packed_v2_rebuild", manifest)
+        assert archive.read_manifest(settings, "packed_v2_rebuild").source_dataset == \
+            manifest.source_dataset
+        with database.write_lock() as con:
+            result = pipeline.rebuild_atomic(con, settings, "packed_v2_rebuild", build_sample=False)
+            assert result.ok, result.warnings
+            assert _temp_p0_tables(con) == []
+        assert result.verification.values["rebuild_check"] == check
+        notice = next(n for n in result.verification.notices if "The packer compared" in n)
+        assert ("largest difference x_trans 0 µm, y_trans 0 µm, z_trans 0 µm, x_local 0.244 µm, "
+                "y_local 0.244 µm, z_local 0.061 µm, against its tolerance of 10 µm") in notice
+
+        # A step that fails inside the transaction aborts it: the DROP is refused there, the
+        # rollback removes the table, and the step's own error is the one raised.
+        original = derive_proj.build
+
+        def failing(con, *args, **kwargs):
+            con.execute("SELECT error('projection step failed on purpose')")
+            return original(con, *args, **kwargs)
+
+        derive_proj.build = failing
+        try:
+            with database.write_lock() as con:
+                with pytest.raises(duckdb.Error, match="failed on purpose"):
+                    pipeline.rebuild_atomic(con, settings, "packed_v2_rebuild", build_sample=False)
+                assert _temp_p0_tables(con) == []
+        finally:
+            derive_proj.build = original
+        with database.read_cursor() as cur:
+            assert registry.get_experiment(cur, "packed_v2_rebuild").is_ready
+
+
+def test_manifests_without_a_source_dataset_round_trip_byte_for_byte(ingested):
+    path = archive.archive_path(ingested["settings"], ingested["table"]) / archive.MANIFEST
+    before = path.read_text(encoding="utf-8")
+    manifest = archive.read_manifest(ingested["settings"], ingested["table"])
+    assert manifest.source_dataset is None and "source_dataset" not in manifest.as_dict()
+    archive.write_manifest(ingested["settings"], ingested["table"], manifest)
+    assert path.read_text(encoding="utf-8") == before

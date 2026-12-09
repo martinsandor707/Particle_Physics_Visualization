@@ -1,4 +1,4 @@
-"""The one ingest pipeline: CSV or Parquet -> Parquet archive -> derived tables -> checks.
+"""The one ingest pipeline: CSV, Parquet or a dataset folder -> Parquet archive -> derived tables -> checks.
 
 Before this module the same eleven steps were written out three times - in the
 background job, in the command-line tool and in the test fixture - and kept in
@@ -13,9 +13,29 @@ data until the new tables and the new archive part have verified.
 Which tables are derived, and how they are checked, depends on the input
 schema's kind; ``recipes.py`` holds one recipe per kind.
 
+A *dataset folder* (``dataset_folder.py``) is one source of many parts: every
+part is written to the archive first, then the tables are derived and verified
+**once** over all of them, so a table of sixteen parts costs sixteen part
+copies and one derive, not one derive per part. A failure discards every new
+part at once. The stages a job shows are the kind's own (``recipes.stages``),
+opened by ``validate`` and closed by ``commit``.
+
 Every stage records its wall time, the process's peak RSS so far, DuckDB's
 buffer-managed memory and its spill-file size, so the report shows which stage
 set the peak - the measurement the ingest memory budget is judged on.
+
+**Referenced sources.** A drop-folder Parquet file or dataset folder is read in
+place (``load.is_referenced``), never copied, deleted or modified. Its manifest
+entries record a fingerprint when the load takes them, and every path that
+commits - :func:`run_ingest`, :func:`reingest_atomic`, :func:`rebuild_atomic`
+- compares it again just before its commit, so a file hf-sync swapped into
+place mid-ingest fails the job instead of leaving tables that mix two versions.
+A rebuild or an append of an experiment whose references are broken is
+refused before anything is written (``archive.refuse_if_references_broken``),
+and every deletion of an archive part goes through ``archive.unlink_owned``.
+
+**Free space.** The worker repeats the queue points' preflight
+(``space.check``) before its first write: the job workers no longer opt out.
 """
 
 from __future__ import annotations
@@ -31,7 +51,7 @@ from ..config import Settings
 from ..db import archive, catalog, naming, registry, schemas
 from ..db.ddl import KIND_TWO_SHOWER, drop_table
 from ..errors import ExperimentExistsError, IngestError
-from . import formats, load, recipes, source_state, stream
+from . import formats, load, recipes, source_state, space
 from .recipes import DeriveContext
 from .result import IngestResult, _Stopwatch
 from .source_check import SourceCheck
@@ -92,8 +112,31 @@ def ensure_unchanged_since(
         raise IngestError(CHANGED_SINCE.format(name=name), table_name=name)
 
 
-def _no_progress(_stage: str, _kind: str) -> None:
+def _no_progress(_stage: str, _kind: str | None, _detail: str | None = None,
+                 _fraction: float | None = None) -> None:
     return None
+
+
+def _validated(con: duckdb.DuckDBPyConnection, source: Path, source_name: str,
+               progress: Callable[..., None]) -> tuple[str, SourceCheck]:
+    """Detect the source's format and check it, reporting the ``validate`` stage.
+
+    A dataset folder reports each part it checks ("checking part 3 of 16"); a
+    file is one step. The kind is not known before the check, so the stage is
+    reported without one.
+    """
+    fmt = formats.detect_format(source)
+    progress("validate", None, f"checking {source_name}", 0.0)
+
+    def part(index: int, total: int) -> None:
+        progress("validate", None, f"checking part {index} of {total}", (index - 1) / total)
+
+    return fmt, formats.validate(con, source, fmt, progress=part)
+
+
+def default_source_name(source: Path) -> str:
+    """How a source is named when its caller names it not: a file's name, a folder's ``<name>/``."""
+    return f"{source.name}/" if source.is_dir() else source.name
 
 
 def _derive(
@@ -140,7 +183,12 @@ def run_ingest(
     force_reingest: bool = False,
     provenance: dict | None = None,
 ) -> IngestResult:
-    """Ingest one CSV or Parquet file into experiment ``name``. Caller holds the write lock.
+    """Ingest one CSV or Parquet file, or a dataset folder, into experiment ``name``.
+
+    The caller holds the write lock. A dataset folder is validated part by
+    part, written to the archive part by part (event offset 0) and derived and
+    verified once over all of its parts; an append of one that fails discards
+    every part it wrote.
 
     Nothing in the registry changes until the file is known to be acceptable:
     its format is read from its content and its columns checked first, and an
@@ -161,22 +209,37 @@ def run_ingest(
     stored on the registry row by ``mark_ingesting``, so a load that fails still
     has it. A replacing ingest always rewrites the row's source record; an
     append leaves it describing the file the experiment was created from.
+
+    The free-space preflight (``space.check``) runs before the first write,
+    in the worker too: the job may have waited in the queue behind a long
+    ingest, and the disk the route checked can have filled since. Only a
+    caller that has just made the same check passes ``check_space=False``;
+    ``CALOSRV_SPACE_CHECK_MULTIPLIER=0`` skips it everywhere. A referenced source's fingerprints are
+    compared again just before the experiment is marked served (create_new)
+    or its manifest committed (append); a source that changed in between fails
+    the job, and an append leaves the experiment as it was.
     """
     progress = progress or _no_progress
     watch = _Stopwatch(con)
-    source_name = source_name or source.name
-    fmt = formats.detect_format(source)
-    check = formats.validate(con, source, fmt)
+    source_name = source_name or default_source_name(source)
+    fmt, check = _validated(con, source, source_name, progress)
     schema = check.schema
+    if fmt == formats.DATASET and event_offset:
+        raise IngestError(
+            f"A dataset folder keeps the event numbers its parts carry; an event_offset "
+            f"({event_offset}) is not applied to {source_name}.", table_name=name)
     if check_space:
-        stream.check_free_space(
-            settings.data_dir, source.stat().st_size,
-            formats.headroom_factor(settings, fmt, staged=False),
-        )
+        space.check(settings, source, fmt,
+                    copied=not load.is_referenced(settings, source, fmt, check),
+                    name=name, source_check=check)
 
     appending = mode == load.MODE_APPEND
     if appending:
         archive.refuse_if_half_finished(settings, name)
+        # Before anything is written: an append re-derives every part, the committed ones
+        # included, and a broken reference would put another version of them in the tables.
+        archive.refuse_if_references_broken(settings, name, archive.read_manifest(settings, name),
+                                            "append")
     if not appending and not force_reingest:
         present = catalog.presence(con, settings, name)
         if present.exists:
@@ -211,48 +274,96 @@ def run_ingest(
         registry.upsert(con, record)
         return record
 
-    progress("archive", schema.kind)
+    if fmt != formats.DATASET:
+        # A folder's loader reports each part it copies or references instead.
+        progress("archive", schema.kind)
     if not appending:
         record = mark_ingesting()
         loaded = load.load_source(
             con, settings, name, source, fmt=fmt, check=check, mode=mode,
-            event_offset=event_offset, source_name=source_name,
+            event_offset=event_offset, source_name=source_name, progress=progress,
         )
         watch.mark("archive")
-        return _derive(con, settings, record, source, loaded.manifest, build_sample, watch,
-                       progress, part_rows=loaded.rows, check=check)
+        result = _derive(con, settings, record, source, loaded.manifest, build_sample, watch,
+                         progress, part_rows=loaded.rows, check=check)
+        if loaded.referenced and result.ok:
+            _ensure_unchanged_or_fail(con, settings, name, loaded.manifest)
+        # The manifest was written with the parts, and every statement of the
+        # derive committed as it ran: the stage closes the job's table.
+        progress("commit", schema.kind)
+        return result
 
     loaded = load.load_source(
         con, settings, name, source, fmt=fmt, check=check, mode=mode,
-        event_offset=event_offset, source_name=source_name, commit=False,
+        event_offset=event_offset, source_name=source_name, commit=False, progress=progress,
     )
     record = mark_ingesting()
     watch.mark("archive")
+    what = "new parts were" if len(loaded.entries) > 1 else "new part was"
     try:
         result = _derive(con, settings, record, source, loaded.manifest, build_sample, watch,
                          progress, part_rows=loaded.rows, check=check)
+        if result.ok:
+            # Just before the commit: the new parts and the committed ones it re-derived.
+            archive.ensure_references_unchanged(
+                settings, name, loaded.manifest,
+                f"{source_name} was being appended to {name!r}")
     except Exception as exc:
         _discard_append(con, settings, name, loaded, snapshot, build_sample)
         raise IngestError(
-            f"Appending {source_name} to {name!r} failed ({exc}). The new part was discarded "
+            f"Appending {source_name} to {name!r} failed ({exc}). The {what} discarded "
             "and the experiment rebuilt from its previous parts."
         ) from exc
     if result.ok:
+        progress("commit", schema.kind)
         archive.write_manifest(settings, name, loaded.manifest)
         return result
     _discard_append(con, settings, name, loaded, snapshot, build_sample)
+    parts = "parts were" if len(loaded.entries) > 1 else "part was"
     result.verification.warnings.append(
-        f"The append of {source_name} failed verification; its part was discarded and "
+        f"The append of {source_name} failed verification; its {parts} discarded and "
         f"{name!r} rebuilt from its previous parts."
     )
     return result
 
 
+def _ensure_unchanged_or_fail(con, settings: Settings, name: str,
+                              manifest: archive.Manifest) -> None:
+    """A create_new's last check: fail the experiment when a referenced source changed under it.
+
+    Its tables are already written and its row says ready, so the row is
+    marked failed with the sentence before the error is raised: the job's own
+    failure handler fails only a row that is still ingesting.
+    """
+    try:
+        archive.ensure_references_unchanged(
+            settings, name, manifest, f"experiment {name!r} was being ingested",
+            "so the experiment is marked failed; ingest it again once the source has settled")
+    except IngestError as exc:
+        registry.set_status(con, name, registry.STATUS_FAILED, exc.detail)
+        log.error("Ingest of %r failed: %s", name, exc.detail)
+        raise
+
+
 def _discard_append(con, settings, name, loaded, snapshot, build_sample) -> None:
-    """Remove an uncommitted append part and restore the experiment it was appended to."""
-    loaded.part.unlink(missing_ok=True)
+    """Remove every uncommitted part of an append and restore the experiment it was appended to.
+
+    The restore re-derives the committed parts. When a committed part is a
+    reference that is no longer the file it was (it changed during the
+    append), re-deriving it would serve another version of the data: the
+    experiment is marked failed with that sentence instead.
+    """
+    load.remove_parts(settings, name, loaded.parts)
     if snapshot is not None:
         registry.upsert(con, snapshot)
+    committed = archive.read_manifest(settings, name)
+    problems = archive.reference_problems(settings, committed)
+    if problems:
+        sentence = archive.reference_sentence(problems)
+        log.error("Append to %r discarded, but its committed parts cannot be re-derived: %s",
+                  name, sentence)
+        registry.set_status(con, name, registry.STATUS_FAILED, sentence)
+        return
     log.warning("Append to %r discarded; rebuilding from the committed parts", name)
     rebuild(con, settings, name, build_sample=build_sample)
 
@@ -265,12 +376,17 @@ def rebuild(
     build_sample: bool = True,
     progress: Callable[[str, str], None] | None = None,
 ) -> IngestResult:
-    """Re-derive every table of ``name`` from its archive, reading no source file."""
+    """Re-derive every table of ``name`` from its archive, reading no source file.
+
+    A referenced part is read in place; one that is missing or changed since
+    its ingest refuses the rebuild before anything is written.
+    """
     progress = progress or _no_progress
     archive.refuse_if_half_finished(settings, name)
     manifest = archive.read_manifest(settings, name)
     if manifest is None or not manifest.parts:
         raise IngestError(f"Experiment {name!r} has no archive to rebuild from.")
+    archive.refuse_if_references_broken(settings, name, manifest, "rebuild")
     record = registry.get_experiment(con, name) or registry.ExperimentRecord(table_name=name)
     record.status = registry.STATUS_INGESTING
     record.error = None
@@ -293,16 +409,27 @@ def rebuild_atomic(
     isolation) for the whole rebuild, so the experiment stays served. A
     rebuild that fails verification, or raises, rolls back to exactly what
     was there; the disk holds the old and the new tables side by side until
-    then.
+    then. A referenced source that is broken refuses the rebuild before the
+    transaction begins; one that changes while the rebuild reads it rolls it
+    back just before the commit.
     """
     archive.refuse_if_half_finished(settings, name)
+    archive.refuse_if_references_broken(settings, name, archive.read_manifest(settings, name),
+                                        "rebuild")
     con.execute("BEGIN TRANSACTION")
     try:
         result = rebuild(con, settings, name, build_sample=build_sample, progress=progress)
+        if result.ok:
+            archive.ensure_references_unchanged(
+                settings, name, archive.read_manifest(settings, name),
+                f"experiment {name!r} was being rebuilt",
+                "so the rebuild was rolled back; the experiment is served as it was")
     except BaseException:
         con.execute("ROLLBACK")
         raise
     if result.ok:
+        if progress is not None:
+            progress("commit", result.record.kind)
         con.execute("COMMIT")
         log.info("Rebuild of %r committed", name)
     else:
@@ -313,10 +440,59 @@ def rebuild_atomic(
 
 
 def _cleanup_replacement(settings: Settings, name: str, loaded: load.LoadResult) -> None:
-    """Remove what a re-ingest wrote beside the committed archive: the new part and the next manifest."""
-    loaded.part.unlink(missing_ok=True)
-    loaded.part.with_name(loaded.part.name + archive.TMP_SUFFIX).unlink(missing_ok=True)
+    """Remove what a re-ingest wrote beside the committed archive: every new part and the next manifest.
+
+    A referenced source wrote no part, and is never deleted (``load.remove_parts``).
+    """
+    load.remove_parts(settings, name, loaded.parts)
     archive.discard_next(settings, name)
+
+
+def _replaceable(name: str, committed: archive.Manifest | None) -> None:
+    """Refuse a re-ingest of an archive whose parts are not one source's.
+
+    A re-ingest replaces every committed part with the new source's. That is
+    the source the experiment was made from when its parts came from one file
+    or one dataset folder; an experiment assembled by appending several files
+    would lose the others, so it is replaced from Upload dataset instead.
+    """
+    found = len(committed.parts) if committed is not None else 0
+    sources = committed.source_count() if committed is not None else 0
+    if found and sources == 1:
+        return
+    tail = (f" from {sources} sources, assembled by append" if sources > 1 else "")
+    raise IngestError(
+        f"Experiment {name!r} holds {found} archive part(s){tail}; a re-ingest replaces the "
+        "parts of exactly one source file or dataset folder. Replace it from Upload dataset "
+        "instead.")
+
+
+def reingest_layout_allowed(held: schemas.InputSchema | None, new: schemas.InputSchema) -> bool:
+    """Whether a re-ingest may move an experiment from layout ``held`` to ``new``.
+
+    The same layout always. Within the two-shower kind the layout may change
+    (``hits_all_models`` v1 to v2 or back): both derive the same tables, which
+    the v2 read view fills from the columns it keeps. Never across kinds.
+    """
+    if held is None:
+        return False
+    if held == new:
+        return True
+    return held.kind == KIND_TWO_SHOWER and schemas.same_kind(held, new)
+
+
+def layout_refusal(name: str, source_name: str, held_key: tuple[str, int],
+                   new: schemas.InputSchema) -> IngestError:
+    """Today's sentence for a re-ingest whose source is not a layout the experiment can take."""
+    held = schemas.get(*held_key)
+    held_label = held.label if held else f"{held_key[0]} v{held_key[1]}"
+    return IngestError(
+        f"{source_name} is a {new.label} file, but experiment {name!r} holds the "
+        f"{held_label} schema; a re-ingest keeps the schema. Replace it from Upload dataset "
+        "instead.",
+        expected={"name": held_key[0], "version": held_key[1]},
+        found={"name": new.name, "version": new.version},
+    )
 
 
 def reingest_atomic(
@@ -332,29 +508,35 @@ def reingest_atomic(
     build_sample: bool = True,
     expected_job_id: object = UNCHECKED,
 ) -> IngestResult:
-    """Replace a ready experiment's data from its changed source file, in one transaction.
+    """Replace a ready experiment's data from its changed source, in one transaction.
 
-    The caller holds the write lock. The experiment is served from its previous
-    tables, registry row and archive until the new ones have verified: DuckDB's
-    snapshot isolation keeps them visible to every other cursor until COMMIT,
-    and the committed ``manifest.json`` keeps listing the old part until the
-    rename after it. Steps:
+    The caller holds the write lock. The source is a file or a dataset folder.
+    The experiment is served from its previous tables, registry row and archive
+    until the new ones have verified: DuckDB's snapshot isolation keeps them
+    visible to every other cursor until COMMIT, and the committed
+    ``manifest.json`` keeps listing the old parts until the rename after it.
+    Steps:
 
     0. refuse when a re-ingest of the experiment is half-finished, or when its
        row no longer names ``expected_job_id`` as the job that produced its
        data (an upload with Replace ran since the request was made);
-    1. detect the format and validate; the file's schema must equal the
-       experiment's, and the experiment must be ready with exactly one part;
-    2. write the file as a new part beside the committed one
-       (``load.stage_replacement``) - not committed;
+    1. detect the format and validate; the experiment must be ready, its parts
+       must all come from one source - one file, or one dataset folder however
+       many parts it has - and the new source's layout must be the
+       experiment's, or another layout of the two-shower kind
+       (:func:`reingest_layout_allowed`);
+    2. write the source as new parts beside the committed ones, one for a file
+       and one per listed part for a folder (``load.stage_replacement``) - not
+       committed;
     3. ``BEGIN``, drop every table of the experiment;
-    4. upsert a copy of its row as ``ingesting`` with the new source record,
-       keeping the display name and ``created_at``;
-    5. derive and verify over the new manifest;
+    4. upsert a copy of its row as ``ingesting`` with the new source record and
+       layout, keeping the display name and ``created_at``;
+    5. derive and verify once over the new manifest;
     6. verified: write ``manifest.json.next``, ``COMMIT``, rename it over the
-       manifest, delete the old part. Not verified: ``ROLLBACK``, remove the
-       new part, and say so in the warnings. An exception: the same, raised as
-       an ``IngestError`` that says the experiment is served as it was.
+       manifest, delete every old part. Not verified: ``ROLLBACK``, remove
+       every new part, and say so in the warnings. An exception: the same,
+       raised as an ``IngestError`` that says the experiment is served as it
+       was.
 
     Once ``COMMIT`` has happened nothing is rolled back and nothing says so. A
     rename that fails is tried once more; if it fails again the error is a
@@ -363,13 +545,12 @@ def reingest_atomic(
     warning: boot sweeps it.
 
     A crash between the steps is settled at the next boot
-    (``archive.reconcile``).
+    (``archive.reconcile``), whatever number of new parts it left.
     """
     progress = progress or _no_progress
     watch = _Stopwatch(con)
     archive.refuse_if_half_finished(settings, name)
-    fmt = formats.detect_format(source)
-    check = formats.validate(con, source, fmt)
+    fmt, check = _validated(con, source, source_name, progress)
     schema = check.schema
 
     existing = registry.get_experiment(con, name)
@@ -380,31 +561,27 @@ def reingest_atomic(
         raise IngestError(
             f"Experiment {name!r} is {existing.status}; only a ready experiment is re-ingested.")
     committed = archive.read_manifest(settings, name)
-    if committed is None or len(committed.parts) != 1:
-        found = len(committed.parts) if committed is not None else 0
-        raise IngestError(
-            f"Experiment {name!r} holds {found} archive part(s); a re-ingest replaces exactly "
-            "one. Replace it from Upload dataset instead.")
-    if (committed.schema_name, committed.schema_version) != (schema.name, schema.version):
-        held = schemas.get(committed.schema_name, committed.schema_version)
-        held_label = held.label if held else f"{committed.schema_name} v{committed.schema_version}"
-        raise IngestError(
-            f"{source_name} is a {schema.label} file, but experiment {name!r} holds the "
-            f"{held_label} schema; a re-ingest keeps the schema. Replace it from Upload dataset "
-            "instead.",
-            expected={"name": committed.schema_name, "version": committed.schema_version},
-            found={"name": schema.name, "version": schema.version},
-        )
+    _replaceable(name, committed)
+    held_key = (committed.schema_name, committed.schema_version)
+    if not reingest_layout_allowed(schemas.get(*held_key), schema):
+        raise layout_refusal(name, source_name, held_key, schema)
 
-    # Taken immediately before the file is read, so it describes what was read.
+    # The worker's own preflight, before the first write: the job may have waited.
+    space.check(settings, source, fmt, copied=not load.is_referenced(settings, source, fmt, check),
+                name=name, source_check=check)
+    # Taken immediately before the source is read, so it describes what was read.
     info = source_state.make_info(provenance, source, job_id)
-    event_offset = int(committed.parts[0].event_offset or 0)
-    old_files = [str(path) for path in archive.part_paths(settings, name, committed)]
+    # A folder's parts keep their own event numbers; a file keeps the offset
+    # its one part was written with.
+    event_offset = 0 if fmt == formats.DATASET else int(committed.parts[0].event_offset or 0)
+    # Only the copied parts' archive files: a referenced old part is a source, never deleted.
+    old_files = [str(path) for path in archive.owned_paths(settings, name, committed)]
 
-    progress("archive", schema.kind)
+    if fmt != formats.DATASET:
+        progress("archive", schema.kind)
     loaded = load.stage_replacement(
         con, settings, name, source, fmt=fmt, check=check, job_id=job_id,
-        event_offset=event_offset, source_name=source_name,
+        event_offset=event_offset, source_name=source_name, progress=progress,
     )
     watch.mark("archive")
 
@@ -428,6 +605,10 @@ def reingest_atomic(
         result = _derive(con, settings, record, source, loaded.manifest, build_sample, watch,
                          progress, part_rows=loaded.rows, check=check)
         if result.ok:
+            # Just before the commit: a source swapped in while it was read fails the job.
+            archive.ensure_references_unchanged(
+                settings, name, loaded.manifest, f"{source_name} was being re-ingested")
+            progress("commit", schema.kind)
             archive.write_next(settings, name, loaded.manifest)
             con.execute("COMMIT")
             committed_db = True
@@ -469,12 +650,13 @@ def reingest_atomic(
                       name, exc)
             raise ReingestCommittedError(name, exc) from exc
     for old in old_files:
-        if Path(old) != loaded.part:
+        if Path(old) not in loaded.parts:
             try:
-                Path(old).unlink(missing_ok=True)
+                archive.unlink_owned(settings, name, Path(old))
             except OSError as exc:
                 log.warning("Re-ingest of %r: could not delete the old part %s (%s); the next "
                             "start removes it", name, old, exc)
     log.info("Re-ingest of %r committed: %s replaced by %s", name,
-             ", ".join(Path(o).name for o in old_files), loaded.part.name)
+             ", ".join(p.file for p in committed.parts),
+             ", ".join(e.file for e in loaded.entries) or "nothing")
     return result

@@ -147,6 +147,32 @@
     }
    }
   },
+  "dataset": {
+   "type": "object",
+   "required": [
+    "parts",
+    "bytes",
+    "present",
+    "incomplete"
+   ],
+   "properties": {
+    "parts": {
+     "type": "integer",
+     "minimum": 1
+    },
+    "bytes": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "present": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "incomplete": {
+     "type": "boolean"
+    }
+   }
+  },
   "source": {
    "type": "object",
    "required": [
@@ -158,7 +184,8 @@
     "settling",
     "recorded",
     "current",
-    "detail"
+    "detail",
+    "dataset"
    ],
    "properties": {
     "origin": {
@@ -218,6 +245,16 @@
     },
     "detail": {
      "type": "string"
+    },
+    "dataset": {
+     "anyOf": [
+      {
+       "type": "null"
+      },
+      {
+       "$ref": "#/$defs/dataset"
+      }
+     ]
     }
    }
   },
@@ -246,9 +283,16 @@
     "mode",
     "status",
     "progress",
+    "stage",
     "stage_label",
+    "stage_detail",
+    "stage_index",
+    "stage_count",
+    "stage_elapsed_s",
+    "elapsed_s",
     "error",
-    "finished_at"
+    "finished_at",
+    "log"
    ],
    "properties": {
     "job_id": {
@@ -276,8 +320,45 @@
      "minimum": 0,
      "maximum": 1
     },
+    "stage": {
+     "type": "string"
+    },
     "stage_label": {
      "type": "string"
+    },
+    "stage_detail": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "stage_index": {
+     "type": [
+      "integer",
+      "null"
+     ],
+     "minimum": 1
+    },
+    "stage_count": {
+     "type": [
+      "integer",
+      "null"
+     ],
+     "minimum": 1
+    },
+    "stage_elapsed_s": {
+     "type": [
+      "number",
+      "null"
+     ],
+     "minimum": 0
+    },
+    "elapsed_s": {
+     "type": [
+      "number",
+      "null"
+     ],
+     "minimum": 0
     },
     "error": {
      "type": [
@@ -289,6 +370,32 @@
      "type": [
       "string",
       "null"
+     ]
+    },
+    "log": {
+     "anyOf": [
+      {
+       "type": "null"
+      },
+      {
+       "type": "object",
+       "required": [
+        "job_id",
+        "url",
+        "json_url"
+       ],
+       "properties": {
+        "job_id": {
+         "type": "string"
+        },
+        "url": {
+         "type": "string"
+        },
+        "json_url": {
+         "type": "string"
+        }
+       }
+      }
      ]
     }
    }
@@ -304,6 +411,7 @@
     "source_changed",
     "archive_parts",
     "source",
+    "reference",
     "actions",
     "job"
    ],
@@ -339,17 +447,31 @@
     "source": {
      "$ref": "#/$defs/source"
     },
+    "reference": {
+     "anyOf": [
+      {
+       "type": "null"
+      },
+      {
+       "$ref": "#/$defs/reference"
+      }
+     ]
+    },
     "actions": {
      "type": "object",
      "required": [
       "reingest",
-      "retry"
+      "retry",
+      "rebuild"
      ],
      "properties": {
       "reingest": {
        "$ref": "#/$defs/action"
       },
       "retry": {
+       "$ref": "#/$defs/action"
+      },
+      "rebuild": {
        "$ref": "#/$defs/action"
       }
      }
@@ -389,6 +511,30 @@
      ]
     },
     "poll": {
+     "type": "string"
+    }
+   }
+  },
+  "reference": {
+   "type": "object",
+   "required": [
+    "parts",
+    "state",
+    "detail"
+   ],
+   "properties": {
+    "parts": {
+     "type": "integer",
+     "minimum": 1
+    },
+    "state": {
+     "enum": [
+      "ok",
+      "changed",
+      "missing"
+     ]
+    },
+    "detail": {
      "type": "string"
     }
    }

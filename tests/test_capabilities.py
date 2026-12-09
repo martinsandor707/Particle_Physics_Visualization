@@ -158,6 +158,45 @@ def test_stale_two_shower_experiment_names_the_rebuild():
     assert caps.derived["status"] == "stale" and "Rebuild" in caps.derived["notice"]
 
 
+#: The panels that read Group-1 or the layer and profile tables.
+TABLE_PANELS = ("profile-w", "profile-r", "negative-depth", "feat-table", "feat-corr", "feat-hist",
+                "feat-hist2d")
+
+
+def test_a_version_2_two_shower_experiment_stays_served_and_says_what_a_rebuild_applies():
+    """Version 3 changes rules, not tables: a version-2 experiment keeps every panel open."""
+    assert schemas.DERIVED_VERSION[ddl.KIND_TWO_SHOWER] == 3
+    for schema in (schemas.HITS_ALL_MODELS, schemas.HITS_ALL_MODELS_V2):
+        record = _record(schema, derived_version=2)
+        caps = capabilities.of(record)
+        assert caps.derived["status"] == "stale" and caps.derived["current"] == 3
+        assert all(caps.can(name) for name in TABLE_PANELS), {
+            name: caps.reasons.get(name) for name in TABLE_PANELS}
+        assert caps.as_dict()["group1_frames"] == ["lab", "trans", "local"]
+        notice = caps.derived["notice"]
+        assert "derived tables v2, current v3" in notice and "served as before" in notice
+        assert "Admin Settings › Rebuild derived tables" in notice
+        assert "within 1 µm of its shower's axis or entry point" in notice
+        assert "−0.0 is read as +0.0" in notice and "-0.0" not in notice
+        assert ("per-shower frames are rebuilt" in notice) == schema.frames_rebuilt
+    # The current version carries no notice; version 1 still shuts the panels.
+    assert capabilities.of(_record(schemas.HITS_ALL_MODELS_V2)).derived["notice"] is None
+    old = capabilities.of(_record(schemas.HITS_ALL_MODELS, derived_version=None))
+    for name in TABLE_PANELS:
+        assert not old.can(name) and "layer and profile tables" in old.reasons[name], name
+    assert "served as before" not in old.derived["notice"]
+
+
+def test_single_shower_gates_still_follow_their_own_current_version():
+    for schema in (schemas.STANDALONE_HITS,):
+        caps = capabilities.of(_record(schema))
+        assert caps.derived["status"] == "current"
+        assert all(caps.can(name) for name in TABLE_PANELS)
+    caps = capabilities.of(_record(schemas.STANDALONE_EVENTS))
+    assert all(caps.can(name) for name in ("feat-table", "feat-corr", "feat-hist", "feat-hist2d"))
+    assert not caps.can("profile-w") and "no hits" in caps.reasons["profile-w"]
+
+
 # -------------------------------------------------------------- catalogue --
 
 def test_catalogue_matches_contract_and_deduplicates_lattices(client):

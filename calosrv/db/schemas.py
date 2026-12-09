@@ -1,9 +1,14 @@
 """The accepted input schemas: which one a file is, and what each kind can serve.
 
-Three schemas are accepted, one per kind of experiment (``ddl.KINDS``):
+Four layouts are accepted, for three kinds of experiment (``ddl.KINDS``):
 
 * ``hits_all_models`` v1: two showers per event, one row per hit, with three
   networks' predictions and per-hit CAM maps (99 columns, ``ddl.HIT_COLUMNS``);
+* ``hits_all_models`` v2: the same two-shower kind as ``tools/pack_hits.py``
+  packages it (69 columns, ``ddl.HIT_COLUMNS_V2``): v1 without six exactly
+  derivable columns, the 18 energy-weighted attention maps and the six
+  per-shower frame columns. The archive's read view adds back the derivable
+  columns and the rebuilt frames, so every derive step reads v1's names;
 * ``standalone_hits`` v3: one shower per event, one row per cell, with the
   cell's attributed particle (21 columns, ``ddl.STANDALONE_HIT_COLUMNS``);
 * ``standalone_events`` v3: one shower per event as the producer's precomputed
@@ -12,9 +17,10 @@ Three schemas are accepted, one per kind of experiment (``ddl.KINDS``):
 A CSV is recognised by its exact header (the reader is positional, so the same
 names in another order are refused rather than read into the wrong columns); a
 Parquet file by its set of column names. A file that is neither is reported
-against the schema it resembles most - judged by the columns no other schema
-has - and against ``hits_all_models`` when nothing distinguishes it, in one
-sentence that also lists what is accepted.
+against the kind it resembles most - judged by the columns no other kind has -
+and that kind's layout it differs least from, or against ``hits_all_models``
+when nothing distinguishes it, in one sentence that also lists what is
+accepted.
 """
 
 from __future__ import annotations
@@ -26,7 +32,9 @@ from ..errors import IngestError
 from ..text import listed
 from . import naming
 from .ddl import (
+    DERIVED_ON_READ,
     HIT_COLUMNS,
+    HIT_COLUMNS_V2,
     KIND_SINGLE_EVENTS,
     KIND_SINGLE_HITS,
     KIND_TWO_SHOWER,
@@ -55,6 +63,14 @@ class InputSchema:
     boolean_ok: tuple[str, ...] = ()            # integer targets that also accept a Parquet BOOLEAN
     hints: tuple[tuple[str, str], ...] = ()     # (marker column in a refused file, sentence)
     caveat: str = ""                            # what every view of such an experiment must say
+    #: ``(column, SQL over the stored columns)`` the archive's read view adds.
+    derived_on_read: tuple[tuple[str, str], ...] = ()
+    #: The read view adds the six per-shower frame columns, rebuilt at ingest.
+    frames_rebuilt: bool = False
+    #: Every float column is read as ``value + 0.0``, so −0.0 is stored as +0.0.
+    #: The two-shower layouts only: the single-shower features are pinned to
+    #: the producer's aggregate, whose zeros keep their signs.
+    normalise_zero: bool = False
 
     @property
     def names(self) -> tuple[str, ...]:
@@ -101,6 +117,25 @@ HITS_ALL_MODELS = InputSchema(
     event_key="event_number",
     nan_as_null=NULLABLE_COLUMNS,
     hints=(("voxel_fA_pred", _V37_HINT),),
+    normalise_zero=True,
+)
+
+#: The packaged layout (``tools/pack_hits.py``; decisions of 2026-11-28). Its
+#: label is the only one with a version, so every sentence that names v1 as
+#: ``hits_all_models`` keeps its meaning.
+HITS_ALL_MODELS_V2 = InputSchema(
+    name=SCHEMA_NAME,
+    version=2,
+    kind=KIND_TWO_SHOWER,
+    label=f"{SCHEMA_NAME} v2",
+    summary="two showers per event, one row per hit, as packaged by pack_hits.py (69 columns)",
+    columns=HIT_COLUMNS_V2,
+    event_key="event_number",
+    nan_as_null=NULLABLE_COLUMNS,
+    hints=(("voxel_fA_pred", _V37_HINT),),
+    derived_on_read=tuple(DERIVED_ON_READ.items()),
+    frames_rebuilt=True,
+    normalise_zero=True,
 )
 
 STANDALONE_HITS = InputSchema(
@@ -142,7 +177,9 @@ STANDALONE_EVENTS = InputSchema(
 
 #: Every accepted schema, the default first: an unrecognised file is reported
 #: against it, which keeps the long-standing ``hits_all_models`` sentences.
-SCHEMAS: tuple[InputSchema, ...] = (HITS_ALL_MODELS, STANDALONE_HITS, STANDALONE_EVENTS)
+#: Within a kind the older layout comes first.
+SCHEMAS: tuple[InputSchema, ...] = (HITS_ALL_MODELS, HITS_ALL_MODELS_V2, STANDALONE_HITS,
+                                    STANDALONE_EVENTS)
 DEFAULT: InputSchema = HITS_ALL_MODELS
 
 TRAITS: dict[str, KindTraits] = {
@@ -160,11 +197,17 @@ TRAITS: dict[str, KindTraits] = {
 #: The layout generation of each kind's derived tables. A two-shower experiment
 #: ingested before Group-1, ``layers_`` and ``profiles_`` existed has version 1
 #: (stored as NULL): it is served as before, and the panels that need those
-#: tables stay off until it is rebuilt from its archive.
-DERIVED_VERSION: dict[str, int] = {KIND_TWO_SHOWER: 2, KIND_SINGLE_HITS: 1, KIND_SINGLE_EVENTS: 1}
+#: tables stay off until it is rebuilt from its archive. Version 3 adds the
+#: hit-direction rule and its counts (``group1.DIRECTION_FLOOR_MM``), reads −0.0
+#: as +0.0 and drops ``proj_.ovl``; a version-2 experiment has every table its
+#: panels read, so it stays fully served until it is rebuilt.
+DERIVED_VERSION: dict[str, int] = {KIND_TWO_SHOWER: 3, KIND_SINGLE_HITS: 1, KIND_SINGLE_EVENTS: 1}
 
 _BY_KEY: dict[tuple[str, int], InputSchema] = {(s.name, s.version): s for s in SCHEMAS}
-_BY_KIND: dict[str, InputSchema] = {s.kind: s for s in SCHEMAS}
+#: The first (oldest) layout of each kind.
+_BY_KIND: dict[str, InputSchema] = {}
+for _schema in SCHEMAS:
+    _BY_KIND.setdefault(_schema.kind, _schema)
 
 
 def get(name: str | None, version: int | None) -> InputSchema | None:
@@ -175,38 +218,70 @@ def get(name: str | None, version: int | None) -> InputSchema | None:
 
 
 def of_kind(kind: str) -> InputSchema:
+    """The first (oldest) accepted layout of ``kind``: v1 for the two-shower kind."""
     return _BY_KIND[kind]
 
 
-def signature(schema: InputSchema) -> frozenset[str]:
-    """The columns of ``schema`` that no other accepted schema has."""
+def same_kind(a: InputSchema, b: InputSchema) -> bool:
+    """Whether two layouts hold the same kind of experiment (v1 and v2 do)."""
+    return a.kind == b.kind
+
+
+def _kinds() -> tuple[str, ...]:
+    return tuple(dict.fromkeys(s.kind for s in SCHEMAS))
+
+
+def _kind_names(kind: str) -> frozenset[str]:
+    return frozenset(name for s in SCHEMAS if s.kind == kind for name in s.names)
+
+
+def kind_signature(kind: str) -> frozenset[str]:
+    """The columns of ``kind``'s layouts that no other kind has.
+
+    Taken per kind, not per layout: v1 and v2 of ``hits_all_models`` share 69
+    names, so a per-layout signature would leave v2 with none, and a v2 file
+    with one stray column would be reported against the wrong kind.
+    """
     others: set[str] = set()
-    for other in SCHEMAS:
-        if other is not schema:
-            others.update(other.names)
-    return frozenset(schema.names) - others
+    for other in _kinds():
+        if other != kind:
+            others |= _kind_names(other)
+    return _kind_names(kind) - others
+
+
+def signature(schema: InputSchema) -> frozenset[str]:
+    """The columns that mark a file as ``schema``'s kind: its kind's signature."""
+    return kind_signature(schema.kind)
 
 
 def nearest(found: Iterable[str]) -> InputSchema:
-    """The schema a refused file most resembles, judged by distinctive columns.
+    """The layout a refused file most resembles.
 
-    Names every schema shares (``event_number``, the coordinates, ``energy``)
-    say nothing about which one a file was meant to be, so only the columns
-    unique to a schema count. A tie, or no distinctive column at all, falls to
-    :data:`DEFAULT`.
+    First the kind, judged by distinctive columns: names every kind shares
+    (``event_number``, the coordinates, ``energy``) say nothing about which one
+    a file was meant to be, so only the columns unique to a kind count. A tie,
+    or no distinctive column at all, falls to :data:`DEFAULT` itself, which
+    keeps the long-standing ``hits_all_models`` sentences. Then, within the
+    kind, the layout the file differs least from - the columns it misses plus
+    those it has that the layout does not, the older layout on a tie - so a v2
+    file with a stray column is reported against v2, and a v1 file missing a
+    few columns against v1 rather than as v2 with twenty unexpected ones.
     """
     present = set(found)
-    scores = [(len(present & signature(s)), s) for s in SCHEMAS]
+    scores = [(len(present & kind_signature(kind)), kind) for kind in _kinds()]
     best = max(score for score, _ in scores)
-    winners = [s for score, s in scores if score == best]
+    winners = [kind for score, kind in scores if score == best]
     if best == 0 or len(winners) > 1:
         return DEFAULT
-    return winners[0]
+    layouts = [s for s in SCHEMAS if s.kind == winners[0]]
+    return min(layouts, key=lambda s: len(present.symmetric_difference(s.names)))
 
 
 def accepted_sentence() -> str:
     """One sentence naming every accepted schema."""
     parts = [f"{s.label} ({s.n_columns} columns)" for s in SCHEMAS]
+    if len(parts) == 1:
+        return f"Accepted inputs: {parts[0]}."
     return f"Accepted inputs: {', '.join(parts[:-1])} and {parts[-1]}."
 
 

@@ -49,13 +49,15 @@ def get_correlations(
     preview: bool = Query(
         False,
         description=(
-            "Serve the hit cells from the 10% unbiased sample for drag preview (above 2 M "
-            "hits). The response is marked exact=false; the per-shower cells stay exact."
+            "Serve the hit cells from the drag-preview hash sample (10%, or fewer above "
+            "100 M hits) on tables above 2 M hits. The response is marked exact=false; "
+            "the per-shower cells stay exact."
         ),
     ),
 ):
     timer = Timer()
-    decision = sampling.decide(record, preview, settings.sample_percent)
+    decision = sampling.decide(record, preview, settings.sample_percent,
+                               cap_rows=settings.preview_cap_rows)
     body, analysis = correlations.compute(
         con, record, spec, coord_system=coord_system, shower=shower, energy_scale=energy_scale,
         sampled=decision.sampled, sample_percent=decision.percent,
@@ -83,7 +85,7 @@ def get_correlations(
     # Seven variables make 49 cells whatever the selection, about 13 KB; measured
     # anyway, as served, so a future addition cannot pass the contract silently.
     payload = respond([])
-    size = density.wire_size(payload)
+    size = density.budget_size(payload)
     if size >= density.RESPONSE_LIMIT:
         payload = respond([f"The correlation response measured {size:,} bytes against the "
                            f"{density.RESPONSE_LIMIT:,}-byte contract and is served as it is."])

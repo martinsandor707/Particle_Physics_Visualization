@@ -223,6 +223,10 @@ __marimo__/
 # The 142 KB demonstration file is the image's seed (Dockerfile): without it a
 # fresh clone cannot build. Every other dataset stays out of git.
 !hits_all_models_dummy.parquet
+# The two dataset-folder fixtures (0.5 MB), written from that file by the real
+# packer (tests/make_dataset_fixtures.py, tools/pack_hits.py).
+!tests/fixtures/dataset_v1_dummy/*.parquet
+!tests/fixtures/dataset_v2_dummy/*.parquet
 # calosrv runtime state (DuckDB database, upload staging, temp spill)
 data/
 # The automatic-ingest drop folder: datasets are never committed, the note is.

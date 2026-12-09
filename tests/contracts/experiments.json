@@ -41,7 +41,58 @@
    "type": "object"
   },
   "compute": {
-   "type": "object"
+   "type": "object",
+   "required": [
+    "duckdb_memory_gb",
+    "container_memory_gb",
+    "memory_source",
+    "temp_cap_bytes",
+    "threads",
+    "cpu_cores",
+    "debounce_ms",
+    "preview_cap_rows"
+   ],
+   "properties": {
+    "duckdb_memory_gb": {
+     "type": "integer",
+     "minimum": 1
+    },
+    "container_memory_gb": {
+     "type": [
+      "number",
+      "null"
+     ],
+     "minimum": 0
+    },
+    "memory_source": {
+     "enum": [
+      "DUCKDB_MEMORY_GB",
+      "CONTAINER_MEMORY_GB",
+      "cgroup",
+      "default"
+     ]
+    },
+    "temp_cap_bytes": {
+     "type": "integer",
+     "minimum": 1
+    },
+    "threads": {
+     "type": "integer",
+     "minimum": 1
+    },
+    "cpu_cores": {
+     "type": "integer",
+     "minimum": 1
+    },
+    "debounce_ms": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "preview_cap_rows": {
+     "type": "integer",
+     "minimum": 1
+    }
+   }
   }
  },
  "$defs": {

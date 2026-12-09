@@ -28,6 +28,12 @@ planner, which on the production file means 24 million rows of 99 columns -
 about 10 GB - held at once; and three narrow aggregates spill less than one
 wide one. The aggregate's SQL is untouched by Group-1, so its columns cannot
 change.
+
+**Derived version 3** writes :data:`~calosrv.db.ddl.EVENT_COLUMNS_V3`: Group-1
+under the hit-direction rule (no φ within 1 µm of the frame's axis, no θ
+within it of the origin, ``group1.DIRECTION_FLOOR_MM``), with φ taken of
+``y + 0.0, x + 0.0`` so a stored −0.0 cannot flip it to −π, and the counts of
+the hits that have a direction, which the feature means divide by.
 """
 
 from __future__ import annotations
@@ -38,9 +44,9 @@ import duckdb
 
 from ..db import group1, naming
 from ..db.ddl import (
-    COORD_SYSTEMS, EVENT_COLUMN_NAMES, EVENT_COLUMNS_V2, NETWORK_FRAME, SEG_STAT_COLUMNS, cam_bit,
+    COORD_SYSTEMS, EVENT_COLUMN_NAMES, EVENT_COLUMNS_V3, NETWORK_FRAME, SEG_STAT_COLUMNS, cam_bit,
     create_event_table, csv_model_column, drop_table, frame_code, group1_column, group1_columns,
-    raw_cam_columns,
+    group1_direction_columns, raw_cam_columns,
 )
 from ..db.naming import quote
 from .derive_proj import keep_predicate
@@ -181,15 +187,16 @@ def build(con: duckdb.DuckDBPyConnection, name: str, source: str) -> int:
     """Create ``event_<name>`` from the archive relation ``source``; returns the event count."""
     event_physical = naming.event_table(name)
     con.execute(drop_table(event_physical))
-    con.execute(create_event_table(event_physical, EVENT_COLUMNS_V2))
+    con.execute(create_event_table(event_physical, EVENT_COLUMNS_V3))
 
     expressions = event_expressions()
     aggregate = ",\n            ".join(f"{sql} AS {col}" for col, sql in expressions.items())
     missing = [c for c in EVENT_COLUMN_NAMES if c not in expressions and c not in CELL_COLUMNS]
     assert not missing, f"no source for event columns {missing}"
     group1_names = [n for n, _ in group1_columns(("a", "b"))]
+    group1_names += [n for n, _ in group1_direction_columns(("a", "b"))]
     names = [*EVENT_COLUMN_NAMES, *group1_names]
-    assert names == [n for n, _ in EVENT_COLUMNS_V2]
+    assert names == [n for n, _ in EVENT_COLUMNS_V3]
     select = ", ".join(
         f"coalesce(c.{col}, 0) AS {col}" if col in CELL_COLUMNS
         else f"g.{col}" if col in group1_names
@@ -233,7 +240,9 @@ def build(con: duckdb.DuckDBPyConnection, name: str, source: str) -> int:
             GROUP BY event_number
         ) c USING (event_number)
         LEFT JOIN (
-            {group1.scan_sql(source, keep_predicate(), GROUP1_MEMBERS)}
+            {group1.scan_sql(source, keep_predicate(), GROUP1_MEMBERS,
+                             direction_floor_mm=group1.DIRECTION_FLOOR_MM, normalise_zero=True,
+                             direction_counts=True)}
         ) g USING (event_number)
         """
     )

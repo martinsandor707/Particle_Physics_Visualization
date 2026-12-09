@@ -62,9 +62,9 @@ def get_statistics(
     preview: bool = Query(
         False,
         description=(
-            "Serve the hit table from the 10% unbiased sample for drag preview (above 2 M "
-            "hits). The response is marked exact=false; the event counts and the "
-            "negative-depth block stay exact."
+            "Serve the hit table from the drag-preview hash sample (10%, or fewer above "
+            "100 M hits) on tables above 2 M hits. The response is marked exact=false; "
+            "the event counts and the negative-depth block stay exact."
         ),
     ),
 ):
@@ -76,7 +76,8 @@ def get_statistics(
         )
     scope = showers.of(record, shower)
     statistics.require_frame(record, coord_system)
-    decision = sampling.decide(record, preview, settings.sample_percent)
+    decision = sampling.decide(record, preview, settings.sample_percent,
+                               cap_rows=settings.preview_cap_rows)
 
     scan, was_cached = statistics.describe_hits(
         con, record, spec, coord_system, scope, sampled=decision.sampled)
@@ -116,7 +117,7 @@ def get_statistics(
     # At most five rows of sixteen numbers, four splits and a dozen sentences, about
     # 6 KB whatever the selection. Measured as served all the same, and said if it misses.
     payload = respond([])
-    size = density.wire_size(payload)
+    size = density.budget_size(payload)
     if size >= density.RESPONSE_LIMIT:
         payload = respond([f"The statistics response measured {size:,} bytes against the "
                            f"{density.RESPONSE_LIMIT:,}-byte contract and is served as it is."])

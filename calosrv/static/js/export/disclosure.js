@@ -29,6 +29,7 @@
 import { formatSci, formatInt, formatSigned } from '../scale.js';
 import { frameMeanOverflowText } from '../panels/canonical_overlays.js';
 import { panelSymbols } from '../axis_symbols.js';
+import { percentValueText } from '../format.js';
 
 const PANELS = new Set(['xy', 'yz', 'xz']);
 
@@ -197,7 +198,7 @@ export function figureDisclosure(payload, panelId, state, extra = {}) {
       : null;
     out.push(percent === null
       ? 'Values are estimated from an unbiased sample, not the full selection.'
-      : `Values are estimated from a ${percent}% unbiased sample.`);
+      : `Values are estimated from a ${percentValueText(percent)}% unbiased sample.`);
   }
 
   void state;

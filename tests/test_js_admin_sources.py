@@ -238,6 +238,163 @@ out.summary = {
   localOnly: admin.sourcesSummary(rows(variant({ state: 'unchanged' })), { drop_folder: null, local: '/app/local' }),
   noRootsObject: admin.sourcesSummary(rows(variant({ state: 'unchanged' })), null),
 };
+
+// ---- Dataset folders, references, the live stage line, logs, Rebuild, the picker (W4-ADMIN-UI).
+const folder = (over = {}) => ({ parts: 16, bytes: 101_200_000_000, present: 16, incomplete: false, ...over });
+const withSource = (o, extra) => { const e = variant(o); e.source = { ...e.source, ...extra }; return e; };
+const dsRow = (dataset, o = {}) => one(withSource({ file: 'pion_hits_10x/', state: 'unchanged', ...o }, { dataset }));
+out.folder = {
+  whole: [dsRow(folder()).fileText, dsRow(folder()).incomplete],
+  short: [dsRow(folder({ present: 15, incomplete: true })).fileText, dsRow(folder({ present: 15, incomplete: true })).incomplete],
+  none: dsRow(folder({ present: 0, incomplete: true })).incomplete,
+  onePart: dsRow(folder({ parts: 1, bytes: 4_500_000_000 })).fileText,
+  small: [admin.sizeText(999_999_999), admin.sizeText(1_000_000_000), admin.sizeText(250_000), admin.sizeText(12_345_678),
+    admin.sizeText(99_999), admin.sizeText(100_000), admin.sizeText(null)],
+  file: [one(variant({ state: 'unchanged' })).fileText, one(variant({ state: 'unchanged' })).incomplete,
+    one(variant({ state: 'unchanged' })).dataset],
+  thousands: admin.datasetFileText('big/', folder({ parts: 12345, bytes: 5e9 })),
+};
+
+const refRow = (reference) => { const e = variant({ state: 'unchanged' }); e.reference = reference; return one(e); };
+out.reference = {
+  ok: refRow({ parts: 16, state: 'ok', detail: '16 parts are read in place from /app/ingest/pion_hits_10x/.' }).reference,
+  changed: refRow({ parts: 16, state: 'changed', detail: 'Part 3 changed since the ingest. It is served as ingested; Rebuild and Append are blocked until a Re-ingest.' }).reference,
+  missing: refRow({ parts: 16, state: 'missing', detail: 'Part 3 is missing.' }).reference,
+  none: refRow(null).reference,
+  unknownState: refRow({ parts: 1, state: 'odd', detail: 'x' }).reference,
+  absent: one(variant()).reference,
+};
+
+// The live stage line, and the durations it uses.
+out.durations = [0, 0.4, 45, 59.6, 60, 90, 719, 720, 3599, 3600, 6060, 7200, 36000.4, -1, null, NaN]
+  .map((v) => [v, admin.durationText(v)]);
+const live = (over = {}) => job('create_new', 'running', { stage_label: 'Archiving the Parquet parts', stage_detail: 'copying part 3 of 16',
+  stage_index: 4, stage_count: 11, stage_elapsed_s: 720, elapsed_s: 6060, ...over });
+out.stage = {
+  full: admin.stageLine(live()),
+  noDetail: admin.stageLine(live({ stage_detail: null })),
+  noClocks: admin.stageLine(live({ stage_elapsed_s: null, elapsed_s: null })),
+  seconds: admin.stageLine(live({ stage_elapsed_s: 45, elapsed_s: 45 })),
+  noLabel: admin.stageLine(live({ stage_label: '' })),
+  nothing: [admin.stageLine(null), admin.stageLine({})],
+};
+const liveText = (j) => admin.sourceJobText(one(variant({ job: j })));
+out.liveJob = {
+  create: liveText(live()),
+  retry: liveText(live({ mode: 'retry' })),
+  rebuild: liveText(live({ mode: 'rebuild' })),
+  reingest: liveText(live({ mode: 'reingest' })),
+  queued: liveText(live({ status: 'queued', progress: 0 })),
+  // A job that names no stage keeps today's wording.
+  unstaged: liveText(job('create_new', 'running')),
+  // A finished job keeps today's wording, whatever stage fields it carries.
+  done: liveText(live({ status: 'done', progress: 1 })),
+  failed: liveText(live({ status: 'failed', error: 'No space left.' })),
+};
+
+// The logs: the newest job of each table, and the rows of tables that only have a log.
+const logEntry = (job_id, table_name, status, over = {}) => ({ job_id, table_name, mode: 'create_new', status,
+  started_at: '2026-11-29T20:02:00+00:00', finished_at: status === 'running' ? null : '2026-11-29T21:10:00+00:00', bytes: 2048,
+  url: `/api/admin/ingest-logs/${job_id}`, json_url: `/api/admin/ingest-logs/${job_id}?format=json`, ...over });
+const logs = {
+  logs: [
+    logEntry('aaaaaaaaaaaaaaaa', 'changed_one', 'done'),
+    logEntry('bbbbbbbbbbbbbbbb', 'first_failed', 'failed'),
+    logEntry('cccccccccccccccc', 'first_unknown', 'unknown', { json_url: null, finished_at: null }),
+    logEntry('dddddddddddddddd', 'first_interrupted', 'interrupted'),
+    // Deleted after a failed re-ingest: a log of another mode is no first ingest (review W5 #6).
+    logEntry('2222222222222222', 'deleted_after_reingest', 'failed', { mode: 'reingest' }),
+    logEntry('eeeeeeeeeeeeeeee', 'deleted_later', 'done'),
+    logEntry('ffffffffffffffff', 'first_running', 'running'),
+    logEntry('1111111111111111', 'changed_one', 'failed', { started_at: '2026-11-01T10:00:00+00:00' }),
+  ],
+  latest: { changed_one: 'aaaaaaaaaaaaaaaa', first_failed: 'bbbbbbbbbbbbbbbb', first_unknown: 'cccccccccccccccc',
+    first_interrupted: 'dddddddddddddddd', deleted_later: 'eeeeeeeeeeeeeeee', first_running: 'ffffffffffffffff',
+    deleted_after_reingest: '2222222222222222' },
+};
+const served = { roots: payload.roots, experiments: [variant()] };
+out.logs = {
+  unread: one(variant()).log,
+  withLogs: admin.sourceRows(served, logs)[0].log,
+  noLog: admin.sourceRows({ roots: payload.roots, experiments: [variant({ table: 'no_log', name: 'No log' })] }, logs)[0].log,
+  noJsonSummary: admin.logLinks(logs, 'first_unknown'),
+  // A job under way links its own log, not the previous job's (review W5 #5).
+  activeJob: admin.logLinks(logs, 'changed_one', { job_id: '3333333333333333', status: 'running',
+    log: { url: '/api/admin/ingest-logs/3333333333333333', json_url: '/api/admin/ingest-logs/3333333333333333?format=json' } }),
+  finishedJob: admin.logLinks(logs, 'changed_one', { job_id: '3333333333333333', status: 'done',
+    log: { url: '/api/admin/ingest-logs/3333333333333333', json_url: null } }).url,
+  emptyList: admin.logLinks({ logs: [], latest: {} }, 'x'),
+  noTitle: admin.NO_LOG_TITLE,
+  byId: [admin.logEntry(logs, 'bbbbbbbbbbbbbbbb')?.table_name, admin.logEntry(logs, 'nope'), admin.logEntry(null, 'x'), admin.logEntry(logs, null)],
+};
+const only = admin.logOnlyRows(served, logs);
+out.logOnly = {
+  tables: only.map((r) => r.table_name),
+  chips: Object.fromEntries(only.map((r) => [r.table_name, r.badge])),
+  rows: only.map((r) => [r.table_name, r.logOnly, r.mode, r.log.url, r.log.json_url]),
+  detail: Object.fromEntries(only.map((r) => [r.table_name, r.detail])),
+  // A table that has an experiment row is never a log-only row, whatever its log says.
+  withRow: admin.logOnlyRows({ experiments: [variant({ table: 'first_failed', name: 'F' })] }, logs).map((r) => r.table_name),
+  none: [admin.logOnlyRows(null, null), admin.logOnlyRows({}, { logs: [], latest: {} }), admin.logOnlyRows(served, null)],
+  // A first ingest the server still has queued or running has a log and no summary: not "unfinished".
+  liveSet: admin.logOnlyRows(served, logs, new Set(['cccccccccccccccc'])).map((r) => r.table_name),
+  liveMap: admin.logOnlyRows(served, logs, new Map([['bbbbbbbbbbbbbbbb', 'first_failed']])).map((r) => r.table_name),
+};
+out.unsettled = {
+  complete: admin.unsettledLogs(logs, ['changed_one']),
+  noSummary: admin.unsettledLogs(logs, ['first_unknown']),
+  running: admin.unsettledLogs(logs, ['first_running']),
+  noLog: admin.unsettledLogs(logs, ['nowhere']),
+  unread: admin.unsettledLogs(null, ['changed_one']),
+  none: [admin.unsettledLogs(logs, []), admin.unsettledLogs(logs, null)],
+  bounds: [admin.LOG_SETTLE_READS, admin.LOG_SETTLE_MS],
+};
+
+// Which jobs ended since the last read: the logs list is read again for them, never every poll.
+const busyRow = (t, j) => ({ table_name: t, job: j });
+out.ended = {
+  first: (() => { const r = admin.endedJobTables(null, [busyRow('a', job('create_new', 'running')), busyRow('b', null)]);
+    return [r.ended, [...r.busy]]; })(),
+  stillRunning: (() => { const r = admin.endedJobTables(new Map([['a', 'j1']]), [busyRow('a', job('create_new', 'running'))]);
+    return [r.ended, [...r.busy]]; })(),
+  done: (() => { const r = admin.endedJobTables(new Map([['a', 'j1']]), [busyRow('a', job('create_new', 'done'))]);
+    return [r.ended, [...r.busy]]; })(),
+  failedRebuild: admin.endedJobTables(new Map([['a', 'j1']]), [busyRow('a', job('rebuild', 'failed'))]).ended,
+  neverBusy: admin.endedJobTables(new Map(), [busyRow('a', job('create_new', 'done'))]).ended,
+  gone: admin.endedJobTables(new Map([['a', 'j1']]), []).ended,
+  noJob: admin.endedJobTables(new Map([['a', 'j1']]), [busyRow('a', null)]).ended,
+  nulls: [admin.endedJobTables(null, null).ended, admin.endedJobTables(undefined, undefined).ended],
+};
+
+// Rebuild derived tables: the server's verdict is the button's.
+const rebuildRow = (rebuild) => ({ actions: { rebuild } });
+out.rebuild = {
+  available: admin.rebuildAction(rebuildRow(OFFER)),
+  refused: admin.rebuildAction(rebuildRow(refuse('Part 3 changed since the ingest. It is served as ingested; Rebuild and Append are blocked until a Re-ingest.'))),
+  refusedNoReason: admin.rebuildAction(rebuildRow({ available: false, reason: null })),
+  busy: admin.rebuildAction(rebuildRow(OFFER), true),
+  busyAndRefused: admin.rebuildAction(rebuildRow(refuse('A job for it is queued or running.')), true),
+  notRead: [admin.rebuildAction(undefined), admin.rebuildAction({}), admin.rebuildAction(null, false)],
+};
+
+// The summary with log-only rows, and the labels of the scan table (admin.js RESULT is private: read via the page test).
+out.summaryLogOnly = {
+  one: admin.sourcesSummary(rows(variant({ state: 'unchanged' })), { drop_folder: ROOT }, 1),
+  two: admin.sourcesSummary(rows(changedRow('a')), { drop_folder: ROOT }, 2),
+  onlyLogs: admin.sourcesSummary([], { drop_folder: ROOT }, 1),
+  zero: admin.sourcesSummary(rows(variant({ state: 'unchanged' })), { drop_folder: ROOT }, 0),
+};
+
+// The upload form's list of server files.
+out.picker = [
+  { path: '/app/ingest/x.parquet', relative: 'x.parquet', size_bytes: 2_911_002_110, format: 'parquet' },
+  { path: '/app/ingest/y.csv', relative: 'sub/y.csv', size_bytes: 52_000, format: 'csv' },
+  { path: '/app/ingest/pion_hits_10x', relative: 'pion_hits_10x/', size_bytes: 101_200_000_000, format: 'dataset', parts: 16 },
+  { path: '/app/ingest/one', relative: 'one/', size_bytes: 4_500_000_000, format: 'dataset', parts: 1 },
+  { path: '/app/ingest/short', relative: 'short/', size_bytes: 0, format: 'dataset', parts: 16,
+    problem: 'The dataset folder is incomplete: 15 of 16 parts present.' },
+  { path: '/app/ingest/bad', relative: 'bad/', size_bytes: 0, format: 'dataset', parts: null, problem: 'The manifest cannot be read.' },
+].map(admin.serverFileOption);
 console.log(JSON.stringify(out));
 """
 
@@ -256,7 +413,9 @@ def test_the_recording_reads_into_one_row_per_experiment(out):
     for _table, _name, state, badge, actions in out["recorded"]:
         assert state in ("unchanged", "touched", "changed", "missing", "untracked")
         assert badge["kind"] in ("changed", "failed", "busy", "current", "muted")
-        assert set(actions) == {"reingest", "retry"}
+        # ``rebuild`` joined with archive references (Wave 3): its reason says when a broken
+        # reference blocks it.
+        assert set(actions) == {"reingest", "retry", "rebuild"}
 
 
 def test_a_missing_or_empty_payload_gives_no_rows(out):
@@ -475,3 +634,172 @@ def test_the_summary_line_names_the_folder_it_has(out):
     assert s["noRoots"].startswith("No drop folder is set · ")
     assert s["noRootsObject"].startswith("No drop folder is set · ")
     assert s["localOnly"].startswith("Local folder /app/local · ")
+
+
+# ------------------------------------------------------------- W4-ADMIN-UI
+
+
+def test_a_dataset_folder_is_one_row_with_its_parts_and_size(out):
+    f = out["folder"]
+    assert f["whole"] == ["pion_hits_10x/ · 16 parts · 101.2 GB", None]
+    assert f["onePart"] == "pion_hits_10x/ · 1 part · 4.5 GB"
+    # Counts take the page's thousands separator (the locale of the test machine decides which).
+    assert f["thousands"] in ("big/ · 12,345 parts · 5.0 GB", "big/ · 12\u202f345 parts · 5.0 GB",
+                              "big/ · 12.345 parts · 5.0 GB", "big/ · 12 345 parts · 5.0 GB")
+    # A plain file reads as its own name, with no chip.
+    assert f["file"] == ["hits_all_models.parquet", None, None]
+
+
+def test_an_incomplete_folder_says_how_many_parts_are_present(out):
+    f = out["folder"]
+    assert f["short"] == ["pion_hits_10x/ · 16 parts · 101.2 GB", "incomplete: 15 of 16 parts present"]
+    assert f["none"] == "incomplete: 0 of 16 parts present"
+
+
+def test_sizes_are_gigabytes_of_ten_to_the_ninth_as_the_server_writes_them(out):
+    # `ingest/dataset_folder.py` size_text: GB from 10^9, MB below, two decimals from 100 000, else bytes.
+    assert out["folder"]["small"] == ["1000.0 MB", "1.0 GB", "0.25 MB", "12.3 MB", "99,999 bytes", "0.10 MB", ""]
+
+
+def test_each_reference_state_has_its_own_mark(out):
+    r = out["reference"]
+    # Read in place: a quiet note with the sentence as its title, never a chip, never a second line.
+    assert r["ok"] == {"text": "read in place", "kind": "note", "showDetail": False,
+                       "title": "16 parts are read in place from /app/ingest/pion_hits_10x/."}
+    # Changed is a warn chip, missing a danger chip; both put the server's sentence in the row.
+    assert (r["changed"]["text"], r["changed"]["kind"], r["changed"]["showDetail"]) == ("source changed", "changed", True)
+    assert "Rebuild and Append are blocked until a Re-ingest" in r["changed"]["title"]
+    assert r["missing"] == {"text": "source missing", "kind": "failed", "showDetail": True,
+                            "title": "Part 3 is missing."}
+    assert r["none"] is None and r["unknownState"] is None and r["absent"] is None
+
+
+def test_durations_read_in_seconds_minutes_and_hours(out):
+    d = dict((str(k), v) for k, v in out["durations"])
+    assert d["0"] == "0 s" and d["45"] == "45 s" and d["0.4"] == "0 s"
+    assert d["59.6"] == "1 min" and d["60"] == "1 min" and d["90"] == "2 min"
+    assert d["719"] == "12 min" and d["720"] == "12 min" and d["3599"] == "1 h"
+    assert d["3600"] == "1 h" and d["6060"] == "1 h 41 min" and d["7200"] == "2 h" and d["36000.4"] == "10 h"
+    # Nothing for a duration that is not one.
+    assert d["-1"] == "" and d["None"] == ""
+
+
+def test_a_running_job_line_names_the_stage_its_detail_and_both_clocks(out):
+    s = out["stage"]
+    assert s["full"] == ("Archiving the Parquet parts · copying part 3 of 16 · 12 min in this stage · "
+                         "1 h 41 min in all")
+    assert s["noDetail"] == "Archiving the Parquet parts · 12 min in this stage · 1 h 41 min in all"
+    assert s["noClocks"] == "Archiving the Parquet parts · copying part 3 of 16"
+    assert s["seconds"] == "Archiving the Parquet parts · copying part 3 of 16 · 45 s in this stage · 45 s in all"
+    assert s["noLabel"] == "" and s["nothing"] == ["", ""]
+
+
+def test_the_row_shows_that_line_while_a_job_runs_and_keeps_todays_wording_otherwise(out):
+    j = out["liveJob"]
+    line = ("Archiving the Parquet parts · copying part 3 of 16 · 12 min in this stage · 1 h 41 min in all")
+    assert j["create"] == line and j["retry"] == line and j["rebuild"] == line
+    # A re-ingest keeps saying what it is served from while it runs.
+    assert j["reingest"] == f"{line} — served from its previous data until the new tables verify"
+    assert j["queued"] == "Waiting for the ingest worker"
+    assert j["unstaged"] == "Ingesting (42%)"
+    assert j["done"] == "Ingested — ready"
+    assert j["failed"] == "Failed: No space left."
+
+
+def test_a_row_offers_the_log_of_its_tables_newest_job(out):
+    log = out["logs"]
+    assert log["unread"] is None, "nothing is claimed before the logs list has been read"
+    assert log["withLogs"] == {"available": True, "job_id": "aaaaaaaaaaaaaaaa", "status": "done",
+                               "url": "/api/admin/ingest-logs/aaaaaaaaaaaaaaaa",
+                               "json_url": "/api/admin/ingest-logs/aaaaaaaaaaaaaaaa?format=json"}
+    assert log["noLog"] == {"available": False, "title": "No ingest log yet: logs are kept from this version on."}
+    assert log["noTitle"] == log["noLog"]["title"]
+    # A job that wrote no summary has the log alone.
+    assert log["noJsonSummary"]["json_url"] is None and log["noJsonSummary"]["url"].endswith("cccccccccccccccc")
+    assert log["emptyList"]["available"] is False
+    assert log["byId"] == ["first_failed", None, None, None]
+    assert log["activeJob"]["url"] == "/api/admin/ingest-logs/3333333333333333"
+    assert log["activeJob"]["json_url"].endswith("3333333333333333?format=json")
+    assert log["finishedJob"] == "/api/admin/ingest-logs/aaaaaaaaaaaaaaaa"
+
+
+def test_a_table_whose_first_ingest_failed_gets_a_row_of_its_own(out):
+    only = out["logOnly"]
+    # Failed, unknown and interrupted yes; done (deleted later) and running no; changed_one has a row.
+    assert only["tables"] == ["first_failed", "first_unknown", "first_interrupted"]
+    assert only["chips"]["first_failed"] == {"text": "first ingest failed", "kind": "failed"}
+    assert only["chips"]["first_unknown"] == {"text": "first ingest did not finish", "kind": "failed"}
+    assert only["chips"]["first_interrupted"] == {"text": "first ingest did not finish", "kind": "failed"}
+    assert only["rows"][0] == ["first_failed", True, "create_new", "/api/admin/ingest-logs/bbbbbbbbbbbbbbbb",
+                               "/api/admin/ingest-logs/bbbbbbbbbbbbbbbb?format=json"]
+    assert only["rows"][1][4] is None
+    assert only["detail"]["first_failed"] == ("Ingest log of the ingest, started 2026-11-29 20:02 UTC, "
+                                              "finished 2026-11-29 21:10 UTC.")
+    assert only["detail"]["first_interrupted"].startswith("Ingest log of the ingest, started")
+    assert "deleted_after_reingest" not in only["tables"], "only a first ingest leaves a log-only row"
+    assert "finished" not in only["detail"]["first_unknown"]
+    assert only["withRow"] == ["first_unknown", "first_interrupted"], "a table with an experiment row is not log-only"
+    assert only["none"] == [[], [], []]
+
+
+def test_the_logs_are_read_again_only_when_a_job_has_ended(out):
+    e = out["ended"]
+    assert e["first"] == [[], [["a", "j1"]]]
+    assert e["stillRunning"] == [[], [["a", "j1"]]]
+    assert e["done"] == [["a"], []]
+    assert e["failedRebuild"] == ["a"], "any mode: every job writes a log"
+    assert e["neverBusy"] == [] and e["gone"] == [] and e["noJob"] == ["a"]
+    assert e["nulls"] == [[], []]
+
+
+def test_rebuild_is_shut_with_the_servers_reason(out):
+    r = out["rebuild"]
+    assert r["available"] == {"disabled": False, "reason": None,
+                              "title": "Re-derive every table of this experiment from its Parquet archive, atomically."}
+    sentence = ("Part 3 changed since the ingest. It is served as ingested; Rebuild and Append are blocked until a "
+                "Re-ingest.")
+    assert r["refused"] == {"disabled": True, "title": sentence, "reason": sentence}
+    assert r["refusedNoReason"]["disabled"] is True and r["refusedNoReason"]["reason"]
+    # Its own rebuild under way says so, and does not repeat the server's "a job is active".
+    assert r["busy"] == {"disabled": True, "title": "A rebuild of this experiment is under way.", "reason": None}
+    assert r["busyAndRefused"]["reason"] is None
+    assert all(n["disabled"] is False for n in r["notRead"]), "before the sources are read, Rebuild is as it was"
+
+
+def test_the_summary_counts_first_ingests_that_did_not_finish(out):
+    s = out["summaryLogOnly"]
+    assert s["zero"] == "Drop folder /app/ingest · Every experiment with a tracked source matches its file on disk."
+    assert s["one"] == ("Drop folder /app/ingest · Every experiment with a tracked source matches its file on disk. "
+                        "1 first ingest did not finish, with no experiment (log below).")
+    assert "2 first ingests did not finish" in s["two"] and "1 experiment has a newer file on disk" in s["two"]
+    assert s["onlyLogs"] == "Drop folder /app/ingest · 1 first ingest did not finish, with no experiment (log below)."
+
+
+def test_the_server_file_picker_lists_a_dataset_folder_as_one_entry(out):
+    parquet, csv, dataset, one_part, short, bad = out["picker"]
+    assert parquet == {"value": "/app/ingest/x.parquet", "format": "parquet", "label": "x.parquet — 2.9 GB",
+                       "disabled": False, "title": ""}
+    assert csv["label"] == "sub/y.csv — 52,000 bytes" and csv["format"] == "csv"
+    assert dataset["value"] == "/app/ingest/pion_hits_10x" and dataset["format"] == "dataset"
+    assert dataset["label"] == "pion_hits_10x/ · 16 parts · 101.2 GB" and dataset["disabled"] is False
+    assert one_part["label"] == "one/ · 1 part · 4.5 GB"
+    # A folder with a part missing, or a manifest that cannot be read, is listed with the server's sentence, not offered.
+    assert short["disabled"] is True and short["label"].endswith("incomplete: 15 of 16 parts present.")
+    assert short["title"] == "The dataset folder is incomplete: 15 of 16 parts present."
+    assert bad["disabled"] is True and "manifest cannot be read" in bad["label"]
+
+
+def test_a_first_ingest_the_server_still_runs_is_not_called_unfinished(out):
+    only = out["logOnly"]
+    assert only["liveSet"] == ["first_failed", "first_interrupted"]
+    assert only["liveMap"] == ["first_unknown", "first_interrupted"]
+
+
+def test_a_log_is_complete_only_with_its_summary_and_an_end(out):
+    u = out["unsettled"]
+    assert u["complete"] == []
+    # Listed before its summary is written, still running, absent, or the list not read: read again.
+    assert u["noSummary"] == ["first_unknown"] and u["running"] == ["first_running"]
+    assert u["noLog"] == ["nowhere"] and u["unread"] == ["changed_one"]
+    assert u["none"] == [[], []]
+    assert u["bounds"] == [5, 1500]

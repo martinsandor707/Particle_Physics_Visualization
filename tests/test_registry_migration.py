@@ -119,8 +119,12 @@ def test_the_derived_version_and_capabilities_round_trip():
     assert back.derived_status == "current"
 
 
-def test_the_source_info_column_is_appended_last_and_round_trips():
-    assert REGISTRY_SCHEMA[-1] == ("source_info", "VARCHAR")
+def test_the_source_info_column_is_appended_and_round_trips():
+    # Columns are only ever appended: source_info came after capabilities, and
+    # the preview sample's fraction after it.
+    names = [n for n, _ in REGISTRY_SCHEMA]
+    assert ("source_info", "VARCHAR") in REGISTRY_SCHEMA
+    assert names.index("capabilities") < names.index("source_info") < names.index("sample_fraction")
     con = _legacy_database()
     registry.ensure_registry(con)
     assert "source_info" in {r[0] for r in con.execute(
@@ -139,6 +143,28 @@ def test_the_source_info_column_is_appended_last_and_round_trips():
     assert con.execute("SELECT source_info FROM experiment WHERE table_name = 'plain'"
                        ).fetchone()[0] is None
 
+
+
+def test_the_sample_fraction_column_is_appended_last_and_old_rows_read_none():
+    """The hash preview sample stores its share; a row written before it reads None (legacy 10%)."""
+    assert REGISTRY_SCHEMA[-1] == ("sample_fraction", "DOUBLE")
+    con = duckdb.connect()
+    # A registry as the source-tracking release left it: every column but the last.
+    con.execute('CREATE TABLE "experiment" (\n    ' + ",\n    ".join(
+        f"{n} {t}" for n, t in REGISTRY_SCHEMA[:-1]) + "\n);")
+    con.execute('INSERT INTO "experiment" (table_name, display_name, status, n_hits, has_sample) '
+                "VALUES ('older', 'older', 'ready', 24161893, true)")
+    registry.ensure_registry(con)
+    assert "sample_fraction" in {r[0] for r in con.execute(
+        "SELECT column_name FROM information_schema.columns WHERE table_name = 'experiment'"
+    ).fetchall()}
+    older = registry.get_experiment(con, "older")
+    assert older.has_sample and older.sample_fraction is None
+    registry.upsert(con, registry.ExperimentRecord(table_name="hashed", status=registry.STATUS_READY,
+                                                   has_sample=True, sample_fraction=0.0452))
+    assert registry.get_experiment(con, "hashed").sample_fraction == 0.0452
+    registry.upsert(con, registry.ExperimentRecord(table_name="plain"))
+    assert registry.get_experiment(con, "plain").sample_fraction is None
 
 def _ready_row(con, name: str, schema_name: str | None, version: int | None,
                derived_version: int | None = None) -> None:

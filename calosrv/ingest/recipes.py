@@ -5,7 +5,9 @@ Everything after the archive is per kind. ``pipeline.run_ingest`` and
 dispatches on the input schema's kind:
 
 * **two-shower hits** - lattice, projection, event table with Group-1, layers,
-  profiles, preview sample, verification (derived version 2);
+  profiles, preview sample, verification (derived version 3). A
+  ``hits_all_models`` v2 archive first gets its per-shower entry points
+  (``frames.py``), from which its read view rebuilds the frame columns;
 * **single-shower hits** - the same tables in the single-shower layout, plus
   the species facts the catalogue advertises (derived version 1);
 * **single-shower events** - the feature table alone: no hits, no lattice.
@@ -33,7 +35,7 @@ from ..db.schemas import InputSchema
 from ..errors import IngestError
 from . import (
     derive_events, derive_events_single, derive_features, derive_layers, derive_profiles,
-    derive_proj, formats, lattice_fit, verify as verify_mod, verify_events, verify_single,
+    derive_proj, formats, frames, lattice_fit, verify as verify_mod, verify_events, verify_single,
 )
 from .result import IngestResult, _Stopwatch
 from .source_check import SourceCheck
@@ -41,42 +43,53 @@ from .source_check import SourceCheck
 log = logging.getLogger(__name__)
 
 #: Ordered stages per kind, as (key, label, weight). The weights are rough
-#: shares of wall time and only turn a stage into a percentage.
+#: shares of wall time and only turn a stage into a percentage. ``validate``
+#: (the source's checks, part by part for a dataset folder) and ``commit``
+#: (the transaction and the manifest) frame every kind's derive.
 STAGES_BY_KIND: dict[str, tuple[tuple[str, str, float], ...]] = {
     KIND_TWO_SHOWER: (
-        ("archive", "Writing the Parquet archive", 0.42),
+        ("validate", "Validating the source", 0.01),
+        ("archive", "Writing the Parquet archive", 0.40),
+        # A v2 archive only: the entry points its read view rebuilds the frames from.
+        ("frames", "Rebuilding the per-shower frames (P₀)", 0.01),
         ("lattice", "Measuring the detector lattice", 0.03),
         ("projection", "Building the projection table", 0.16),
         ("events", "Building per-event statistics", 0.15),
         ("layers", "Building the per-layer table", 0.03),
         ("profiles", "Splatting the depth and radial profiles", 0.10),
         ("sample", "Building the preview sample", 0.03),
-        ("verify", "Verifying the ingested data", 0.08),
+        ("verify", "Verifying the ingested data", 0.07),
+        ("commit", "Committing", 0.01),
     ),
     KIND_SINGLE_HITS: (
-        ("archive", "Writing the Parquet archive (sorted by event)", 0.25),
+        ("validate", "Validating the source", 0.01),
+        ("archive", "Writing the Parquet archive (sorted by event)", 0.24),
         ("lattice", "Measuring the detector lattice", 0.02),
         ("projection", "Building the projection table", 0.10),
         ("events", "Building per-event statistics", 0.15),
         ("layers", "Building the per-layer table", 0.03),
         ("profiles", "Splatting the depth and radial profiles", 0.30),
         ("sample", "Building the preview sample", 0.02),
-        ("verify", "Verifying the ingested data", 0.13),
+        ("verify", "Verifying the ingested data", 0.12),
+        ("commit", "Committing", 0.01),
     ),
     KIND_SINGLE_EVENTS: (
-        ("archive", "Writing the Parquet archive", 0.50),
+        ("validate", "Validating the source", 0.01),
+        ("archive", "Writing the Parquet archive", 0.49),
         ("features", "Building the event feature table", 0.30),
-        ("verify", "Verifying the ingested data", 0.20),
+        ("verify", "Verifying the ingested data", 0.19),
+        ("commit", "Committing", 0.01),
     ),
 }
 
 
 def stages(kind: str | None, rebuild: bool = False) -> tuple[tuple[str, str, float], ...]:
-    """The stage table of ``kind``; a rebuild drops the archive stage and renormalises."""
+    """The stage table of ``kind``; a rebuild reads no source, so it drops the
+    validate and archive stages and renormalises."""
     table = STAGES_BY_KIND.get(kind or KIND_TWO_SHOWER, STAGES_BY_KIND[KIND_TWO_SHOWER])
     if not rebuild:
         return table
-    rest = tuple(s for s in table if s[0] != "archive")
+    rest = tuple(s for s in table if s[0] not in ("validate", "archive"))
     total = sum(weight for *_, weight in rest) or 1.0
     return tuple((key, label, weight / total) for key, label, weight in rest)
 
@@ -94,6 +107,9 @@ class DeriveContext:
     progress: Callable[[str, str], None]
     part_rows: int | None = None
     check: SourceCheck | None = None
+    #: The TEMP table of the showers' entry points while a frames-rebuilt
+    #: derive runs (``frames.build_p0_table``); None otherwise.
+    p0_table: str | None = None
 
     @property
     def kind(self) -> str:
@@ -104,11 +120,26 @@ class DeriveContext:
         return self.record.table_name
 
     @property
-    def relation(self) -> str:
-        return archive.relation_sql(archive.part_paths(self.settings, self.name, self.manifest))
+    def stored_relation(self) -> str:
+        """The archive's stored columns, exactly as written: for the steps that read no other.
 
-    def stage(self, key: str) -> None:
-        self.progress(key, self.kind)
+        Copied parts as written, referenced ones through the projection a copy
+        would have written (``archive.read_relation``).
+        """
+        return archive.read_relation(self.settings, self.name, self.manifest)
+
+    @property
+    def relation(self) -> str:
+        """The archive as every derive step reads it: the stored columns, plus what a
+        ``hits_all_models`` v2 file leaves out - its derivable columns and, once
+        the P0 table exists, its rebuilt per-shower frames."""
+        frame_sql = frames.frame_columns(self.p0_table) if self.p0_table is not None else None
+        return archive.read_relation(self.settings, self.name, self.manifest,
+                                     derived=self.schema.derived_on_read, frames=frame_sql)
+
+    def stage(self, key: str, detail: str | None = None, fraction: float | None = None) -> None:
+        """Report a stage; ``detail`` says where in it ("part 3 of 16"), ``fraction`` how far."""
+        self.progress(key, self.kind, detail, fraction)
 
     @property
     def source_format(self) -> str:
@@ -132,7 +163,8 @@ def derive(ctx: DeriveContext) -> IngestResult:
 
 def _lattice(ctx: DeriveContext):
     ctx.stage("lattice")
-    lattice = lattice_fit.measure_lattice(ctx.con, ctx.relation)
+    # x, y and z only: stored in every layout, so no view is needed.
+    lattice = lattice_fit.measure_lattice(ctx.con, ctx.stored_relation)
     pitch = lattice_fit.layer_pitch(lattice.z.coords)
     # Persist the lattice before the derived tables are verified: the
     # lattice-bounds check reads it, and would otherwise skip itself silently.
@@ -152,11 +184,20 @@ def _layers_and_profiles(ctx: DeriveContext, pitch: float, footprint) -> dict[st
     return profiles
 
 
-def _sample(ctx: DeriveContext) -> int:
+def _sample(ctx: DeriveContext, n_hits: int) -> int:
+    """Build the preview sample of ``n_hits`` projected hits; record the share it keeps.
+
+    The fraction goes on the record, because the readers scale the preview by
+    the experiment's own ``1/p`` (``query/sampling.decide``). Without a sample
+    there is no fraction, so a stale one never outlives the table it described.
+    """
+    ctx.record.sample_fraction = None
     if not ctx.build_sample:
         return 0
     ctx.stage("sample")
-    rows = derive_proj.build_sample(ctx.con, ctx.name, ctx.settings.sample_percent)
+    rows, fraction = derive_proj.build_sample(ctx.con, ctx.name, ctx.settings.preview_cap_rows,
+                                              n_hits)
+    ctx.record.sample_fraction = fraction if rows > 0 else None
     ctx.watch.mark("sample")
     return rows
 
@@ -218,7 +259,56 @@ def _apply_bounds(record: registry.ExperimentRecord, bounds: dict[str, Any]) -> 
 
 # ---------------------------------------------------------------- recipes --
 
+def _with_frames(ctx: DeriveContext, recipe: Callable[[DeriveContext], IngestResult]) -> IngestResult:
+    """Run ``recipe`` with the P0 table of a frames-rebuilt archive, and drop it afterwards.
+
+    The table is built once, from the stored columns, before the first step
+    that reads a frame column. It is dropped when the recipe ends, whether it
+    returns or raises. Inside ``rebuild_atomic``'s or ``reingest_atomic``'s
+    transaction a failed step leaves the transaction aborted, which refuses
+    the DROP; the TEMP table then goes with the caller's ROLLBACK, so the
+    refusal is logged and the recipe's own error is the one that propagates.
+    """
+    if not ctx.schema.frames_rebuilt:
+        return recipe(ctx)
+    ctx.stage("frames")
+    table = frames.p0_table_name(ctx.name)
+    n_showers = frames.build_p0_table(ctx.con, ctx.stored_relation, table)
+    ctx.p0_table = table
+    log.info("Entry points P0 of %s shower(s) of %r built for the frame rebuild", f"{n_showers:,}",
+             ctx.name)
+    ctx.watch.mark("frames")
+    try:
+        return recipe(ctx)
+    finally:
+        ctx.p0_table = None
+        try:
+            frames.drop_p0_table(ctx.con, table)
+        except duckdb.Error as exc:
+            log.info("P0 table %s not dropped (%s); the transaction's rollback removes it",
+                     table, exc)
+
+
 def derive_two_shower(ctx: DeriveContext) -> IngestResult:
+    return _with_frames(ctx, _derive_two_shower)
+
+
+def _momentum_bin_notice(ctx: DeriveContext, verification: verify_mod.VerificationResult,
+                         bins: dict[str, Any]) -> None:
+    """Say how the momentum bins were obtained: derived on read, or as the producer wrote them."""
+    derived = dict(ctx.schema.derived_on_read)
+    if "incoming_momentum_bin_A" in derived:
+        verification.notice(
+            "momentum_bin_rule",
+            f"The file does not carry incoming_momentum_bin_A/B ({ctx.schema.label}); the bins "
+            "are derived as ⌊incoming_momentum⌋ when the archive is read.")
+    elif bins["n_off_rule"]:
+        verification.warn("momentum_bin_rule",
+                          f"incoming_momentum_bin_A/B differ from ⌊incoming_momentum⌋ in "
+                          f"{bins['n_off_rule']:,} shower(s); the bins are kept as written.")
+
+
+def _derive_two_shower(ctx: DeriveContext) -> IngestResult:
     con, name, record = ctx.con, ctx.name, ctx.record
     lattice, pitch = _lattice(ctx)
 
@@ -236,7 +326,7 @@ def derive_two_shower(ctx: DeriveContext) -> IngestResult:
     ctx.watch.mark("events")
 
     profiles = _layers_and_profiles(ctx, pitch, footprint)
-    sample_rows = _sample(ctx)
+    sample_rows = _sample(ctx, sanitation.kept_rows)
 
     ctx.stage("verify")
     verification = verify_mod.verify(
@@ -244,13 +334,12 @@ def derive_two_shower(ctx: DeriveContext) -> IngestResult:
         lattice_n=(lattice.x.n, lattice.y.n, lattice.z.n),
         depth_mm=float(lattice.z.hi - lattice.z.lo),
         source_format=ctx.source_format, lattice=lattice, removed_rows=sanitation.removed,
+        schema=ctx.schema,
+        rebuild_check=(ctx.manifest.source_dataset or {}).get("rebuild_check"),
     )
     verify_mod.check_derived(verification, con, name, ("a", "b"), profiles)
     bins = momentum_bins(con, name, two=True)
-    if bins["n_off_rule"]:
-        verification.warn("momentum_bin_rule",
-                          f"incoming_momentum_bin_A/B differ from ⌊incoming_momentum⌋ in "
-                          f"{bins['n_off_rule']:,} shower(s); the bins are kept as written.")
+    _momentum_bin_notice(ctx, verification, bins)
     ctx.watch.mark("verify")
 
     counts = con.execute(
@@ -294,7 +383,7 @@ def derive_single_hits(ctx: DeriveContext) -> IngestResult:
     ctx.watch.mark("events")
 
     profiles = _layers_and_profiles(ctx, pitch, footprint)
-    sample_rows = _sample(ctx)
+    sample_rows = _sample(ctx, sanitation.kept_rows)
 
     ctx.stage("verify")
     verification = verify_single.verify_single(
@@ -355,6 +444,7 @@ def derive_single_events(ctx: DeriveContext) -> IngestResult:
     record.lattice = None
     record.frame_bounds = None
     record.has_sample = False
+    record.sample_fraction = None
     record.cell_e_max = record.cell_e_p999 = None
     record.n_cells = record.n_split_cells = record.n_ab_rows = 0
     record.capabilities = {

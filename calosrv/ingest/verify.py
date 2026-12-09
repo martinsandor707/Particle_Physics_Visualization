@@ -15,19 +15,27 @@ layers, that ``*_true`` is the shower's own incident momentum or polar angle,
 and that per-shower network outputs are constant within a shower. The
 distance between the D-frame's two anchor definitions is measured here too
 and reported, never judged.
+
+A ``hits_all_models`` v2 file carries no frame columns: calosrv rebuilds them
+(``frames.py``), so the P0, rotation and layer checks then compare calosrv with
+itself and are kept as self-checks. The comparison with the producer's own
+columns was made by the packer before it dropped them; its ``rebuild_check``
+from the dataset manifest is reported beside them, never judged here.
 """
 
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import duckdb
 
 from ..db import naming
-from ..db.ddl import CSV_FRAMES, MODEL_FIELDS, MODELS, csv_model_column
+from ..db.ddl import CSV_FRAMES, FRAME_REBUILT, MODEL_FIELDS, MODELS, csv_model_column
 from ..db.naming import quote
+from ..db.schemas import InputSchema
 from ..grid import frame as frame_mod
 from ..grid.lattice import Lattice
 from ..text import typographic
@@ -85,20 +93,35 @@ def _exceeds(value, tolerance: float) -> bool:
     return value is not None and not (float(value) <= tolerance)
 
 
-def _archive_checks(con: duckdb.DuckDBPyConnection, source: str, pitch: float) -> dict:
+def model_columns(schema: InputSchema | None = None) -> list[str]:
+    """The network columns the archive's read view holds, in the v1 file order.
+
+    All 54 for v1 (and when no schema is given). A v2 file carries 32 of them
+    and its read view derives four truths, so 36 are checked: the 18
+    energy-weighted maps are simply absent.
+    """
+    every = [csv_model_column(m, f, k) for m in MODELS for f in CSV_FRAMES for k in MODEL_FIELDS]
+    if schema is None:
+        return every
+    held = set(schema.names) | {name for name, _ in schema.derived_on_read}
+    return [c for c in every if c in held]
+
+
+def _archive_checks(con: duckdb.DuckDBPyConnection, source: str, pitch: float,
+                    schema: InputSchema | None = None) -> dict:
     """One ungrouped scan of the archive computing every row-level contract.
 
     Only rows the sanitiser keeps are examined: a row it drops - a missing or
     non-finite energy or coordinate, a bad origin - is already removed and
     counted there, and failing the whole ingest on it would make those counters
     unreachable on a ready experiment. The model columns come from the model
-    schema itself, so the hit ``energy`` is never mistaken for a network output.
+    schema itself, so the hit ``energy`` is never mistaken for a network output,
+    and only those the relation holds are read.
     """
-    model_columns = [csv_model_column(m, f, k) for m in MODELS for f in CSV_FRAMES
-                     for k in MODEL_FIELDS]
+    model_columns_held = model_columns(schema)
     finite = {
         c: f"count(*) FILTER (WHERE {quote(c)} IS NULL OR NOT isfinite({quote(c)}))"
-        for c in model_columns
+        for c in model_columns_held
     }
     theta = _own("incoming_theta_A", "incoming_theta_B")
     phi = _own("incoming_phi_A", "incoming_phi_B")
@@ -165,18 +188,23 @@ def check_rows(
 ) -> int:
     """Every data row of the source reached the archive; returns the archive's rows.
 
-    The part just written holds the source's rows, and the manifest agrees
-    with the parts actually on disk (an append adds one part to several).
+    The parts just written hold the source's rows, and the manifest agrees
+    with the parts actually on disk (an append adds one part to several). A
+    dataset folder's rows are its listed parts' footers summed, which the
+    check before the load matched to its manifest, part by part.
     """
     n_parquet = int(con.execute(f"SELECT count(*) FROM {archive_source}").fetchone()[0])
     result.values["archive_rows"] = n_parquet
-    expected = (formats.count_rows(con, source, source_format)
-                if source is not None and source.is_file() else None)
+    folder = source_format == formats.DATASET
+    readable = source is not None and (source.is_dir() if folder else source.is_file())
+    expected = formats.count_rows(con, source, source_format) if readable else None
     if n_parquet != archive_rows:
         result.fail("archive_row_count",
                     f"The archive manifest lists {archive_rows:,} rows but its parts hold {n_parquet:,}.")
     elif expected is not None and part_rows is not None and expected != part_rows:
         result.fail("archive_row_count",
+                    f"The dataset folder's parts hold {expected:,} data rows but their archive "
+                    f"parts hold {part_rows:,}." if folder else
                     f"The source file holds {expected:,} data rows but its archive part holds "
                     f"{part_rows:,}.")
     else:
@@ -362,6 +390,60 @@ def check_derived(
             f"No comb in the pooled profiles (lag-1 {measured}; a comb is below {threshold:+.2f})."))
 
 
+def _micrometres(value) -> str | None:
+    """A packer figure in mm as a µm phrase, or None when it is missing or not a finite number."""
+    if isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return f"{number * 1000.0:.3g} µm" if math.isfinite(number) else None
+
+
+def report_frame_rebuild(result: VerificationResult, rebuild_check: dict | None) -> None:
+    """Say that the frame columns are calosrv's rebuild, and what the packer measured.
+
+    ``rebuild_check`` is the packer's block: ``{"tolerance_mm": ..., "columns":
+    {column: {"max_abs_mm", "float32_differs", "rows_over_tolerance"}}}``. It
+    is stored as it came and quoted per column in µm; the packer refuses a file
+    above its tolerance, so it is reported, never judged again here.
+    """
+    result.values["frames_rebuilt"] = True
+    result.values["rebuild_check"] = rebuild_check
+    rule = ("The per-shower frame columns (x/y/z_trans, x/y/z_local) are not in the file: "
+            "calosrv rebuilt them from x, y, z, the energy and each shower's (θ, φ), with P₀ the "
+            "energy-weighted centroid of the shower's first populated layer, so the P₀, rotation "
+            "and layer checks compare calosrv with itself.")
+    columns = rebuild_check.get("columns") if isinstance(rebuild_check, dict) else None
+    if not columns:
+        result.notice("frame_rebuild",
+                      f"{rule} No packer check of the rebuild against the producer's columns "
+                      "came with the file.")
+        return
+    if not isinstance(columns, dict):
+        # A manifest from another packer: the block is quoted as it came, never trusted to
+        # parse, so a malformed one costs a sentence, not the ingest after its whole derive.
+        result.notice("frame_rebuild",
+                      f"{rule} The file's packer check of the rebuild could not be read "
+                      "(its columns are not a table), so it is not quoted.")
+        return
+    # The frame columns' own order, whatever order the manifest's JSON keeps them in.
+    order = [c for c in FRAME_REBUILT if c in columns] + sorted(str(c) for c in columns
+                                                                if c not in FRAME_REBUILT)
+    parts = []
+    for column in order:
+        entry = columns[column]
+        worst = _micrometres(entry.get("max_abs_mm") if isinstance(entry, dict) else None)
+        parts.append(f"{column} {worst}" if worst is not None else f"{column} not reported")
+    tolerance_text = (_micrometres(rebuild_check.get("tolerance_mm"))
+                      or "a tolerance it does not state")
+    result.notice("frame_rebuild", typographic(
+        f"{rule} The packer compared the same rebuild with the producer's columns before it "
+        f"dropped them: largest difference {', '.join(parts)}, against its tolerance of "
+        f"{tolerance_text}."))
+
+
 def verify(
     con: duckdb.DuckDBPyConnection,
     name: str,
@@ -375,6 +457,9 @@ def verify(
     source_format: str = "csv",
     lattice: Lattice | None = None,
     removed_rows: int = 0,
+    *,
+    schema: InputSchema | None = None,
+    rebuild_check: dict | None = None,
 ) -> VerificationResult:
     """Check the archive and the derived tables against the source and each other.
 
@@ -382,6 +467,11 @@ def verify(
     of ``frame_checks.py``, which need the front face and a cell footprint;
     ``removed_rows`` is what the sanitiser dropped, which decides whether a
     P0 that is not the first-layer centroid fails the ingest or only warns.
+    ``schema`` is the archive's layout: it decides which network columns the
+    finiteness check reads and whether the frame columns were rebuilt here,
+    in which case ``rebuild_check`` - the packer's comparison with the
+    producer's columns, from the dataset manifest - is reported beside the
+    self-checks.
     """
     result = VerificationResult()
     proj_physical = naming.proj_table(name)
@@ -452,7 +542,7 @@ def verify(
                       "identically zero; those maps have no peak to normalise.")
 
     # 8. Row-level contracts, one scan of the archive.
-    checks = _archive_checks(con, archive_source, layer_pitch_mm)
+    checks = _archive_checks(con, archive_source, layer_pitch_mm, schema)
     bad_columns = {k.split("__", 1)[1]: int(v) for k, v in checks.items()
                    if k.startswith("nonfinite__") and v}
     if bad_columns:
@@ -555,6 +645,9 @@ def verify(
                 f"events; {a['over_footprint']:,} / {b['over_footprint']:,} showers differ by more "
                 f"than one {footprint:.1f} mm cell footprint."
             ))
+
+    if schema is not None and schema.frames_rebuilt:
+        report_frame_rebuild(result, rebuild_check)
 
     log.info(
         "Verification for %r: %s (%s)",

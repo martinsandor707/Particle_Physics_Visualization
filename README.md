@@ -6,7 +6,7 @@ events. The repository holds two complementary architectures; pick one by datase
 | | **`calosrv/`** — out-of-core server | **`calodash/`** — batch compiler |
 |---|---|---|
 | Deliverable | Dockerised FastAPI + DuckDB service | one standalone `.html` file |
-| Dataset size | unbounded (tested at 24 GB / 24.2 M rows × 99 columns) | fits in browser memory |
+| Dataset size | unbounded (tested at 24 GB / 24.2 M rows × 99 columns; the 10× tables are supported as dataset folders, not yet ingested at full size) | fits in browser memory |
 | Aggregation | server-side in DuckDB | at build time, in pandas |
 | Frontend | Apache ECharts, vendored | Plotly, embedded |
 | Entry point | `docker compose up --build` | `uv run build_dashboard.py` |
@@ -107,16 +107,17 @@ Hugging Face whether anything changed, which takes seconds, and fetches nothing
 that is already on your computer and unchanged.
 
 The file `laptop.env` sets how much memory the dashboard may use, sized for a
-computer that can give Docker 8 GB:
+computer that can give Docker 8 GB: a 7 GB container, of which its database
+may use 4 GB.
 
 ```
+CONTAINER_MEMORY_GB=7
 DUCKDB_MEMORY_GB=4
-CONTAINER_MEMORY_LIMIT=7g
 ```
 
 If Docker may use 24 GB or more, you can leave out `--env-file laptop.env`. The
-dashboard then gives its database 16 GB and loads the data faster. Whichever you
-choose, use the same command every time you start it.
+dashboard then runs in a 20 GB container, gives its database 16 GB and loads the
+data faster. Whichever you choose, use the same command every time you start it.
 
 **If port 8000 is taken.** Set `HOST_PORT` to another port, and open that port
 instead of 8000. The variable is read from the environment. `--env-file
@@ -290,6 +291,100 @@ starts at once. Leave `HF_SYNC` out again later to have the data kept up to
 date automatically. A file placed by hand is verified once at the next such
 start, and not downloaded again if it is the dataset's.
 
+#### Copying a dataset folder to a server by hand
+
+The 10× tables are folders of parts and a manifest
+([Dataset folders](#dataset-folders-the-10-tables)), 101 to 134 GB each. Where the
+server has no `rsync` and you have no root, `ssh`, `scp` and `tar` are enough. The
+one rule is the **order**: parts first, `_manifest.json` last, so the scan never
+sees a manifest whose parts are still arriving. (It would treat the folder as
+incomplete and wait, but only the order makes that certain.) Replace `user@server`
+and `/path` with the server and the repository's folder there.
+
+1. Create the folder, named as the experiment should be (the name is the folder's):
+
+   ```
+   ssh user@server 'mkdir -p /path/ingest/pion_hits_10x'
+   ```
+
+2. Copy the parts, and leave the manifest out. Either `scp`:
+
+   ```
+   scp part-*.parquet user@server:/path/ingest/pion_hits_10x/
+   ```
+
+   or one stream, which is quicker for many parts and needs no extra tool on the server:
+
+   ```
+   tar -C <local dir> -cf - --exclude=_manifest.json . | ssh user@server 'tar -C /path/ingest/pion_hits_10x -xf -'
+   ```
+
+   A cut connection can leave the part in flight truncated under its final
+   name, so a missing name is not the only sign of a gap: the check in step 3
+   finds it. Copy that part again (or start the whole command again, which
+   resends every part).
+
+3. Check the parts on the server **against the manifest**. The manifest must not
+   enter the folder yet, so put a second copy of it beside, not inside, the
+   folder:
+
+   ```
+   scp _manifest.json user@server:pion_hits_10x_manifest.json
+   ```
+
+   Then, on the server, in the folder holding the parts, with `jq`:
+
+   ```
+   cd /path/ingest/pion_hits_10x
+   jq -r '.parts[] | "\(.sha256)  \(.file)"' ~/pion_hits_10x_manifest.json | sha256sum -c -
+   ```
+
+   Without `jq`, Python does the same and reads each part in blocks:
+
+   ```
+   python3 -c "
+   import hashlib, json, os
+   for p in json.load(open(os.path.expanduser('~/pion_hits_10x_manifest.json')))['parts']:
+       h = hashlib.sha256()
+       with open(p['file'], 'rb') as f:
+           for block in iter(lambda: f.read(1 << 24), b''):
+               h.update(block)
+       print(p['file'], 'OK' if h.hexdigest() == p['sha256'] else 'MISMATCH')
+   "
+   ```
+
+   Where pyarrow is installed, `python tools/pack_hits.py verify <folder>` does
+   the full check instead: schema, counts, event ranges, sort order, signed zeros,
+   non-finite values and the checksums (it reads the manifest in the folder, so
+   run it after step 4).
+
+4. Copy the manifest **last**:
+
+   ```
+   scp _manifest.json user@server:/path/ingest/pion_hits_10x/
+   ```
+
+5. Press **Scan now** in Admin Settings, or restart the server: the drop folder is
+   scanned at start-up and on Scan now, never on a timer, so a folder copied while
+   the server runs waits for one of the two. A scan that runs after the parts and
+   before the manifest reports the folder `not_dataset` and moves on; the scan
+   after the manifest arrives queues it. The folder is queued once it is
+   complete and settled (`CALOSRV_AUTO_INGEST_SETTLE_S`, 30 s by default); a scan
+   that finds it still settling scans again by itself once the window has passed.
+   It is read in place
+   and never modified or deleted, so the copy you made stays the source for the
+   experiment ([Archive by reference](#archive-by-reference)), and the server needs
+   [free space](#free-space-check-before-an-ingest) for the tables and the spill
+   but not for a second copy of the parts.
+
+To have `hf-sync` fetch a 10× repository as well, list every repository to sync
+in `HF_SYNC_REPOS`, the 1× one included ([Configuration](#configuration)): a
+non-empty list replaces `HF_SYNC_REPO` and `HF_SYNC_INCLUDE`, and `hf-sync`
+warns when it leaves the `HF_SYNC_REPO` repository out. It swaps each folder's manifest in after its
+parts, and holds it back when a part failed. Hugging Face's downloader does not
+resume (huggingface_hub 2.3.0 deletes, then downloads), so a cut connection
+costs one part, not the table.
+
 ### If something goes wrong
 
 | What you see | What to do |
@@ -315,8 +410,9 @@ with the default memory settings.
 
 ## Configuration
 
-Set in `docker-compose.yml`. The host port, the two memory values and the
-`HF_SYNC_*` variables are read from the environment, so they change without
+Set in `docker-compose.yml`. The host port, the memory, thread and spill
+values, the preview cap, the space-check multiplier and the `HF_SYNC_*`
+variables are read from the environment, so they change without
 editing the file: from an env file (`docker compose --env-file laptop.env up`,
 as the [Quick start](#quick-start) does) or from the shell. `--env-file`
 replaces the file `.env`, which compose otherwise reads from this folder by
@@ -325,18 +421,24 @@ laptop.env`, or the shell. [`.env.example`](.env.example) lists them.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `DUCKDB_MEMORY_GB` | `16` | Integer memory ceiling for DuckDB. `laptop.env` sets `4`; the production server sets `100`. |
-| `CONTAINER_MEMORY_LIMIT` | `20g` | Compose only: the container's `mem_limit` and `memswap_limit`, kept at least 3 GB above `DUCKDB_MEMORY_GB` (a test holds every profile to that). `laptop.env` sets `7g`. |
+| `CONTAINER_MEMORY_GB` | `20` in compose; unset outside it | The container's memory in GiB, the one number a server is sized by. Compose makes it the container's `mem_limit` and `memswap_limit` (`20g`), and the service gives DuckDB `max(2, floor(C − 4))` GB of it: 20 → 16, 32 → 28, 64 → 60, 128 → 124. Unset, the service reads the container's cgroup limit (`/sys/fs/cgroup/memory.max`, or cgroup v1's `memory.limit_in_bytes`, whose "unlimited" value is ignored); with both, the smaller wins: the variable silently when it is the smaller, the cgroup limit with a warning when the variable exceeds it. With neither, as outside a container, DuckDB gets 16 GB. `laptop.env` sets `7`. |
+| `DUCKDB_MEMORY_GB` | unset (follow the container) | DuckDB's memory ceiling in GB, an explicit override of the rule above, kept for existing deployments. An integer of at least 1; an empty value is unset. It is honoured as given, with a warning when it leaves the container less than 3 GB (4 GB is the recommended headroom), and lowered to `max(2, floor(C − 4))` only when it reaches the container's whole size, which could only end in an OOM kill. `laptop.env` sets `4`. |
+| `CONTAINER_MEMORY_LIMIT` | unset | Compose only, kept for older `.env` files: a size such as `20g` that, when set, wins over `CONTAINER_MEMORY_GB` for `mem_limit` and `memswap_limit` (`${CONTAINER_MEMORY_LIMIT:-${CONTAINER_MEMORY_GB:-20}g}`). The service then reads the resulting limit from its cgroup. |
+| `DUCKDB_THREADS` | derived | DuckDB's worker threads, an integer from 1 to the host's cores. Unset or empty, the derived count below applies; a value that is not an integer from 1 to the host's cores is ignored with a warning, and the derived count applies. |
+| `CALOSRV_MAX_TEMP_GB` | unset | Upper bound on DuckDB's spill to `<data dir>/tmp`, in GB of 10⁹ bytes (a float; a deliberate choice, so it may sit below the 1 GiB floor). The cap is otherwise half the spill filesystem's free space and never below 1 GiB, with no fixed ceiling (`db/settings.py` `temp_cap_bytes`; the 64 GiB ceiling of the 1× service is gone, because the 10× study extrapolates an ingest's spill to about 92–123 GB); it is re-measured at every ingest, since the free space changes. `compute.temp_cap_bytes` in `GET /api/experiments` gives its current value. The same cap, as `min(T, S)` with `S` the source's size, is a term of the [free-space check](#free-space-check-before-an-ingest). |
+| `CALOSRV_PREVIEW_CAP_ROWS` | `10000000` | The drag preview's fixed-size sample (`ingest/derive_proj.py` `build_sample`): the sample's share is f_s = min(0.10, N_cap / N) of an experiment's N hits, N_cap this value, so the preview stays at 10% below 100 M hits and holds about N_cap rows above. The share is stored on the experiment when its preview table is built (`sample_fraction`), at ingest or rebuild, so a changed cap applies to an experiment from its next ingest or rebuild; an experiment built before the hash sample reads 10%. See [Storage](#storage-duckdb-tables-and-the-parquet-archive). |
+| `CALOSRV_SPACE_CHECK_MULTIPLIER` | `1` | Scales the free space an ingest requires before it starts (`ingest/space.py`); `0` skips the check. For a Parquet file or a dataset folder R = (2·S + min(T, S) + S if copied) × this value, and a CSV keeps its factor, also times this value ([free-space check](#free-space-check-before-an-ingest)). The upload form's quoted factor is multiplied by it too. |
 | `HOST_PORT` | `8000` | Compose only: the host port that the container's port 8000 is published on (`"${HOST_PORT:-8000}:8000"`). Change it when 8000 is taken, and open that port. |
 | `HF_SYNC` | `1` | Compose only, a variable of the `hf-sync` service. `0`, `false`, `no` or `off` (any case) skips the download: the service prints one line saying so and the dashboard starts at once. |
 | `HF_SYNC_REPO` | `martinsandor707/particles_combined_all_models` | The Hugging Face dataset repository that `hf-sync` mirrors. |
 | `HF_SYNC_REVISION` | `main` | The branch, tag or commit of that repository. The sync resolves it to one commit and fetches every file at that commit. |
+| `HF_SYNC_REPOS` | empty | Compose only, passed to `hf-sync`: the Hugging Face dataset repositories to sync, when set, for the 10× hit tables that live in a dataset of their own. A non-empty list **replaces** `HF_SYNC_REPO` and `HF_SYNC_INCLUDE`, so list the 1× repository in it too, with its patterns, to keep it synced (e.g. `martinsandor707/particles_combined_all_models=ingest/*.parquet,xgboost_models/*.json;owner/name=ingest/*/part-*.parquet,ingest/*/_manifest.json`, the 1× repository with its default patterns); `hf-sync` warns when the `HF_SYNC_REPO` repository is not in it. `owner/name[@revision]=pattern,pattern;owner2/name2=…`, each repository with its own patterns (a 10× repository: `owner/name=ingest/*/part-*.parquet,ingest/*/_manifest.json`, since `*` crosses `/` and a manifest needs its own pattern). Each repository keeps its own state in `ingest/.hf-sync/<owner>__<name>/` (`last-sync.json`, `stage/`); a legacy `ingest/.hf-sync/last-sync.json` is adopted without re-hashing. Each folder's `_manifest.json` is swapped in after its parts, and held back, with exit code 1, when a part failed. A path two repositories both select is refused in the later one, and a malformed entry exits 1 before anything is downloaded. Empty (the default) syncs `HF_SYNC_REPO` alone, the 1× dataset; the 10× repository is never downloaded unless it is named. |
 | `HF_SYNC_INCLUDE` | `ingest/*.parquet,xgboost_models/*.json` | Comma-separated patterns, matched as `hf` matches them (`*` also crosses `/`). Only paths that match and begin with `ingest/` or `xgboost_models/` are fetched, and `ingest/README.md` never. Narrow it on a small machine. |
 | `HF_SYNC_OVERWRITE` | `0` | `1` lets the sync replace a local file that changed since the last sync, or that differs from the dataset's on a first sync. At `0` such a file is kept and reported. |
 | `HF_SYNC_ROOT` | `/sync` | Inside the `hf-sync` container, where the two folders are mounted. Compose does not set it; the tests do. |
 | `HF_TOKEN` | empty | Compose only, passed to `hf-sync`: a Hugging Face token for a private copy of the dataset. The public dataset needs none, and an empty value is read as none. |
 | `PORT` | `8000` | HTTP listen port, inside the container; `HOST_PORT` publishes it. |
-| `CALOSRV_DATA_DIR` | `/app/data` | Database, upload staging and DuckDB temp spill. |
+| `CALOSRV_DATA_DIR` | `/app/data` | Database, upload staging, DuckDB temp spill, the Parquet archive and the [ingest logs](#ingest-logs-and-telemetry) (`ingest-logs/`). |
 | `CALOSRV_SEED_CSV` | — | Override the baseline seed file. The seed is Parquet now (`hits_all_models_dummy.parquet`), and the variable takes a CSV or a Parquet file, as every ingest does; the name is kept for existing deployments. Unset, the first of `/app/seed/hits_all_models_dummy.parquet`, `<data dir>/hits_all_models_dummy.parquet` and the repository root's copy that exists. |
 | `CALOSRV_DB_PATH` | `<data dir>/calorimeter.duckdb` | The DuckDB database file. |
 | `CALOSRV_HOST` | `0.0.0.0` | HTTP listen address. |
@@ -372,25 +474,30 @@ root); a file elsewhere is uploaded from the browser, or put in `ingest` first. 
 (`CALOSRV_LOCAL_INGEST_DIR` and `CALOSRV_AUTO_INGEST_DIR`) point there in
 compose, so the drop folder and the server-side root are one folder.
 
-> **Give the container more memory than DuckDB's ceiling, and no more swap.**
-> `DUCKDB_MEMORY_GB` bounds DuckDB's buffer manager only — not the Python heap,
+> **Size the container; DuckDB follows it, 4 GB lower, with no swap on top.**
+> DuckDB's ceiling bounds its buffer manager only — not the Python heap,
 > the NumPy result conversion, or the bundle caches. The caches are budgeted in
 > bytes (lab and canonical 256 MB each, translated, local and voxel 128 MB
 > each, the hit-level physics scans 64 MB, `query/cache.py`; the physics and
-> voxel caches add no variable of their own), and `docker-compose.yml` sets
-> `mem_limit` to `CONTAINER_MEMORY_LIMIT` (20 GB) against the 16 GB ceiling. It
-> sets `memswap_limit` to the same value, so the container gets no swap on top:
+> voxel caches add no variable of their own), so the service keeps 4 GB of the
+> container outside DuckDB: `CONTAINER_MEMORY_GB` (20 GiB by default, or the
+> cgroup limit the service reads) gives a ceiling of `max(2, floor(C − 4))` GB,
+> 16 by default, and a server whose memory is not chosen yet needs no other
+> number. `compute.memory_source` in `GET /api/experiments` says which source
+> set it. `docker-compose.yml` sets `mem_limit` from the same variable and
+> `memswap_limit` to the same value, so the container gets no swap on top:
 > on a host whose swap is zram, that swap is
 > compressed RAM. Measured outside a memory cgroup, streaming the 24 GB CSV
 > through the page cache pushed 6.2 GB of *other* processes' pages into zram;
 > inside a 14 GB cgroup with no swap the same ingest peaked at 5.9 GB RSS with
 > no swap at all.
 
-Threads are derived, not configured: `min(32, max(2, cores // 2 if mem >= 64 else cores - 1))`,
+Threads are derived unless `DUCKDB_THREADS` sets them: `min(32, max(2, cores // 2 if mem >= 64 else cores - 1))`,
 and never more than the memory ceiling in GB, because every thread holds its
 own CSV buffers, row-group write buffers and aggregate partitions. A large
 memory ceiling implies a shared production host, so only half the cores are
-claimed.
+claimed. `DUCKDB_THREADS` (1 to the host's cores) overrides the rule for a
+host whose other tenants need a fixed share.
 
 **Start-up refuses RAM-backed storage.** The database file, DuckDB's
 `temp_directory` and the Parquet archive must sit on a disk: `db/storage_guard.py`
@@ -406,11 +513,22 @@ Every session also sets `preserve_insertion_order = false` and
 Every dataset in the repository is a ZSTD-3 Parquet file. CSV is still accepted
 everywhere a file is: the format is read from the content, and the ingest
 archives either as Parquet. **Three input schemas** are recognised, one per
-kind of experiment: `hits_all_models` (two showers per event, 99 columns),
-`standalone_hits` v3 (one shower per event, one row per cell, 21 columns) and
-`standalone_events` v3 (the producer's event-level aggregate, 59 columns, no
-hits). [Expected schema](#expected-schema) lists them, and the
-[kind table](#what-each-kind-serves) says what each one can show.
+kind of experiment: `hits_all_models` (two showers per event, in two layouts:
+v1 with 99 columns and v2 with 69), `standalone_hits` v3 (one shower per event,
+one row per cell, 21 columns) and `standalone_events` v3 (the producer's
+event-level aggregate, 59 columns, no hits). [Expected schema](#expected-schema)
+lists them, and the [kind table](#what-each-kind-serves) says what each one can
+show.
+
+The 10× two-shower tables (1.66 × 10⁹ to 2.21 × 10⁹ hits each, 101 to 134 GB as
+packaged: `calosrv_changes_10x.md`, §2.3) arrive as **dataset folders**, one
+folder of Parquet parts and a manifest per table, written by
+`tools/pack_hits.py`. They are read in place from the drop folder and never
+copied: see [Dataset folders](#dataset-folders-the-10-tables) and
+[Archive by reference](#archive-by-reference). Before any ingest of a Parquet
+source starts, the service checks that the data volume can hold it
+([Free-space check](#free-space-check-before-an-ingest)), and every ingest
+leaves a log ([Ingest logs](#ingest-logs-and-telemetry)).
 
 ### Large files already on the server (preferred)
 
@@ -421,7 +539,13 @@ docker compose exec calorimeter-dashboard \
 
 The repository's `./ingest` folder is mounted read-only at `/app/ingest` (and
 nothing else of the repository is mounted), so a multi-gigabyte file is read in
-place and never traverses HTTP. Measured on the 24 GB / 24,161,893-row
+place and never traverses HTTP. `--input` also takes a dataset folder
+(`--input /app/ingest/pion_hits_10x --table pion_hits_10x`), which is one source
+and one experiment ([Dataset folders](#dataset-folders-the-10-tables)). A Parquet
+file or folder under `/app/ingest` is archived by reference, with no copy
+([Archive by reference](#archive-by-reference)); the timings below were measured
+before that, when the archive stage wrote a copy, and the stage is now a read
+of the source's footer. Measured on the 24 GB / 24,161,893-row
 production **CSV** with `DUCKDB_MEMORY_GB=10` inside a 14 GB cgroup, by the
 pipeline of that time: **61 s**, peak RSS 5.9 GB (DuckDB's own buffers 2.8 GB,
 nothing spilled), producing a 2.5 GB database beside a 2.7 GB Parquet archive.
@@ -442,13 +566,13 @@ profiles 17.7 s (1.74 × 10⁹ sub-deposits), preview sample 4.6 s, verification
 setting, 8.2 s of it the profiles (`data/dev/single/r2_hits.log`).
 
 ```
---input / -i        path to the CSV or Parquet file (not with --rebuild)
+--input / -i        path to the CSV or Parquet file, or to a dataset folder (not with --rebuild)
 --table / -t        experiment name (lowercase letters, digits, underscores)
 --mode / -m         create_new (default) | append
 --force-reingest    with create_new, replace an existing experiment of this name
 --display-name      label shown in the experiment dropdown
 --event-offset      shift incoming event numbers when appending
---no-sample         skip the 10% preview-sample table
+--no-sample         skip the drag-preview sample table
 --rebuild           rebuild the derived tables from the experiment's Parquet archive,
                     without re-reading the source file (see Rebuilding derived tables)
 --compare-features HITS EVENTS
@@ -478,8 +602,8 @@ endpoint cannot be used to read arbitrary server files.
 
 ### Drop folder (automatic ingest)
 
-Put a CSV or Parquet file in `./ingest/` and it becomes an experiment the next
-time the server starts, or at once with **Scan now** in the
+Put a CSV or Parquet file, or a [dataset folder](#dataset-folders-the-10-tables),
+in `./ingest/` and it becomes an experiment the next time the server starts, or at once with **Scan now** in the
 [Admin Settings](#admin-settings-the-default-view) panel. The container reads
 the folder through a read-only mount of `./ingest`
 (`CALOSRV_AUTO_INGEST_DIR=/app/ingest`), so the dashboard never modifies or
@@ -515,7 +639,10 @@ ln ~/datasets/run_2026_10.parquet ingest/run_2026_10.parquet   # a hard link cos
   automatic ingestion.`. A file is also skipped when:
   - a job for that name is already queued;
   - the same file (name and size) is already archived as another experiment;
-  - a second file claims the same name.
+  - a second file claims the same name;
+  - a dataset folder whose manifest digest is already archived under another
+    name (the digest covers every part's SHA-256, so a copy of the folder under
+    a new name is recognised as the same data, never ingested twice).
 
   Nothing is ever replaced by the scan, and a file is never re-ingested by
   itself:
@@ -525,6 +652,11 @@ ln ~/datasets/run_2026_10.parquet ingest/run_2026_10.parquet   # a hard link cos
     itself: use Re-ingest under Source files in Admin Settings." It is
     **Re-ingest** there that loads it, atomically, with the experiment served
     from its old data until the new data verify.
+  - A single drop-folder file `<stem>.parquet` whose experiment is ready, when
+    a complete, settled dataset folder `<stem>/` of the same experiment name now
+    stands beside it, is reported as **`changed`** too ("Replaced by the dataset
+    folder …"), and **Re-ingest** loads the folder in place of the file, which
+    becomes the recorded source. That is how a 1× file moves to its 10× folder.
   - A file whose experiment **failed** is reported with a pointer to **Retry
     ingest** in the same section.
   - **Replace** on the upload form stays the destructive route: it drops the
@@ -534,26 +666,45 @@ ln ~/datasets/run_2026_10.parquet ingest/run_2026_10.parquet   # a hard link cos
   at every boot. A file modified within the settle window is taken to be still
   copying, and the scan runs again by itself one second after the window
   closes (`autoingest.SettleWatch`), so a dataset whose download finished
-  moments before the start is still loaded at that start.
+  moments before the start is still loaded at that start. A **dataset folder**
+  is reported the same way, and its states are its own: *unsettled* while the
+  newest of its manifest and its listed parts is younger than the settle time;
+  **`incomplete`** ("incomplete: k of n parts present") while a listed part is
+  missing or not at its listed size, which is how a folder still downloading
+  looks, and never queued; **`not_dataset`** for a sub-folder without a
+  `_manifest.json`. A folder found incomplete is not scanned again by itself:
+  press **Scan now**, or restart.
 - **Never in the way.** The scan only decides and queues. The ingests run one
   at a time on the worker an upload uses, so the server answers at once. An
   ingest that crashes leaves a failed registry row, which the next boot treats
   as existing, so a bad file cannot loop a restarting container.
 
-Only the folder's top level is scanned. Hidden files, temporary names (`.part`,
-`.tmp`, …) and anything that is not `.csv` or `.parquet` are passed over.
+The folder's top level is scanned, and each sub-folder that holds a manifest is
+one dataset; nothing deeper is read, and the scan never deletes a file or a
+folder. Hidden files, temporary names (`.part`, `.tmp`, …) and anything that is
+not `.csv`, `.parquet` or a dataset folder are passed over. A Parquet file or
+folder here is **read in place** by the ingest and never copied
+([Archive by reference](#archive-by-reference)), and the scan checks the free
+space ([Free-space check](#free-space-check-before-an-ingest)) before it queues
+a job.
 
 **The hidden `ingest/.hf-sync/` folder** holds the sync's own state, and the
-scan never reads it.
+scan never reads it. It holds one folder per synced repository,
+`<owner>__<name>/`, each with its own `stage/` and `last-sync.json`; an
+installation from before several repositories had one `last-sync.json` and one
+`stage/` directly in `.hf-sync/`, and the first start moves them into the
+folder of the repository that record names, when that repository is configured
+and has no record of its own yet, without hashing its files again. The paragraphs
+below describe one repository's folder.
 
-- `stage/` is where Hugging Face's downloader writes, with its metadata and
+- `stage/` (inside the repository's folder) is where Hugging Face's downloader writes, with its metadata and
   partial files. A file is checked against the dataset's size there, then
   swapped into place: a dataset file with one rename on the same disk, a model
   through a temporary name in `xgboost_models` and a rename. A file in
   `ingest` or `xgboost_models` is therefore never deleted, truncated or
   half-written, whatever stops the sync; partial files an interrupted run left
   behind are removed at the next start.
-- `last-sync.json` records the commit and the date, every file the sync expects
+- `last-sync.json` (in the same folder) records the commit and the date, every file the sync expects
   (`expected`), whether the last run finished with all of them in place
   (`complete`), the files it kept on purpose (`kept`), and per file its size,
   modification time and etag. An offline start needs `complete` and every
@@ -599,6 +750,176 @@ and prediction density) answered 200 every time, the largest body 89,539 B (the
 production file's Absolute projections) and the slowest request 3,172.6 ms (its
 Local 3-D cloud, a cold scan).
 
+### Dataset folders: the 10× tables
+
+A 10× two-shower table is not one file. `tools/pack_hits.py` (a tracked copy of
+the packer, v1.3, which needs pyarrow and so is run apart from the service)
+writes it as one folder:
+
+```
+ingest/pion_hits_10x/
+    part-00000.parquet
+    part-00001.parquet
+    ...
+    _manifest.json
+```
+
+Each part holds whole events, in increasing and disjoint event ranges; the
+manifest names the schema (`hits_all_models` v2, or v1 with `--all-columns`) and
+lists every part with its rows, event range, size in bytes and SHA-256
+(`parquet_packaging_10x.md` defines the files). A folder is **one source and one
+experiment**, named after the folder by the rules of the
+[drop folder](#drop-folder-automatic-ingest).
+
+- **The manifest is the only list of parts.** Nothing globs the folder
+  (`ingest/dataset_folder.py`): `hf-sync` never deletes, so a table packaged again
+  with fewer parts can leave a stale `part-00017.parquet` beside the listed ones,
+  and a glob would ingest it. A file the manifest does not list is ignored, and a
+  part's name must be `part-NNNNN.parquet`, so a manifest cannot point outside
+  its folder.
+- **The manifest is checked, then the parts against it.**
+  - The manifest: a JSON object naming an accepted two-shower layout, listing at
+    least one part, each part named once with whole non-negative rows and bytes
+    and an event range, the ranges increasing without overlap, and the rows
+    adding up to the manifest's total.
+  - The parts: every listed part present at exactly its listed size, its Parquet
+    footer carrying the schema's columns with types the schema can cast, its rows
+    and its event range equal to the manifest's. A part whose footer or size
+    disagrees is a 400 before any job is queued.
+- **One ingest for all the parts.** The parts are written into the experiment's
+  archive (or, from the drop folder, referenced in place, below), and the derived
+  tables are built and verified **once** over all of them. Appending part by part
+  would re-derive the whole experiment at every part: for 16 to 21 parts, n(n+1)/2
+  = 136 to 231 part-derives instead of 16 to 21 (`calosrv_changes_10x.md`, §2.2).
+  A failure discards every new part at once. A folder keeps the event numbers its
+  parts carry, so an event offset is refused (`event_offset` must be 0).
+- **The scan waits for a folder to finish.** A folder is queued only when it is
+  *complete* (every listed part present at its listed size) and *settled* (the
+  newest of the manifest and its listed parts older than
+  `CALOSRV_AUTO_INGEST_SETTLE_S`). An incomplete folder is listed as
+  `incomplete`, "incomplete: k of n parts present", and a sub-folder without a
+  manifest as `not_dataset`; neither is queued. A twin is recognised by the
+  manifest's digest (a BLAKE2b over its bytes, which hold every part's SHA-256),
+  and a folder is never deleted. A folder found incomplete is **not** scanned
+  again by itself: press **Scan now**, or restart.
+- **Re-ingest replaces every part** of the source, atomically, as for a file
+  ([Admin Settings](#admin-settings-the-default-view)): the experiment is served
+  from its old data until the new data verify. It may change layout inside the
+  two-shower kind (v1 to v2 or back). A file `<stem>.parquet` replaced by a
+  complete, settled folder `<stem>/` of the same experiment name is offered as
+  `changed` and re-ingested in place.
+- **Other doors.** `GET /api/local-files` lists a folder as one entry (`format`
+  `dataset`, `relative` ending in `/`, `parts`), `POST /api/ingest-local` takes
+  its path, and `python -m calosrv.ingest --input <folder> --table <name>` takes
+  it as well. The browser upload takes one file, never a folder.
+
+The order of copying matters when the folder arrives by hand: parts first, the
+manifest last ([Download the data by hand](#download-the-data-by-hand-optional)).
+`ingest/README.md` says the same beside the files.
+
+### Archive by reference
+
+The archive was always a copy of the source. For a 10× table the copy is
+about 76 B per hit, 126 to 168 GB (`calosrv_changes_10x.md`, §2.3), and no served
+query reads it: it feeds the derive, the verification, the XGBoost pairing and a
+later rebuild. So a source that is already a durable file on the server is
+**read in place** (`db/archive.py` `should_reference`):
+
+- **Which sources.** A Parquet file or a dataset folder strictly inside the drop
+  folder (`CALOSRV_AUTO_INGEST_DIR`) and outside the data directory, **whatever
+  route queued it**: the scan, Re-ingest or Retry, **Already on the server**, or
+  the command line. A folder is referenced only if every listed part resolves
+  inside the drop folder too. Uploads (staged, then deleted), CSV files and files
+  elsewhere are copied as before.
+- **What happens to them.** They are read in place and never copied, deleted or
+  modified. Their manifest entries are `ref-NNNNN`, never a file name, with the
+  source's relative path, size and a sampled fingerprint (the first and last
+  mebibyte); `read_relation` reads such a part through the same typed projection
+  a copy would have been written with. Every deletion of an archive part goes
+  through `unlink_owned`, which refuses a path outside the experiment's archive
+  folder, so a source cannot be deleted by any code path that deletes parts.
+- **A broken reference.** A source that changed or vanished after its ingest
+  leaves the experiment **served from its tables**, which hold everything the
+  panels read. Rebuild and Append are refused with a 409 and the sentence, until
+  a **Re-ingest** reads the source again. The Admin row carries
+  `reference {parts, state, detail}` (`ok`, `changed` or `missing`) and
+  `actions.rebuild {available, reason}`; start-up logs a warning per broken
+  experiment. A source that changes **while** it is being ingested (`hf-sync`
+  can swap a file into place) fails the job before its commit, so the tables
+  never mix two versions.
+- **What it saves.** At 10× the archive copy: 101 to 134 GB per table, the
+  source's own size, and the free-space check leaves that term out
+  (`calosrv_changes_10x.md`, §2.3 lists 288 to 384 GB of disk by reference
+  against 414 to 552 GB with the copy).
+
+### Free-space check before an ingest
+
+`ingest/space.py` asks, at every queue point (the drop-folder scan, Re-ingest and
+Retry, Upload before and after staging, **Already on the server**, the command
+line) and **once more in the worker before its first write**, whether the data
+volume can hold the ingest. The second look is for a job queued behind a long
+ingest, which must not start on a disk that has filled in the meantime. For a
+Parquet file or a dataset folder of S bytes:
+
+> R = (2·S + min(T, S) + S if copied) × m
+
+- 2·S for the DuckDB tables the derive writes (the projection, event, layer and
+  profile tables and the preview sample) and the write-ahead log;
+- min(T, S) of spill allowance, T being DuckDB's spill cap (half the spill
+  filesystem's free space unless `CALOSRV_MAX_TEMP_GB` bounds it) and the spill
+  never exceeding about the source's size;
+- S for the archive copy, only when the source is copied, not referenced;
+- m is `CALOSRV_SPACE_CHECK_MULTIPLIER` (1 by default; **0 skips the check**).
+
+A CSV keeps the factor rule it had, times m. An upload's staged copy is added
+while it is not on disk yet, and what the volume already holds and the ingest
+releases is credited. The 10× examples, with T at least S and m = 1: S = 101 GB
+referenced needs 303 GB free, and S = 134 GB needs 402 GB
+(`ingest/space.py`'s own refusal sentence is "Ingesting x needs about 402.3 GB
+free on the data volume (…), but 280.5 GB is available."). A refusal is a **507**
+before a job is queued, or the job's failure with the same sentence when the
+worker's look catches it. `GET /api/upload-info` quotes the **worst case**: for
+Parquet, (2 + 1 + 1) × m plus the staged copy, which bounds the requirement
+whatever T turns out to be.
+
+### Ingest logs and telemetry
+
+A 10× ingest runs for hours on a machine whose RAM and disk are not fixed yet,
+so every ingest, re-ingest and rebuild leaves a record (`ingest/telemetry.py`):
+
+```
+data/ingest-logs/<table>/<UTC stamp>_<job_id>_<mode>.log     one timestamped line per event
+data/ingest-logs/<table>/<UTC stamp>_<job_id>_<mode>.json    the same facts, machine-readable
+```
+
+- **The log** has a header (source, resource settings), a line at every stage
+  with the wall time of the stage it closes, the service's own log records from
+  the worker, a **heartbeat every 60 s**, and a summary; a failed job carries
+  its traceback.
+- **The JSON** is rewritten atomically at every stage and heartbeat, not only at
+  the end, so a job the kernel kills for memory still leaves the peaks it
+  reached. It holds the stages with their wall times, **peak resident memory**,
+  **peak spill**, the free disk, the **DuckDB file and WAL sizes**, the counts,
+  the warnings and the error. A sampler thread reads the resources every 5 s and
+  never touches the DuckDB connection.
+- **Kept indefinitely**, also after the experiment is deleted: they are
+  kilobytes, and the history of what ingests cost is the point.
+- **Download** them with `GET /api/admin/ingest-logs` (the list, newest first,
+  read from the folder, so it includes a table whose first ingest failed before
+  any registry row existed, and `latest`, each table's newest job id) and `GET /api/admin/ingest-logs/{job_id}` (the
+  `.log`; `?format=json` its summary). The Admin panel's Source files rows carry
+  **Download log** and **JSON** links, including a table whose first ingest
+  failed.
+- **Live stage fields.** A running job (`GET /api/upload/{job_id}`) carries
+  `stage_detail` ("part k of n" while the parts are written), the stage's
+  elapsed time and the total elapsed time, which the panel shows.
+
+The JSON is also the results file of the **planned server measurement**: ingest
+one real 10× table on the server and keep its JSON before the hardware and the
+spill cap are fixed (`calosrv_changes_10x.md`, §2.5, step 5). Until then the
+10× ingest's spill (about 92 to 123 GB) and time (about 2.6 to 3.5 h) are
+extrapolations from a 5× measurement, not measurements.
+
 ### Through the browser
 
 The **Upload dataset** form lives inside the **Admin Settings** panel, between
@@ -614,9 +935,11 @@ upload or ingest survives closing the panel, and its report stays until
 **Clear form** or the next open. Large uploads are permitted — external
 collaborators have no shell access and this is their only route — but the form
 warns that a browser upload cannot resume, and that ingestion needs about three
-times a CSV's size, or three and a half times a Parquet file's, in free disk
-space. The Parquet figure is provisional until measured on the production
-file.
+times a CSV's size, or five times a Parquet file's, in free disk space (the
+worst case of the [free-space check](#free-space-check-before-an-ingest), with
+the staged copy and the archive copy counted: an upload is always copied). The
+form takes a single file; a dataset folder is ingested from the drop folder or
+by **Already on the server**.
 
 `CREATE_NEW` builds a clean, isolated experiment.
 
@@ -672,7 +995,8 @@ registry's `derived_version` records which layout built them (see
 [Storage](#storage-duckdb-tables-and-the-parquet-archive)). An experiment built
 by an earlier release is served as before, with the cards that need the newer
 tables shut and the reason shown; a rebuild re-derives every table from the
-archive without reading the source file again:
+archive without reading the source file again (for an archive that references
+its source in place, the archive *is* that source, read where it lies):
 
 ```bash
 docker compose exec calorimeter-dashboard \
@@ -684,10 +1008,29 @@ The same thing is `POST /api/admin/experiments/{name}/rebuild` and the
 [Admin Settings](#admin-settings-the-default-view), which lists each experiment's
 version and follows the job.
 
+- **What a version-2 experiment gains.** Two-shower experiments are now at derived
+  version **3** (`DERIVED_VERSION`; the other kinds stay at 1). A version-2
+  experiment is **served as before, with every panel open**; its notice says a
+  rebuild applies this release's rules, which are:
+  - no hit has a direction within 1 µm of its shower's axis or entry point
+    (`db/group1.py` `DIRECTION_FLOOR_MM`): φ is NULL there for a hit on the frame's
+    z axis and θ for a hit at its origin, the sums skip it, and the means divide
+    by the counts `n_phi_*` / `n_theta_*` of the hits that have one;
+  - −0.0 is read as +0.0, and φ is `atan2(y + 0.0, x + 0.0)`;
+  - the drag-preview sample is the hash sample of
+    [Storage](#storage-duckdb-tables-and-the-parquet-archive);
+  - a v2 archive's per-shower frames are rebuilt from the hits (the P₀ rebuild);
+  - `proj_.ovl`, which nothing read, is not built.
+
+  A version **below 2** still shuts the seven panels that need the Group-1,
+  layer and profile tables, as before (`query/capabilities.py`).
 - **The route** answers **202** with `{job, poll}` and runs on the ingest worker
   an upload uses, so one job runs at a time. It is a **404** for an unknown
-  experiment, a **409** while a job for that name is queued or running, and a
-  **400** for an experiment with no archive to rebuild from.
+  experiment, a **409** while a job for that name is queued or running (or while
+  an archive part it would read is a broken reference: the source changed or is
+  missing, and a Re-ingest comes first), and a **400** for an experiment with no
+  archive to rebuild from. The Admin row's `actions.rebuild` says in advance
+  whether the button is offered, and why not.
 - **Atomic.** The rebuild runs in one transaction. Readers keep the old tables
   and the old registry row for as long as it takes, so the experiment stays
   served; it commits only if verification passes, and a rebuild that fails
@@ -727,6 +1070,7 @@ truth, and a header is checked against them before a byte is parsed):
 | Schema | Kind (`kind`) | Holds | Columns |
 |---|---|---|---|
 | `hits_all_models` v1 | `two_shower_hits` | two showers per event; one row per hit, with three coordinate frames and three networks' predictions and per-hit CAM maps | 99 |
+| `hits_all_models` v2 | `two_shower_hits` | the same, packaged by `tools/pack_hits.py`: v1 without 30 columns calosrv derives or rebuilds | 69 |
 | `standalone_hits` v3 | `single_shower_hits` | one shower per event; one row per cell, with the cell's attributed particle | 21 |
 | `standalone_events` v3 | `single_shower_events` | one shower per event as the producer's precomputed event features; no hits | 59 |
 
@@ -735,7 +1079,10 @@ the same names in another order are refused with a sentence saying so rather
 than read into the wrong columns. A **Parquet** file is recognised by its set of
 column names, in any order; pandas index columns are ignored. A file that is
 neither is refused naming the schema it most resembles (see
-[Through the browser](#through-the-browser)).
+[Through the browser](#through-the-browser)). The two layouts of
+`hits_all_models` are one kind: v1 and v2 share 69 column names, so a file is
+matched to the layout whose columns it has, and a file with a stray column is
+reported against the nearer one. `GET /api/upload-info` lists both.
 
 #### `hits_all_models` v1: two showers, 99 columns
 
@@ -771,7 +1118,8 @@ the service:
 - **CAM maps are normalised per shower** (angle, energy) **or per event**
   (segmentation). Shap-CAM is signed, on [−1, +1].
 - **`*_gradcam_energy` and `*_shapcam_energy` are archived and never
-  plotted.** They are CAM × E_voxel rescaled per event or shower, so summing
+  plotted** (a [v2 file](#hits_all_models-v2-two-showers-69-columns) does not
+  carry them at all). They are CAM × E_voxel rescaled per event or shower, so summing
   them over hits double-counts. The energy-weighted channels are computed
   from the raw CAM columns instead (see [Display channels](#display-channels)).
 - **D is always `centroid_AB_distance`**, the absolute-frame 3-D centroid distance.
@@ -784,6 +1132,61 @@ energies span fifteen decades and a single-precision accumulator loses the low
 tail; every coordinate, centroid and model column is REAL. Empty fields are read
 as NULL; rows with a missing coordinate or a non-positive energy are excluded
 from the projections and counted in the ingest report.
+
+#### `hits_all_models` v2: two showers, 69 columns
+
+The layout `tools/pack_hits.py` packages (`db/ddl.py` `HIT_COLUMNS_V2`,
+`db/schemas.py` `HITS_ALL_MODELS_V2`): v1's order with **thirty columns
+removed**, by the decisions of 2026-11-28 (`calosrv_changes_10x.md`). The same
+physics, 30 columns lighter: a 1.5 TB CSV becomes about 101 GB of Parquet
+(60.6 B/hit), against 95 B/hit for the same table with all 99 columns
+(`calosrv_changes_10x.md`, "In short").
+
+| Left out of v2 | Columns | What calosrv does |
+|---|---|---|
+| The six exactly derivable columns | `incoming_momentum_bin_A/B`, `angle_{local,trans}_true`, `energy_{local,trans}_true` | **Added back in the archive's read view** (`DERIVED_ON_READ`): the bins as ⌊`incoming_momentum`⌋, each `_true` as the absolute-frame one. The packer checks each rule on every row before it drops the column. `momentum_bin` is therefore *derived when read*, and the ingest notice says so. |
+| The 18 voxel-weighted maps | `*_gradcam_energy`, `*_shapcam_energy` for three networks × three frames (`NOT_CARRIED_V2`) | **Not rebuilt, and not read.** No panel reads them: the energy-weighted channels are computed from the raw CAM columns and the hit energy ([Display channels](#display-channels)), and the maps cannot be rebuilt, since the voxel membership they were scaled by is not stored. |
+| The six per-shower frame columns | `x/y/z_trans`, `x/y/z_local` (`FRAME_REBUILT`) | **Rebuilt at ingest** (`ingest/frames.py`) from x, y, z, the energy and each shower's angles, by the rule `ingest/frame_checks.py` checks on a v1 file: P₀ is the energy-weighted (x, y) centroid of the shower's first populated layer, `trans` subtracts it, `local` applies R(θ, φ). The code is identical to `tools/pack_hits.py` `rebuild_sql`; the packer refused any file whose rebuild differs from the producer's columns by more than 0.01 mm, and the largest difference on full pion is 0.92 µm, against 48 mm cells (`calosrv_changes_10x.md`, §1). The manifest's `rebuild_check` block records it and the verification report carries it. |
+
+The 69 columns, in file order:
+
+```
+event_number, overlap, cellID, x, y, z, energy, particle_origin,
+earliest_contribution_time_A/B, incoming_momentum_A/B, incoming_theta_A/B, incoming_phi_A/B,
+centroid_{A,B}_{x,y,z}, centroid_AB_distance            (and the same seven with _trans and _local)
+{angle,energy,segmentation}_{absolute,local,trans}_{pred,gradcam,shapcam}
+{angle,energy,segmentation}_absolute_true, segmentation_{local,trans}_true
+```
+
+- **Types** are v1's for every column carried, so no cast narrows anything: int32
+  `event_number`, int16 `overlap`, int64 `cellID`, text `particle_origin`, double
+  `energy`, float32 elsewhere. A Parquet file is read by name and may list them in
+  any order; a 69-column CSV in this order is accepted too.
+- **Values.** The packer stores **−0.0 as +0.0** in every two-shower float, and
+  writes **NULL, not NaN**, where a value is legitimately undefined (the twelve
+  centroid columns of an event with no shower A). calosrv reads either file the
+  same way: a v1 file's −0.0 is normalised on read, and azimuths are
+  `atan2(y + 0.0, x + 0.0)`, so a hit on the negative x axis has φ = +π whichever
+  sign of zero it was stored with.
+- **The direction rule** (both layouts, derived version 3). A hit has **no φ
+  within 1 µm of its frame's axis and no θ within 1 µm of its origin**
+  (`db/group1.py` `DIRECTION_FLOOR_MM`): 0.007% of the hits sit exactly on a
+  shower's axis or entry point, where a stored coordinate of 10⁻¹³ mm is
+  rounding noise and its direction arbitrary. φ and θ are NULL there, the sums and
+  standard deviations skip the hit, and means and R̄ divide by the counts
+  `n_phi_*` / `n_theta_*` in the event table (twelve columns: shower × frame ×
+  φ or θ). With the rule one degenerate event still changes between the stored and
+  the rebuilt frames, against 69 without it (`calosrv_changes_10x.md`, §1, A1).
+- **Sorted.** Rows are sorted by `(event_number, particle_origin, z, cellID)`,
+  each part holding whole events, so the archive is sorted (the ingest keeps
+  the source order for two-shower data) and a filter can prune row groups by
+  their `event_number` ranges.
+- **v1 stays accepted.** A 99-column file ingests as it always did, and an
+  experiment keeps one layout (its archive never mixes v1 and v2 parts), though
+  a **Re-ingest** may change layout inside the two-shower kind.
+- **The coordinates are said to be calosrv's rebuild.** The Event Inspector's and
+  the 3-D event's coordinate notes say so for a v2 experiment, in place of "the
+  file's own `x/y/z_local`".
 
 #### `standalone_hits` v3: one shower, one row per cell, 21 columns
 
@@ -900,8 +1303,15 @@ CSV-sourced one: the same types, readable together, appendable to each other.
   read as NULL (as an empty CSV field is) and counted. In the aggregate a
   non-finite feature is NULL, counted per column. NaN anywhere else fails
   verification.
-- **Scope.** A single file only, with no globs or hive partitions. DuckDB reads
-  it without pyarrow.
+- **Scope.** A single file, or a [dataset folder](#dataset-folders-the-10-tables)
+  whose manifest lists its parts; no globs and no hive partitions. DuckDB reads
+  Parquet without pyarrow (`tools/pack_hits.py`, which writes the folders, is the
+  one tool that needs it).
+- **Encoding.** A packaged part is ZSTD level 9 with 1,048,576-row groups, and
+  per column dictionary, PLAIN or BYTE_STREAM_SPLIT encoding (floats only). The
+  read side is unaffected: decoding takes the same time as at ZSTD 3, within 2%
+  (`calosrv_changes_10x.md`, §2.1), and only ingest reads these files; the query
+  layer reads DuckDB tables. calosrv's own archive parts stay ZSTD 3.
 
 The format is taken from the file's content, not its name. A Parquet file
 begins and ends with `PAR1`, which also tells a half-copied file (no footer yet)
@@ -931,8 +1341,8 @@ interface can show (`query/capabilities.py` is the one owner of every gate):
 
 | | `two_shower_hits` | `single_shower_hits` | `single_shower_events` |
 |---|---|---|---|
-| Input schema | `hits_all_models` v1, 99 columns | `standalone_hits` v3, 21 columns | `standalone_events` v3, 59 columns |
-| Tables | `proj_`, `proj_…_s10`, `event_` (derived v2: 99 columns + Group-1 for both showers = 239), `layers_`, `profiles_` | `proj_` (17 columns, species kept), `proj_…_s10`, `event_` (100 columns, Group-1 for one shower), `layers_`, `profiles_` | `event_` only (59 columns) |
+| Input schema | `hits_all_models` v1 (99 columns) or v2 (69) | `standalone_hits` v3, 21 columns | `standalone_events` v3, 59 columns |
+| Tables | `proj_`, `proj_…_s10`, `event_` (derived v3: 99 columns + Group-1 for both showers = 239, + 12 direction counts = 251; a derived-v2 experiment has the 239), `layers_`, `profiles_` | `proj_` (17 columns, species kept), `proj_…_s10`, `event_` (100 columns, Group-1 for one shower), `layers_`, `profiles_` | `event_` only (59 columns) |
 | Showers | A and B (`'A+B'` rows count with B) | one, shower A | one, shower A |
 | Filters | E₁, E₂, D | p (sent as `e1`) | p (sent as `e1`) |
 | Frames | Absolute, Separation-Aligned (Translated, Local), legacy per-shower translated | Absolute, Translated (per shower, API `trans`), Local; no D-frame (it needs two showers) | none |
@@ -948,7 +1358,9 @@ that, and `GET /api/experiments` publishes every gate ([API](#api)).
 
 Ingest writes the source, CSV or Parquet, **once** into an immutable Parquet archive,
 `${data_dir}/archive/<experiment>/part-<n>.parquet`, and builds the query
-tables from it:
+tables from it. (A Parquet file or dataset folder in the drop folder is the
+exception: its manifest entry **references** the source in place instead of
+holding a copy, [Archive by reference](#archive-by-reference).)
 
 - **The archive.** One part per ingest, written as `part-<n>.parquet.tmp` and
   renamed into place, listed in a `manifest.json` that readers take instead of
@@ -960,6 +1372,14 @@ tables from it:
   A part is named by the largest index in the committed manifest plus one (0
   when there is none), so a re-ingest's new part never collides with the one it
   replaces.
+  - **Dataset folders and references.** A dataset folder becomes one part per
+    listed part, each recording `<dataset>/<part file>` as its source name; the
+    manifest's `source_dataset` names the folder, its manifest digest, rows and
+    events. A referenced part has no file here: its entry is `ref-NNNNN` with
+    `source_root`, `source_relpath`, the size and a sampled digest, so no code
+    that joins a part's name to the archive folder can name a source. Archive
+    parts are deleted only through `unlink_owned` (below the experiment's
+    folder, never a source).
   - **`manifest.json.next`.** A re-ingest writes its new part, then the manifest
     it will commit as `manifest.json.next` (atomically, with the `job_id` of the
     job), commits the database, renames the `.next` over `manifest.json` and
@@ -981,7 +1401,19 @@ tables from it:
     ordinals, the translated and local coordinates, energy, the 18 raw CAM
     columns, the segmentation fractions of the three frames. Single-shower: 17
     columns, the same names with the shower as shower A and the four species
-    columns kept. Its 10% sample is `proj_<name>_s10`.
+    columns kept. Two-shower `proj_` is 39 columns from derived version 3, which
+    stops building `ovl`, a column no reader used (40 before).
+    - **The drag preview's sample is `proj_<name>_s10`**, a **hash sample** of
+      (`event_number`, `ix`, `iy`, `iz`, `org`): a hit is kept when a murmur3-style
+      hash of that key falls below ⌊f_s · 2³²⌋, so the sample is identical across
+      ingests and storage orders (a Bernoulli sample was not, and at 10× it would
+      have held 166 to 221 M rows). Its share is
+      f_s = min(0.10, N_cap / N), N_cap = `CALOSRV_PREVIEW_CAP_ROWS` (10,000,000)
+      and N the experiment's hits, so a table up to 100 M hits keeps 10% and a larger
+      one about N_cap rows. The share is stored on the experiment
+      (`sample_fraction`) and every reader scales by its inverse; an experiment
+      built before the hash sample has none and reads 10%. Every payload from it
+      is `exact: false`, and its notice names the rows and the cap.
   - `event_<name>` holds per-event additive sufficient statistics: for every
     network and frame on two-shower data, and on a single-shower hit experiment
     the shower-A names, the species and consistency counts and the incident
@@ -990,7 +1422,8 @@ tables from it:
     `theta_a`, `phi_a`, `e1_bin`, `n_hits`, `e_dep`) and `energy` stored as
     `energy_class`.
   - **Group-1 per-event columns** are appended to every hit kind's event table
-    (from derived version 2 on two-shower data): per shower, `n_hits`, `e_dep`,
+    (from derived version 2 on two-shower data; version 3 adds twelve direction
+    counts, `n_phi_*` and `n_theta_*` per shower and frame): per shower, `n_hits`, `e_dep`,
     `n_cells`, the hits and energy at negative depth, and Σ E·ρ and Σ E·ρ²;
     per shower and frame (absolute, translated, local), the x, y, z extremes,
     Σ E·x, Σ E·y, Σ E·z, Σ r, Σ r², its SD, the maximum r, Σ E·r, Σ θ, Σ θ² and
@@ -1024,9 +1457,11 @@ tables from it:
   stores](#what-it-stores)).
 - **The registry** (`experiment`) gained three columns, appended, so an older
   database migrates by `ALTER TABLE` alone. `derived_version` is the layout
-  generation of the derived tables (a NULL reads as 1; the current ones are 2
+  generation of the derived tables (a NULL reads as 1; the current ones are 3
   for `two_shower_hits` and 1 for the others, `db/schemas.py`
-  `DERIVED_VERSION`). `capabilities` is JSON: what ingest measured that the API
+  `DERIVED_VERSION`; version 3 adds the hit-direction rule and its counts, reads
+  −0.0 as +0.0 and drops `proj_.ovl`, and a version-2 experiment is served as
+  before until [rebuilt](#rebuilding-derived-tables)). `capabilities` is JSON: what ingest measured that the API
   advertises, namely the cell footprint, the profile splat and its comb, the
   momentum-bin range and the rule it follows, the species facts and the
   aggregate's label rule. `source_info` is JSON (NULL on a row from before it
@@ -1173,6 +1608,23 @@ row shows the experiment, its source file (hover: the full path, and the
 recorded and current size and time), a state chip with one sentence of detail,
 the newest ingest job's line, and a button.
 
+- **A dataset folder is one row.** Its source is the folder (`<name>/`), the row
+  shows its parts, its size and how many parts are present (`source.dataset`:
+  `parts`, `bytes`, `present`, `incomplete`), and its fingerprint is the manifest
+  digest plus the listed parts' sizes, so any re-packaging reads as `changed`
+  without hashing a part. An incomplete folder says so and offers no Re-ingest.
+  A file replaced by a folder of its name is `changed` with the sentence "Replaced
+  by the dataset folder …".
+- **Parts read in place.** An experiment whose archive references its source
+  carries `reference {parts, state, detail}` (`ok`, `changed` or `missing`; each
+  the first and last mebibyte of each referenced part are read once and reused while its size, times and inode are unchanged; Rebuild, Append and every commit read them again) and
+  `actions.rebuild {available, reason}`. A `changed` or `missing` reference keeps
+  the experiment served and blocks **Rebuild derived tables** and Append until a
+  Re-ingest ([Archive by reference](#archive-by-reference)).
+- **Logs.** Each row carries **Download log** and **JSON** links, the newest
+  ingest job's log and its summary, including for a table whose first ingest
+  failed ([Ingest logs](#ingest-logs-and-telemetry)); a running job's line shows
+  its stage, `stage_detail` ("part k of n") and the stage and total elapsed times.
 - **The state is told from a record kept at ingest.** The registry's
   `source_info` holds the file's size, modification time and a sampled digest
   (see [Storage](#storage-duckdb-tables-and-the-parquet-archive)); the file on
@@ -1209,9 +1661,12 @@ the newest ingest job's line, and a button.
   before a job is queued, when a job for the experiment is active, the file is
   still being copied (modified less than `CALOSRV_AUTO_INGEST_SETTLE_S`, 30 s, ago),
   the experiment was assembled from several files by append, or the file is not
-  an accepted schema or not the experiment's own schema. It needs free disk for
-  both copies: when there is not enough, the answer is **507** and points to
-  Upload → Replace, which drops the old copy first. The worker checks again that
+  an accepted schema or not the experiment's own schema (a two-shower experiment
+  may change layout, v1 to v2 or back). It needs free disk for the new tables and
+  both copies of the archive that are copied, by the
+  [free-space check](#free-space-check-before-an-ingest), which a referenced
+  source does not charge for its archive: when there is not enough, the answer is
+  **507** and points to Upload → Replace, which drops the old copy first. The worker checks again that
   the experiment is still the one the request saw: if another job (an upload
   with Replace) rewrote it meanwhile, the job fails with "changed since the
   re-ingest was requested; nothing was done." In the one window after the
@@ -3551,7 +4006,7 @@ the staggered-comb warning, the display window and the energy it leaves out,
 ρ_ref with its reference, the display floor, the reconstruction note, the
 footprint and k, the ill-conditioned count, R̄′ / Rayleigh p / N for each
 ensemble axis, the *provisional* flag, the true peak of any clipped low-N
-curve, and whether the values came from the 10% sample — are the panel's
+curve, and whether the values came from the drag-preview sample (and its share) — are the panel's
 **Details drawer** (`js/panel_notes.js`), which is what an author carries into
 the manuscript caption. The drawer's *Disclosures* section is read
 **structurally from the payload** (`static/js/export/disclosure.js`), not
@@ -5453,13 +5908,14 @@ Parameters and payload fields below are the ones the checked-in contracts in
 | `POST /api/admin/config` | Save any subset of the six defaults; `null` clears one. A 422 names the field for an unknown value, experiment or capability. |
 | `POST /api/admin/auto-ingest/scan` | Scan the drop folder now. A 409 when it is off. |
 | `POST /api/upload` | Streamed multipart ingest of a CSV or Parquet file of any of the three schemas. `force_reingest=true` replaces an existing experiment, which is a 409 without it. A file of no accepted schema is a synchronous **400** carrying `expected` and `found` ([Through the browser](#through-the-browser)). Returns a job id. |
-| `POST /api/ingest-local` | Ingest a CSV or Parquet file already under the mounted root, by path, with the same fields and the same 400. |
-| `GET /api/local-files` | The CSV and Parquet files under that root. |
-| `GET /api/upload/{job_id}`, `GET /api/upload` | Ingest progress and result of one job, and the recent jobs. |
-| `GET /api/upload-info` | Upload limits and the disk headroom per format, and the accepted schemas: `schemas` (each with `name`, `version`, `kind`, `label`, `summary`, `n_columns`, `columns`, `note`) and `accepted`, the one-sentence list. `schema` still describes `hits_all_models` alone. |
-| `GET /api/admin/experiments` | **Read-only.** Source files: `roots` (`drop_folder`, `local`, `settle_s`), `experiments[]` in the order of `GET /api/experiments` (each with `status`, `error`, `source` (its `state`, `origin`, `basis`, `detail`, recorded and current size and time, `settling`), `actions` (`reingest` and `retry`, each `{available, reason}`) and `job`, its newest ingest job or null), `states` and `origins`. Queues nothing. |
+| `POST /api/ingest-local` | Ingest a CSV or Parquet file, or a dataset folder, already under the mounted root, by path, with the same fields and the same 400 (a folder's every listed part is checked against its footer before a job is queued, and takes `event_offset` 0 only). A source inside the drop folder is read in place. A **507** carries the free-space sentence. |
+| `GET /api/local-files` | The CSV and Parquet files under that root, and its dataset folders: a folder is one entry (`format` `dataset`, `relative` ending in `/`, `parts`, and `size_bytes`, its listed parts' size). |
+| `GET /api/upload/{job_id}`, `GET /api/upload` | Ingest progress and result of one job, and the recent jobs. A job carries its live stage: `stage`, `stage_detail` (for a dataset folder "part k of n"), `stage_elapsed_s` and `elapsed_s`. |
+| `GET /api/upload-info` | Upload limits and the disk headroom per format, and the accepted schemas: `schemas` (each with `name`, `version`, `kind`, `label`, `summary`, `n_columns`, `columns`, `note`; both `hits_all_models` v1, 99 columns, and v2, 69, are listed) and `accepted`, the one-sentence list. `schema` still describes `hits_all_models` v1 alone. The per-format disk factors (`headroom_factors`, `local_headroom_factors`) are the worst case of the [free-space check](#free-space-check-before-an-ingest). |
+| `GET /api/admin/experiments` | **Read-only.** Source files: `roots` (`drop_folder`, `local`, `settle_s`), `experiments[]` in the order of `GET /api/experiments` (each with `status`, `error`, `source` (its `state`, `origin`, `basis`, `detail`, recorded and current size and time, `settling`), `actions` (`reingest`, `retry` and `rebuild`, each `{available, reason}`), `reference` (`{parts, state, detail}` for parts read in place, else null), `source.dataset` (a folder's `parts`, `bytes`, `present`, `incomplete`) and `job`, its newest ingest job or null), `states` and `origins`. Queues nothing. |
 | `POST /api/admin/experiments/{table_name}/reingest` | Re-ingest a changed source file atomically, or retry a failed experiment, on the ingest worker. Optional body `{"force": false}`; `true` lifts only the "unchanged" reason. **202** `{action: "reingest"\|"retry", job, poll}`; **404** unknown experiment; **409** a job is active, or the experiment is still ingesting; **422** the action is unavailable (`reason`); **400** the file is not an accepted schema, or not the experiment's; **507** too little disk for both copies (it points to Upload → Replace). Every check runs before a job is queued. |
-| `POST /api/admin/experiments/{table_name}/rebuild` | Rebuild an experiment's derived tables from its archive, atomically, on the ingest worker ([Rebuilding derived tables](#rebuilding-derived-tables)). 202 with `{job, poll}`; 404, 409 or 400 as described there. |
+| `GET /api/admin/ingest-logs`, `GET /api/admin/ingest-logs/{job_id}` | **Read-only.** The ingest logs on disk, newest first (`table_name=` narrows to one experiment; the list is read from `data/ingest-logs/`, so it holds a table whose first ingest failed), each with its `job_id`, `table_name`, `mode`, `status`, times, `url` and `json_url`; and one job's `.log` as an attachment (`?format=json` its summary: stages with wall times, peak RSS and spill, free disk, DuckDB file and WAL bytes, counts, warnings, traceback). A job id is only the 16 hex digits the job store makes; anything that names no log is a 404 ([Ingest logs](#ingest-logs-and-telemetry)). |
+| `POST /api/admin/experiments/{table_name}/rebuild` | Rebuild an experiment's derived tables from its archive, atomically, on the ingest worker ([Rebuilding derived tables](#rebuilding-derived-tables)). 202 with `{job, poll}`; 404, 409 (also for a broken reference) or 400 as described there. |
 | `GET /api/projections` | The three spatial panels as quantised rasters, every response budgeted whole under 100 KB. `coord_system=lab\|trans\|local`, `frame=lab\|canonical` (canonical needs `coord_system=lab`), `model=segmentation\|energy\|angle`, `channel=density\|gradcam\|gradcam_energy\|shapcam\|shapcam_energy` (`mode` is a deprecated alias), `display=native\|continuous`, `rho_norm=selection\|dataset` in the co-registered frames, `anchor=backprojected\|p0` with `frame=canonical` (the D-frame's entry anchor), `coordinates=file\|computed` with `coord_system=trans\|local` (the file's own per-shower columns, or the SE(3) motions applied to the lattice inside the scan; the residual between the two is reported either way). The `local` frame's response carries `frame.negative_w`, the negative-depth block of the statistics card (`available`, `splits`, `affected`, `summary`); the lab payload is unchanged and has no `frame` key. The D-frame (`frame=canonical`) is a 422 on a single-shower experiment, and the whole route on the events-only kind. Its `frame` block carries `ill_conditioned_share` and `ill_conditioned_majority` (share above 0.5), and every `frame.fit.<panel>.<row\|col>` carries `cap`: null except on the entry panel's x′ columns and the X′Z′ panel's x′ rows, where it states the x′ window cap at the drawn field and the drawn bins left beyond it ([The x′ cap](#separation-aligned-d-frame-the-translated-view-api-canonical)). Unknown values return 422 naming the field. `depth_groups=<13 positive counts joined by '.'>`, summing to the lattice's layer count, pools the YZ and XZ depth axes into the Longitudinal Channels in the Absolute frame, the D-frame and `coord_system=trans` (a 422 naming `depth_groups` otherwise, and always with `coord_system=local`; [Longitudinal Channels](#longitudinal-channels-and-the-z-depth-label)). Every response carries `depth_layers`: the depth axis's numbering (`detector`, `relative` or `none`), its layer count and stored edges, `display_offset_mm` (3649, the Absolute frame only), the selection's per-layer energy and attention, summed over every selected hit (`profile`; marked inexact under the drag-preview sample), the `reach` of relative layers, and, when pooled, the partition's echo (`groups`). The per-layer arrays (`profile.energy_gev`, `profile.attention.*`) travel at 4 significant figures and the edges at 0.001 mm; the scalar totals keep full precision. When the body would pass the 100 KB contract the block is trimmed first: it keeps every scalar, `edges_mm` and `groups`, and becomes `profile: null, reach: null, trimmed: true` with a `trim_note` the drawers quote. **Payload compaction** (so the 900-view matrix stays under the guard, see [Performance](#performance)): `topk[].value` travels at 7 significant figures, rounded toward zero (the float32 source's precision, so a shipped value never exceeds the cell's own and the brightest value never passes the panel's peak); `meta.stagger` is sent **in the Absolute frame only**, the co-registered frames' comb being `frame.comb` (`measured_on` unchanged); and the per-shower frames' `frame.coordinates.note` is no longer copied into `meta.notices`, the client putting it back in the same position (`frame_views.js` `frameNotices`). Together they save 1.6–3.05 KB a response. |
 | `GET /api/event` | The Event viewer's Event Inspector: one shower (`shower=a\|b`) of one event (`event_number`) as nine quantised rasters — original, translated-only and local frames by X–Y, X–Z, Y–Z — with the marks (incident direction, first-layer plane, origin) as 3-D lines and points, the principal-axis tilt, one shared ramp, one window, under the same filters and the 100 KB contract. Each raster frame carries `layer_planes`: the detector layer planes' unit normal in that frame's axes (tilted by the shower's R(θ, φ) in Local), their seams, the shower's energy per layer, the panels where a plane has a line image (u–w only in Local), the tilt, the start layer and the reach. The per-layer energies (`layer_planes.energy_gev`) travel at 4 significant figures and the edges at 0.001 mm; when the body would pass the 100 KB contract a frame's block is trimmed first, to `energy_gev: null, trimmed: true` with a `trim_note` the drawers quote. `coordinates=file\|computed` as above. A 404 names an event the experiment does not hold or a shower with no cell. `format=voxels` is the Models page's 3-D event view instead: the event as cubes in one frame, gate `vox-event`, a body under the same 100 KB contract measured as served. `frame=lab\|trans\|local\|canonical` (default `local`; `canonical` needs two showers), `channel=energy\|gradcam\|shapcam\|segerr\|species` (`gradcam`, `shapcam` and `segerr` need the networks' columns, `species` the single-shower species columns), `model`, `cap` (an integer 100–15,000, default 6,000, read only for the cubes), and `shower=a\|b\|both` (`both` only in the Absolute frame and the D-frame; a single-shower experiment has only `a`). A raster request is never refused over any of these ([The 3-D views](#the-3-d-views)). The voxel body carries `voxels.depth_profile`: per bin of its own depth axis, the energy of every cell or voxel in the window before the cap, the channel's energy-weighted attention (Shap-CAM split by sign), the energy off the axis and the total, the exact sums the slice mode quotes. `window=shared\|per_axis` is the window rule, read by both formats and a 422 naming `window` for any other value: `shared` (the raster's default, and the only rule of the Event Inspector) is one half-width for every axis of every panel, so the body is byte for byte what it was; `per_axis` (the cubes' default, and what the Models page asks for on both its requests) is one half-width per axis of each frame and adds `window.mode`, `window.half_mm_axes` (`lab\|trans\|local`, each `{x, y, z}`) and `frames.<f>.half_mm_axes`, `window.half_mm` then being the largest. Either way the body carries `window.percentiles` (0.1 and 99.9, energy-weighted), `window.rule` naming every half-width and the cells left outside, and each frame's `outside_window` (cells and energy not drawn). The voxel response echoes the rule in `meta.notes.window`. Both formats carry `event.candidates` (the [particle filter](#the-particle-filter)'s pool as seen from this event): `particle` (the echo), `in_pool`, `index` (0-based in event-number order, null outside the pool), `n_events`, `matched` (the keys of its matching showers) and `prev_matched` / `next_matched`. `event.prev` and `event.next` walk the pool, skipping events the frame gate refuses, while `event.in_selection` keeps its meaning (the selection alone). **`basis=selection\|experiment`** (default `selection`, byte for byte today's body; the same parameter on the pick and the candidates route) chooses what the pool is drawn from: the selection ∧ frame gate ∧ particle filter, or, under `experiment`, every event of the experiment ∧ frame gate ∧ particle filter, which is what both pages request. Under `experiment` `event.candidates` carries `"basis": "experiment"`, `event.in_selection` is true for every event, `prev` / `next` walk the pool, and the geometry (frames, voxels, window, scale, layer planes) equals the `selection` basis's. Any other value is a 422 naming `basis`, and with `experiment` any of `e1_min`, `e1_max`, `e2_min`, `e2_max`, `d_min`, `d_max` or `include_undefined_d=true` is a 422 naming that field ("… does not apply with basis=experiment: the event pickers draw from the whole experiment, narrowed by the particle filter alone."), since a silently ignored cut is a selection the reader believes was made. Both formats take `particle_p_min`, `particle_p_max` (GeV) and `particle_theta_min`, `particle_theta_max` (degrees), all optional; the event block is part of the body the 100 KB budget measures. |
 | `GET /api/event/pick` | The reference notebook's event selection rule on the current filters (or, under `basis=experiment`, on the whole experiment): events with more hits than the pool's (the candidates') mean, the `pool_size` (20) with the largest incident angle, one drawn with `seed` (42). Returns the event, the pool and the rule in words. `rule=tilted` (the default, and the only one a request naming none gets, byte for byte as before) or `densest`: the event with the most cells, ties to the lowest event number, which the 3-D event view opens on; or `rule=uniform`, "Pick for me": the pool's event numbers sorted ascending, a `numpy.random.default_rng(seed)` permutation, and draw `draw` (default 0, ≥ 0, read by `uniform` only) shows entry `draw mod N` + 1, returning `event_number`, `n_events`, `seed`, `draw`, `entry`, `rule` and `matched`. Under `basis=experiment` the body also carries `"basis": "experiment"` and always `rule_id`, `seed_used`, `matched` and `particle`, and the empty-pool 404 speaks of the experiment ("The experiment holds no event with a defined separation to pick from."). The pool is the selection (or, under `basis=experiment`, the whole experiment) narrowed by the optional `particle_p_min`, `particle_p_max` (GeV) and `particle_theta_min`, `particle_theta_max` (degrees); every rule draws from it and returns `matched` and the `particle` echo. A bound with no rule is answered as `tilted`, and with no rule and no bound the body is the one it always was. An empty pool is a 404 whose detail names the interval. Bounds are validated (non-negative p, θ from 0° to 180°, a minimum above its maximum is a 422 naming `particle_p` or `particle_theta`). |
@@ -5626,9 +6082,24 @@ production file, then the projections at 2.7 s and every other route under
 time. The experiment catalogue measured 26,582 B.
 
 This comes from a 150 ms debounce that fires on release rather than drag, an LRU
-of native-resolution matrix bundles, a 10% Bernoulli sample served during drags
-(marked `exact: false` in the payload and flagged in the header), and ingest in
-file order so the D slider prunes row groups via zone maps.
+of native-resolution matrix bundles, a fixed-size hash sample served during drags
+(10% of the hits up to 100 M hits, about `CALOSRV_PREVIEW_CAP_ROWS` rows above;
+identical across ingests; marked `exact: false` in the payload and flagged in the
+header), and ingest in file order so the D slider prunes row groups via zone
+maps.
+
+**At 10× nothing here has been measured.** The 10× hit tables (1.66 × 10⁹ to
+2.21 × 10⁹ hits) have not been ingested on the server yet. The sizing in
+`calosrv_changes_10x.md` §2.3 extrapolates from a 5× measurement: an ingest's
+spill of about 92 to 123 GB and its time of about 2.6 to 3.5 h at
+`DUCKDB_MEMORY_GB=6` (5× measured 5.9 GB of spill and 467 s under load); the
+heaviest request's hot set, the canonical `gradcam_energy` scan, of 83 to 111 GB;
+and about 3 to 4 minutes for an uncached whole-selection request, against the
+12.1 s measured at 5×, since those requests scale with the hits. What stays fast
+is what does not scan the selection: selective filters and one-event reads (zone
+maps), and the drag preview, whose size the cap holds constant. The measurement
+that settles them is the [ingest telemetry](#ingest-logs-and-telemetry) of one
+real 10× table, kept before the server's RAM, disk and spill cap are fixed.
 
 ---
 
@@ -5650,6 +6121,26 @@ CALOSRV_DATA_DIR=./data DUCKDB_MEMORY_GB=4 .venv/bin/python -m calosrv
   columns are float32). `tests/seed.py` reads it back as text rows for the generators
   that copy template rows verbatim, and writes the CSV copy the tests of the CSV
   reader use under `data/dev/test-seed/` on first use.
+- **Dataset-folder fixtures**, `tests/fixtures/dataset_v2_dummy/` and
+  `tests/fixtures/dataset_v1_dummy/`: the demonstration file's two events packed
+  by the real `tools/pack_hits.py` (v1.3) as two-part folders, the first in the
+  default 69-column v2 layout and the second with `--all-columns` (v1, 99
+  columns). `tests/make_dataset_fixtures.py` builds them; the packer needs pyarrow,
+  which the project's environment does not carry, so run it as
+
+  ```bash
+  uv run --no-project --with duckdb==1.5.5 --with pyarrow==23.0.1 --with numpy==2.4.6 \
+      python tests/make_dataset_fixtures.py
+  ```
+
+  One departure from a production run, which each manifest records
+  (`row_group_rows`): row groups of 128 rows instead of 1,048,576. The packer
+  closes a part only at a bucket boundary after the part has grown past its shard
+  size, and a part grows by whole row groups, so at the full row-group size the
+  two events would share one part; with one bucket per event and 128-row groups each
+  event becomes its own part. They are real two-part datasets written by the
+  packer's own code and encodings, which the dataset-folder, v2, reference and
+  re-ingest tests read.
 - **Synthetic files**, written into pytest's temporary directories from the
   seed, so the tests that must always run need no real data.
   `tests/synthetic_all_models.py` makes two-shower files with chosen event counts

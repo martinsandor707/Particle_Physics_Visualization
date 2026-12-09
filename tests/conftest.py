@@ -60,6 +60,9 @@ _BOOT_ENV = (
     "CALOSRV_DEFAULT_DATASET", "CALOSRV_DEFAULT_COORD_SYSTEM", "CALOSRV_DEFAULT_MODEL",
     "CALOSRV_DEFAULT_CHANNEL", "CALOSRV_DEFAULT_DISPLAY_MODE", "CALOSRV_DEFAULT_RHO_NORM",
     "CALOSRV_MODEL_DIR",
+    # Memory, threads, spill and the 10x round's caps: a developer's shell must not size a test server.
+    "CONTAINER_MEMORY_GB", "DUCKDB_THREADS", "CALOSRV_MAX_TEMP_GB", "CALOSRV_PREVIEW_CAP_ROWS",
+    "CALOSRV_SPACE_CHECK_MULTIPLIER",
 )
 
 
@@ -484,12 +487,22 @@ def wait_for_model_runs(client, names, timeout_s: float = 240.0) -> dict:
     import time
 
     settled = ("done", "failed", "unpaired", "stale")
+
+    def is_settled(row: dict | None) -> bool:
+        # A ready, paired experiment reads "stale: no stored analysis" between its
+        # ingest's commit and the queueing of its first analysis (the job's
+        # after-commit step): that row is about to run, not settled.
+        if row is None or row["status"] not in settled:
+            return False
+        return not (row["status"] == "stale"
+                    and list(row.get("stale_reasons") or []) == ["no stored analysis"])
+
     deadline = time.monotonic() + timeout_s
     payload: dict = {}
     while time.monotonic() < deadline:
         payload = client.get("/api/admin/model-runs").json()
-        states = {r["table_name"]: r["status"] for r in payload["runs"]}
-        if all(states.get(n) in settled for n in names):
+        rows = {r["table_name"]: r for r in payload["runs"]}
+        if all(is_settled(rows.get(n)) for n in names):
             return payload
         time.sleep(0.2)
     raise AssertionError(f"model analyses did not settle: {payload.get('runs')}")
@@ -895,16 +908,22 @@ def start_models_server(data_dir: Path, drop: Path, sources: dict, *, port: int 
         assert result.ok, result.warnings
     # The aggregate arrives through the drop folder; its analysis follows on the model-run worker.
     while True:
-        runs = {}
+        runs, reasons = {}, {}
         if MODELS_XGB_TABLE in ready():
             try:
                 listed = httpx.get(f"{base}/api/admin/model-runs", timeout=5).json()["runs"]
                 runs = {r["table_name"]: r["status"] for r in listed}
+                reasons = {r["table_name"]: list(r.get("stale_reasons") or []) for r in listed}
             except Exception:
-                runs = {}
-        if runs.get(MODELS_XGB_TABLE) == "done":
+                runs, reasons = {}, {}
+        status = runs.get(MODELS_XGB_TABLE)
+        if status == "done":
             break
-        if runs.get(MODELS_XGB_TABLE) in ("failed", "unpaired", "stale") or time.monotonic() > deadline:
+        # "stale: no stored analysis" is the moment between the aggregate's commit and the
+        # queueing of its first analysis (the ingest job's after-commit step): keep waiting.
+        about_to_run = status == "stale" and reasons.get(MODELS_XGB_TABLE) == ["no stored analysis"]
+        if (status in ("failed", "unpaired", "stale") and not about_to_run) \
+                or time.monotonic() > deadline:
             stop_models_server(handle)
             raise RuntimeError(f"the paired aggregate's analysis did not finish: {runs}")
         time.sleep(0.25)

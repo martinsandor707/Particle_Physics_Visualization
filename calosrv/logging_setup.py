@@ -43,9 +43,13 @@ def log_boot_banner(settings: Settings) -> None:
     log.info("=" * 72)
     log.info("Calorimeter Shower Reconstruction Diagnostic Server")
     log.info("-" * 72)
-    log.info("DuckDB memory ceiling : %d GB  (DUCKDB_MEMORY_GB)", settings.memory_gb)
-    log.info("DuckDB worker threads : %d  (of %d host CPU cores)",
-             settings.threads, settings.cpu_cores)
+    log.info("DuckDB memory ceiling : %d GB  (%s)", settings.memory_gb, settings.memory_source)
+    if settings.container_memory_gb is not None:
+        log.info("Container memory      : %g GiB", settings.container_memory_gb)
+    else:
+        log.info("Container memory      : <no limit found; CONTAINER_MEMORY_GB unset>")
+    log.info("DuckDB worker threads : %d  (of %d host CPU cores; %s)",
+             settings.threads, settings.cpu_cores, settings.threads_source)
     log.info("Database file         : %s", settings.db_path)
     log.info("Upload staging        : %s", settings.staging_dir)
     log.info("DuckDB temp spill     : %s", settings.temp_dir)
@@ -57,4 +61,6 @@ def log_boot_banner(settings: Settings) -> None:
         settings.memory_gb + 4,
         settings.cache_entries,
     )
+    for warning in settings.config_warnings:
+        log.warning("Configuration         : %s", warning)
     log.info("=" * 72)

@@ -1405,15 +1405,20 @@ class Builder:
         within = None if residual is None else bool(residual <= tolerance)
         if self.frame == KIND_LOCAL:
             source = self.source
-            note = (("Coordinates: the file's own x/y/z_local; " if source == frame_sql.SOURCE_FILE
+            rebuilt = self.record.schema is not None and self.record.schema.frames_rebuilt
+            file_note = ("Coordinates: calosrv's rebuild at ingest of x/y/z_local from x, y, z, P₀ and (θ, φ) "
+                         "(the file carries none); " if rebuilt else "Coordinates: the file's own x/y/z_local; ")
+            note = ((file_note if source == frame_sql.SOURCE_FILE
                      else "Coordinates: recomputed from the laboratory lattice by the stated SE(3) motion; ")
                     + "the motion (P₀ subtracted, then R(θ, φ) applied) was also applied to every cell here, "
                     f"and the two differ by at most {residual:.3g} mm"
                     + (" (within" if within else " (above") + f" the {tolerance:g} mm tolerance).")
         elif self.frame == KIND_TRANS:
             source = "lattice"
-            note = ("Cube positions are the laboratory lattice coordinates minus P₀; the file's x/y_trans "
-                    f"and own-shower layers differ from them by at most {residual:.3g} mm"
+            rebuilt = self.record.schema is not None and self.record.schema.frames_rebuilt
+            columns = "calosrv's rebuilt x/y_trans" if rebuilt else "the file's x/y_trans"
+            note = ("Cube positions are the laboratory lattice coordinates minus P₀; "
+                    f"{columns} and own-shower layers differ from them by at most {residual:.3g} mm"
                     + (" (within" if within else " (above") + f" the {tolerance:g} mm tolerance).")
         elif self.frame == KIND_CANONICAL:
             source = "lattice"

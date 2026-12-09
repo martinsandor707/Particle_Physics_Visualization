@@ -126,6 +126,54 @@ def wire_size(obj: Any) -> int:
     ).encode("utf-8"))
 
 
+#: Keys whose values are timings of one run, whatever their depth in a body.
+_TIMING_KEYS = frozenset({"query_ms", "total_ms", "elapsed_ms"})
+
+#: A timing at least as wide as any realistic one (``meta`` rounds to three decimals).
+_TIMING_PLACEHOLDER = 99999999.999
+
+#: A counter at least as wide as any realistic one (``meta.cache``: hits, misses, bytes).
+_COUNTER_PLACEHOLDER = 999_999_999_999
+
+
+def _counters(block: dict[str, Any]) -> dict[str, Any]:
+    """``meta.cache`` with every number at its widest; its names and strings stay."""
+    return {k: (_COUNTER_PLACEHOLDER if isinstance(v, (int, float)) and not isinstance(v, bool) else v)
+            for k, v in block.items()}
+
+
+def _budgeted(obj: Any) -> Any:
+    """A copy of ``obj`` with every run-dependent value replaced by its widest form."""
+    if isinstance(obj, dict):
+        return {k: (_TIMING_PLACEHOLDER if k in _TIMING_KEYS and isinstance(v, (int, float))
+                    and not isinstance(v, bool)
+                    else False if k == "cached" and isinstance(v, bool)
+                    else _counters(v) if k == "cache" and isinstance(v, dict)
+                    else _budgeted(v))
+                for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_budgeted(v) for v in obj]
+    return obj
+
+
+def budget_size(obj: Any) -> int:
+    """The size a guard decides on: :func:`wire_size` with the run-dependent digits fixed.
+
+    The enveloped body carries ``meta.query_ms`` and ``meta.total_ms`` (three
+    decimals) and ``meta.cached``, whose widths differ from one run of a
+    request to the next, so a body near a limit would take one step more or
+    fewer, and a voxel cap would vary by a cube or two. Every timing is here
+    one fixed-width placeholder at least as wide as any real value, and
+    ``cached`` is its wider literal ``false``, and the cache counters of
+    ``meta.cache`` (hits, misses, entries, bytes: they grow with every request
+    the process has served) are twelve digits, so the result is an upper bound
+    of the size served and depends on the data alone. Every guard decides on
+    this; a sentence that quotes the size actually served uses
+    :func:`wire_size`.
+    """
+    return wire_size(_budgeted(obj))
+
+
 # --------------------------------------------------------------- density --
 
 
