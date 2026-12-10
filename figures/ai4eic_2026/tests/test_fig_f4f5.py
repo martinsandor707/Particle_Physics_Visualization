@@ -44,6 +44,7 @@ def test_every_species_writes_every_figure(synth_aggregates, tmp_path):
             for fmt in style.FORMATS:
                 p = tmp_path / f"{stem.format(s=s)}.{fmt}"
                 assert p in paths and p.stat().st_size > 0
+            assert style.LAYOUT_REPORT[stem.format(s=s)] == [], stem.format(s=s)
     slides = {i.slide for i in nb.items}
     assert slides == {"13", "14"}
 
