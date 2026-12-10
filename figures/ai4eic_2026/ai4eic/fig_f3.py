@@ -540,19 +540,30 @@ def add_numbers(sp: aggregates.Species, cards: Sequence[ClassCard], nb: numbers.
             "segmentation share of a row, t the true share), with a Student-t 95% interval over pairs. The packer's "
             "manifest check checks.mae_w60_from_rows_max (≤ 1e−6 between MAE_w60 recomputed from the rows and the "
             "packer's final scoring) confirms the scoring used this per-pair mean.")
-    defn_b = "Σ over pairs of Σ E|s − t| divided by Σ over pairs of Σ E: the ratio of sums, beside the quoted per-pair mean."
+    defn_b = ("MAE_w60 = Σ over pairs of Σ E|s − t| divided by Σ over pairs of Σ E: the ratio of sums, "
+              "reported beside the mean over pairs.")
+    which = ("Both forms are reported; a slide quotes the one that matches Tamás's table to 1e−4 "
+             "(README, MAE_w60), and neither until one does.")
     for r in readouts:
         form_a, form_b = mae_w60_forms(sp.pairs[f"sae__{r}"], e_tot)
         extra: dict[str, Any] = {"species": sname, "readout": r}
-        if r in MAE_REFERENCE.get(sname, {}):
-            extra["reference"] = MAE_REFERENCE[sname][r]
+        ref = MAE_REFERENCE.get(sname, {}).get(r)
+        if ref is not None:
+            extra["reference"] = ref
             extra["reference_source"] = "Tamás, proton test pairs"
+
+        def note_for(est: stats.Estimate) -> str:
+            if ref is None or est.value is None or not np.isfinite(est.value):
+                return typographic(which)
+            return typographic(f"Tamás's table (proton test pairs): {ref:.4f}; this form differs by "
+                               f"{est.value - ref:+.4f}. {which}")
+
         for slide in (SLIDE_SPLIT, SLIDE_MAE):
             nb.add(slide, f"mae_w60.{sname}.{r}", f"{sname} {schema.READOUT_LABELS[r]} MAE_w60", form_a,
-                   n_pairs=form_a.n, definition=typographic(defn), **extra)
+                   n_pairs=form_a.n, definition=typographic(defn), note=note_for(form_a), **extra)
             nb.add(slide, f"mae_w60.{sname}.{r}.ratio_of_sums",
                    f"{sname} {schema.READOUT_LABELS[r]} MAE_w60, ratio of sums", form_b, n_pairs=form_b.n,
-                   definition=defn_b, **extra)
+                   definition=typographic(defn_b), note=note_for(form_b), **extra)
 
 
 # ------------------------------------------------------------------------------------------------------ make --
