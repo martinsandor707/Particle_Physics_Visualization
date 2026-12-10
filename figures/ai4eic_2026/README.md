@@ -129,6 +129,81 @@ uv run figures/ai4eic_2026/plot.py --agg aggregates/ --out out/ \
 - `f2_<species>.json` records the events shown per class, the D range the page read back and the sample's
   SHA-256.
 
+### 4. The deck
+
+```bash
+uv run figures/ai4eic_2026/deck/build_deck.py --figures out/ --agg aggregates/ \
+    --out CalorimeterAIDukeNovitzky_v2.pdf --check \
+    [--draft CalorimeterAIDukeNovitzky_draft.pdf] [--f2 out/f2] [--pages review/]
+```
+
+- **What it does.** It rebuilds the talk from its Keynote export (`--draft`, by default
+  `CalorimeterAIDukeNovitzky_draft.pdf` at the repository root, 19 slides) with this package's figures in place
+  of the old ones, and adds six slides: 25 pages. The draft is read and never written to.
+- **Needs:** uv; `rsvg-convert` to place F3's SVG as vectors (without it the builder places F3's PNG and says so).
+  `--figures` is `plot.py`'s output folder, `--f2` `render_dframe.py`'s (default `<figures>/f2`) and `--agg`
+  `extract.py`'s, read for `provenance.json` only.
+- **Exit code.** 0 when the deck was written and, with `--check`, passed; 1 when the check failed (the deck is
+  still written, for inspection); 2 when an input is missing or the draft is not the one the plan describes. A
+  missing figure is an error that names the file, and nothing is written.
+- **The slide plan** is data at the top of `build_deck.py` (`PLAN`), one entry per slide: the marks to remove, the
+  marks to move, and each figure with the box it is fitted into. A figure keeps its aspect ratio. Nothing new
+  may lie over text, the logo or another mark the slide keeps, or the build stops and names both.
+
+  | New page | From | What changes |
+  |---|---|---|
+  | 1–5, 7–9 | draft 1–5, 7–9 | nothing: not one byte of the page |
+  | 6 | draft 6 | the left plot and its "Moriczka" mark → `f1/f1_pion.pdf`; the right plot, the table and the caption stay |
+  | 10 | new | "Energy, position and angle against particle energy": `f7/f7_grid.pdf` |
+  | 11 | draft 10 | the page number |
+  | 12 | draft 11 | the two screenshot stacks → `f2/proton/f2_proton_far_{xy,xz}.png` and `_close_{xy,xz}.png`, the 3× screenshots, never the `_export` files |
+  | 13 | draft 12 | the three cascaded screenshots → `f3/f3_proton_d0-20`, `_d20-50`, `_d500-1000`, side by side on one baseline; the D labels and the two messages move with them, the arrows are redrawn |
+  | 14 | draft 13 | the η landscape → `f4/f4_pion.pdf` |
+  | 15 | draft 14 | the left composite → `f5/f5_pion_layouts.pdf` |
+  | 16 | new | "Which layers matter for two nearby showers": `f5/f5_pion.pdf` |
+  | 17 | draft 15 | the vector figure and its "Moriczka" mark → `f6/f6_pion.pdf`; the caption stays |
+  | 18–21 | draft 16–19 | the page number |
+  | 22 | new | "Backup: energy resolution, proton and electron": `f1/f1_proton.pdf`, `f1/f1_electron.pdf` |
+  | 23 | new | "Backup: layer mixing against separation": `f4/f4_pion_by_d.pdf` |
+  | 24 | new | "Backup: results from summing, two protons": `f6/f6_proton.pdf` |
+  | 25 | new | "Backup: results from summing, two electrons": `f6/f6_electron.pdf` |
+
+- **Slide 13 is three cards side by side, not the draft's cascade.** The new cards are 1.5 : 1 where the old
+  screenshots were 3 : 1, so a cascade would cover a card's high-momentum bars or its axis title. The three
+  cards also share one y range, and bars compare across cards only on one baseline.
+- **How a draft slide is changed.** The builder edits the page's content stream: it cuts the bytes that draw a
+  removed image, path or text, rewrites the coordinates of a moved mark and the string of the page number, and
+  leaves every other byte as Keynote wrote it. It uses no redaction, which would take every image and text
+  touching a rectangle. Figures in PDF and SVG are placed as vectors; F2's cards are PNG.
+- **New slides** copy draft page 15: its ground, its logo, its page number's place and its title's size, centre
+  and baseline. Page 1 carries a small centred "1" of its own, which is kept.
+- **Fonts.**
+  - Titles of new slides and every page number are set in the draft's own embedded subsets (Canela-Bold,
+    Graphik-Regular), with the pair kerning read from the draft's titles. A subset holds only the glyphs the
+    draft used: Canela-Bold has no j, q, 9, J, K, X or Y, and the titles above avoid them.
+  - A title with a glyph the subset lacks is set in an installed bold serif instead (Noto Serif Display, then
+    C059, else PyMuPDF's built-in Times Bold), and the build says which.
+  - A title wider than 1,760 pt is set smaller to fit, as Keynote does, and the build says so (page 10: 81.2 pt
+    for 84 pt).
+- **The synthetic label.** When `provenance.json` marks any table `"synthetic": true`, every slide that shows one
+  of this package's figures carries "Synthetic preview data — not a result": 24 pt, `#B42318` (5.6 : 1 on
+  white), under its figure and never over it. With no synthetic table no label is drawn. Without
+  `provenance.json` the builder refuses to run: the figures' origin would be unknown. The label is set in Nimbus
+  Sans (PyMuPDF's built-in Helvetica), because the draft's Graphik-Regular subset has no S, u or em dash.
+- **The check** (`--check`, `fidelity.py`) holds the deck to four things, per page:
+  - it prints its own page number, once;
+  - it carries the label exactly when the provenance is synthetic and it shows a figure, and the label lies over
+    no figure; a removed text ("Moriczka") is gone;
+  - **fidelity:** the slide and its draft page are rendered at 100 dpi, the rectangles the build changed are
+    masked (each grown by 2 px for antialiasing), and outside them no pixel may differ at all;
+  - **no remnant:** inside a rectangle whose old figure was removed, wherever nothing new was placed, the slide
+    shows its bare ground. The masks hide this from the comparison above.
+- **`--pages`** writes one PNG per page (60 dpi) and `contact_sheet.png`. Read them before a deck goes out: the
+  check cannot judge whether a figure is legible.
+- **Tests:** `tests/test_deck.py` (add `pymupdf,fonttools` to the `--with` list of the test command below). It is
+  skipped where the draft, PyMuPDF or a figure set is absent; `AI4EIC_DECK_FIGURES` and `AI4EIC_DECK_AGG` name
+  another figure set than the preview run.
+
 ## Definitions
 
 - **Momentum bins.** 5-GeV/c bins [lo, lo + 5) for lo = 5 … 75, with p = 80 in the top bin; F3 also keeps 0–5.
@@ -427,9 +502,12 @@ overall.
 ## Tests
 
 ```bash
-uv run --no-project --with numpy,duckdb==1.5.5,pyarrow,matplotlib,pytest \
+uv run --no-project --with numpy,duckdb==1.5.5,pyarrow,matplotlib,pytest,pymupdf,fonttools \
     python -m pytest -q -p no:cacheprovider figures/ai4eic_2026/tests
 ```
+
+- **The deck's tests** (`test_deck.py`) need `pymupdf` and `fonttools`, the draft deck at the repository root and the
+  preview figures; they are skipped when any is missing.
 
 - **The environment.** Use `--no-project`: a plain `uv run` would sync the repository's `.venv`, which lacks
   pyarrow and matplotlib.
