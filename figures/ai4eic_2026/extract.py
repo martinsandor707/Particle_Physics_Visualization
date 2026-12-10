@@ -54,7 +54,8 @@ TOLERANCES = {
 }
 #: Counts that must be 0.
 ZERO_COUNTS = ("showers.pairs_not_constant", "showers.showers_not_constant", "showers.showers_truth_not_constant",
-               "oracle.cells_with_more_than_two_rows", "oracle.cells_with_two_rows_of_one_origin")
+               "oracle.cells_with_more_than_two_rows", "oracle.cells_with_two_rows_of_one_origin",
+               "oracle.touch_group_pairs_mismatch")
 FLOAT32_SLOT_KEYS = ("c_split_x", "c_split_y", "c_split_z")
 
 
@@ -175,8 +176,10 @@ def run_species(root: Path, out: Path, species: str, readouts: tuple[str, ...], 
 
     sample_info = None
     if sample_pairs > 0:
+        # A limited run samples only the events it streamed, so its sample and its run time are the limit's own.
+        events = np.unique(np.asarray(pairs["event"], dtype=np.int64)) if stats.limited else None
         sample_info = _write_sample(ref, dest / "dashboard_sample.parquet", sample_pairs, seed, threads,
-                                    memory_limit, temp_dir)
+                                    memory_limit, temp_dir, events=events)
         if "refused" in sample_info:
             failed.append("sample")
 
@@ -198,19 +201,25 @@ def run_species(root: Path, out: Path, species: str, readouts: tuple[str, ...], 
             "sample": sample_info}
 
 
-def _write_sample(ref: source.Table, path: Path, n_per_class: int, seed: int, threads, memory_limit, temp_dir):
-    """Slide 11's sample (``ai4eic/sample.py``). A refusal is logged and recorded; the aggregates stand."""
+def _write_sample(ref: source.Table, path: Path, n_per_class: int, seed: int, threads, memory_limit, temp_dir,
+                  events=None):
+    """Slide 11's sample (``ai4eic/sample.py``), from ``events`` only when given (a ``--limit-pairs`` run).
+
+    A refusal or a DuckDB error is logged and recorded; the aggregates stand and the other species still run.
+    """
+    import duckdb
+
     from ai4eic import sample
 
     try:
         info = sample.write_sample(ref.path, path, n_per_class=n_per_class, seed=seed, threads=threads,
-                                   memory_limit=memory_limit, temp_dir=temp_dir)
+                                   memory_limit=memory_limit, temp_dir=temp_dir, events=events)
     except sample.SampleRefused as exc:
         LOG.error("dashboard sample refused, nothing written: %s", exc)
         return {"refused": str(exc), "summary": exc.summary}
-    except ValueError as exc:
-        LOG.error("dashboard sample not written: %s", exc)
-        return {"refused": str(exc)}
+    except (ValueError, duckdb.Error) as exc:
+        LOG.error("dashboard sample not written: %s: %s", type(exc).__name__, exc)
+        return {"refused": f"{type(exc).__name__}: {exc}"}
     LOG.info("dashboard sample: %s (%s rows, %s bytes; %s)", path, info.get("rows"), info.get("bytes"),
              ", ".join(f"{k} {v['selected']}/{v['available']}" for k, v in info.get("classes", {}).items()))
     return info

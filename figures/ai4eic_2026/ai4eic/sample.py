@@ -333,8 +333,12 @@ def _select_sql(paths) -> str:
 
 
 def write_sample(table_dir, out_path, *, classes=DEFAULT_CLASSES, n_per_class=2000, seed=42, threads=None,
-                 memory_limit=None, temp_dir=None) -> dict:
-    """Write the sample; return its summary. Raises :class:`SampleRefused` (nothing written) if a check fails."""
+                 memory_limit=None, temp_dir=None, events=None) -> dict:
+    """Write the sample; return its summary. Raises :class:`SampleRefused` (nothing written) if a check fails.
+
+    ``events``: draw only from these event numbers (``extract.py --limit-pairs`` passes the events it streamed), so
+    a limited run neither scans the whole table nor samples beyond its pairs.
+    """
     t0 = time.monotonic()
     table_dir, out_path = Path(table_dir), Path(out_path)
     classes = _check_classes(dict(classes))
@@ -361,12 +365,22 @@ def write_sample(table_dir, out_path, *, classes=DEFAULT_CLASSES, n_per_class=20
         if bad_types:
             raise SampleRefused(summary)
 
-        # Pass 1: one D per event, streamed.
+        # Pass 1: one D per event, streamed (only the given events: the range lets DuckDB skip row groups by their
+        # statistics, the semi-join keeps exactly the list).
         d = f"CASE WHEN isnan({q(D_COLUMN)}) THEN NULL ELSE CAST({q(D_COLUMN)} AS DOUBLE) END"
+        only = ""
+        if events is not None:
+            ev_list = np.unique(np.asarray(events, dtype=np.int64))
+            summary["limited_to_events"] = int(ev_list.size)
+            if ev_list.size == 0:
+                raise ValueError("the sample was limited to no events")
+            con.execute("CREATE TEMP TABLE lim AS SELECT unnest(?::BIGINT[]) AS event_number", [ev_list.tolist()])
+            only = (f" WHERE event_number BETWEEN {int(ev_list[0])} AND {int(ev_list[-1])} "
+                    "AND event_number IN (SELECT event_number FROM lim)")
         con.execute(f"""CREATE TEMP TABLE ev AS
             SELECT event_number, min({d}) AS dmin, max({d}) AS dmax, count(*) AS n,
                    count(*) FILTER (WHERE {d} IS NULL) AS n_null
-            FROM (SELECT event_number, {q(D_COLUMN)} FROM {_scan(paths)}) GROUP BY event_number""")
+            FROM (SELECT event_number, {q(D_COLUMN)} FROM {_scan(paths)}{only}) GROUP BY event_number""")
         n_ev, n_no_d, n_viol = con.execute(
             "SELECT count(*), count(*) FILTER (WHERE n_null = n), "
             "count(*) FILTER (WHERE (n_null > 0 AND n_null < n) OR dmin <> dmax) FROM ev").fetchone()

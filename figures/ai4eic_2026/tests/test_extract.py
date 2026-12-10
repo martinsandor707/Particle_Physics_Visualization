@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import extract  # noqa: E402
 import synth  # noqa: E402
-from ai4eic import accum_oracle, lattice, schema, source  # noqa: E402
+from ai4eic import accum_oracle, aggregates, lattice, schema, source  # noqa: E402
 
 READOUTS = ("60", "hw1", "epic7")
 SPECIES = "proton"
@@ -300,8 +300,14 @@ def test_oracle_matches_a_brute_force(tables, baseline):
     tw = lat.tower_of(rows["x"].to_numpy(), rows["y"].to_numpy())
     L = lat.n_layers
     n_class = len(schema.D_EDGES_MM) - 1
+    G = accum_oracle.N_GROUPS
     W = np.zeros((n_class + 1, L + 1, L + 1))
+    Wt = np.zeros((n_class + 1, G, L + 1, L + 1))
+    Mt = np.zeros((n_class + 1, G), np.int64)
+    lft = np.zeros((n_class + 1, G, L))
     iu = np.triu_indices(L + 1, k=1)
+    sh = agg["showers"]
+    sgroup = accum_oracle.shower_group(aggregates.key_bits(sh["p"], sh["theta"], sh["phi"]))
     for i, event in enumerate(pr["event"]):
         m = ev == event
         towers, tinv = np.unique(tw[m], return_inverse=True)
@@ -311,14 +317,28 @@ def test_oracle_matches_a_brute_force(tables, baseline):
         np.add.at(pb_, (tinv[is_b[m]], k[m][is_b[m]]), e[m][is_b[m]])
         etot = e[m].sum()
         c = pr["d_class"][i] if pr["d_class"][i] >= 0 else n_class
+        Wp = np.zeros((L + 1, L + 1))
         for a, b in zip(*iu):
-            W[c, a, b] += np.minimum(pa_[:, a:b].sum(1), pb_[:, a:b].sum(1)).sum() / etot
+            Wp[a, b] = np.minimum(pa_[:, a:b].sum(1), pb_[:, a:b].sum(1)).sum() / etot
+        W[c] += Wp
+        lf = np.bincount(k[m], weights=e[m], minlength=L)[:L] / etot
+        for g in {int(sgroup[2 * i]), int(sgroup[2 * i + 1])}:     # every shower group the pair touches, once
+            Wt[c, g] += Wp
+            Mt[c, g] += 1
+            lft[c, g] += lf
         # the direct per-pair O60 and O1
         assert pr["o60"][i] == pytest.approx(np.minimum(pa_, pb_).sum() / etot, rel=1e-12, abs=1e-15)
         assert pr["o1"][i] == pytest.approx(np.minimum(pa_.sum(1), pb_.sum(1)).sum() / etot, rel=1e-12, abs=1e-15)
         assert pr["n_shared_towers"][i] == np.count_nonzero((pa_.sum(1) > 0) & (pb_.sum(1) > 0))
     np.testing.assert_allclose(o["W"], W, rtol=1e-10, atol=1e-14)
     assert np.all(np.tril(o["W"]) == 0)
+    # the shower groups: every pair in each group one of its showers hashes to, once per group
+    np.testing.assert_allclose(o["W_touch_groups"], Wt, rtol=1e-10, atol=1e-14)
+    np.testing.assert_array_equal(o["M_touch_groups"], Mt)
+    np.testing.assert_allclose(o["layer_frac_sum_touch_groups"], lft, rtol=1e-10, atol=1e-14)
+    two = sgroup[0::2] != sgroup[1::2]
+    assert two.any()
+    np.testing.assert_array_equal(o["M_touch_groups"].sum(axis=1), o["M"] + o["pairs_in_two_shower_groups"])
     np.testing.assert_array_equal(o["M"], np.bincount(np.where(pr["d_class"] < 0, n_class, pr["d_class"]),
                                                       minlength=n_class + 1))
     np.testing.assert_allclose(o["o60_from_w"], o["o60_direct_sum"], rtol=1e-12, atol=1e-15)
@@ -400,6 +420,35 @@ def test_extract_writes_the_dashboard_sample(tables, tmp_path):
     assert path.is_file() and s["sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
     t = pq.read_table(path)
     assert t.num_columns == 69 and np.unique(t["event_number"].to_numpy()).size == 8
+
+
+def test_a_limited_run_samples_only_the_pairs_it_streamed(tables, tmp_path):
+    info = extract.run_species(tables, tmp_path, SPECIES, READOUTS, batch_rows=5000, limit_pairs=17, threads=2,
+                               memory_limit=None, temp_dir=None, verify=False, n_examples=1, seed=42,
+                               oracle_block=500, sample_pairs=4)
+    assert info["limited"] and info["pairs"] == 17
+    s = info["sample"]
+    assert "refused" not in s and s["limited_to_events"] == 17
+    streamed = set(np.load(tmp_path / SPECIES / "pairs.npz")["event"].tolist())
+    got = set(pq.read_table(tmp_path / SPECIES / "dashboard_sample.parquet")["event_number"].to_numpy().tolist())
+    assert got and got <= streamed
+    assert sum(c["available"] for c in s["classes"].values()) <= 17
+
+
+def test_a_duckdb_error_in_the_sample_is_recorded_and_the_aggregates_stand(tables, tmp_path, monkeypatch):
+    import duckdb
+
+    from ai4eic import sample as smp
+
+    def boom(*a, **k):
+        raise duckdb.IOException("disk full (simulated)")
+
+    monkeypatch.setattr(smp, "write_sample", boom)
+    info = extract.run_species(tables, tmp_path, SPECIES, READOUTS, batch_rows=10**9, limit_pairs=None, threads=2,
+                               memory_limit=None, temp_dir=None, verify=False, n_examples=1, seed=42,
+                               oracle_block=500, sample_pairs=4)
+    assert "IOException" in info["sample"]["refused"] and "sample" in info["checks_failed"]
+    assert (tmp_path / SPECIES / "oracle.npz").is_file()
 
 
 def test_a_refused_sample_is_recorded_and_the_aggregates_stand(tables, tmp_path):
