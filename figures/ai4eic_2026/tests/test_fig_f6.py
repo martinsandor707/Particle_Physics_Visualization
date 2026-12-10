@@ -1,0 +1,136 @@
+"""F6 (slide 15): files, ranges, drawn bins, the isolated shower against F1's, lost splits, the text boxes."""
+import copy
+
+import numpy as np
+import pytest
+
+from ai4eic import aggregates, fig_f6, numbers, singles, stats, style
+
+SPECIES = ("proton", "pion", "electron")
+
+
+@pytest.fixture(scope="module")
+def pion_ctx(synth_aggregates):
+    return fig_f6.prepare(aggregates.load(synth_aggregates, "pion"))
+
+
+@pytest.fixture(scope="module")
+def built(pion_ctx):
+    fig, rec = fig_f6.build(pion_ctx)
+    yield fig, rec
+    import matplotlib.pyplot as plt
+    plt.close(fig)
+
+
+@pytest.mark.parametrize("name", SPECIES)
+def test_files(synth_aggregates, tmp_path, name):
+    sp = aggregates.load(synth_aggregates, name)
+    nb = numbers.Numbers()
+    paths = fig_f6.make(sp, tmp_path, nb)
+    names = {p.name for p in paths}
+    for stem in (f"f6_{name}", f"f6_{name}_fit_terms"):
+        for ext in ("pdf", "svg", "png"):
+            assert f"{stem}.{ext}" in names
+        assert style.LAYOUT_REPORT[stem] == [], stem
+    assert all(p.exists() and p.stat().st_size > 0 for p in paths)
+    keys = {i.key for i in nb.items}
+    assert all(k.startswith("f6.") for k in keys)
+    assert f"f6.{name}.0-100.epic7.excess" in keys and f"f6.{name}.all.hw1.bias_median" in keys
+
+
+def test_text_and_ranges(built):
+    fig, rec = built
+    assert style.check_min_text(fig) == []
+    axes = rec["axes"]
+    tops = [axes[0, c].get_ylim() for c in range(3)]
+    bots = [axes[1, c].get_ylim() for c in range(3)]
+    assert len(set(tops)) == 1 and len(set(bots)) == 1
+    assert tops[0][0] == 0 and bots[0][0] == 0
+    for p in rec["panels"]:
+        for part, lim in (("series", tops[0][1]), ("ratio", bots[0][1])):
+            for s in p[part].values():
+                assert (s["hi"] <= lim + 1e-9).all()
+    assert [p["clipped"] for p in rec["panels"]]
+
+
+def test_drawn_bins_are_drawable(pion_ctx, built):
+    _, rec = built
+    for c, p in enumerate(rec["panels"]):
+        cr = pion_ctx.classes[c]
+        for k, s in p["series"].items():
+            assert len(s["drawn"]) == s["x"].size
+            for b in s["drawn"]:
+                assert cr.sigma[k][b].drawable and cr.sigma[k][b].n_gate >= 20
+        for k, s in p["ratio"].items():
+            for b in s["drawn"]:
+                assert cr.ratio[k][b].drawable and cr.ratio[k][b].n_gate >= 20
+
+
+def test_fits_and_excess_use_no_training_edge(pion_ctx):
+    for cr in pion_ctx.classes:
+        for fit in cr.fits.values():
+            if fit is not None:
+                assert all(cr.positions.edges[b] < 70.0 for b in fit.bins)
+        for r, ex in cr.excess.items():
+            if ex is None:
+                continue
+            for b in ex["bins"]:
+                assert 5.0 <= cr.positions.edges[b] < 70.0
+                assert cr.ratio[r][b].n_gate >= 20
+
+
+def test_isolated_equals_f1_sum(synth_aggregates):
+    sp = aggregates.load(synth_aggregates, "pion")
+    ctx = fig_f6.prepare(sp)
+    f1 = singles.energy_residuals(ctx.ss, ctx.cf)["sum"]
+    kept = np.flatnonzero(ctx.keep)
+    pos = np.searchsorted(kept, ctx.ss.slot)
+    assert np.array_equal(kept[pos], ctx.ss.slot)
+    assert np.allclose(ctx.res[fig_f6.ISO][pos], f1, rtol=0, atol=1e-12)
+    # the same key gives the same value wherever it sits
+    keys = sp.key[kept]
+    for j in range(0, pos.size, max(1, pos.size // 20)):
+        same = np.flatnonzero((keys == keys[pos[j]]).all(axis=1))
+        assert np.allclose(ctx.res[fig_f6.ISO][same], f1[j])
+
+
+def test_lost_splits_stay(synth_aggregates):
+    sp = aggregates.load(synth_aggregates, "pion")
+    base = fig_f6.prepare(sp)
+    sp2 = copy.deepcopy(sp)
+    arr = np.array(sp2.slots["e_split__hw1"], dtype=np.float64)
+    kept = np.flatnonzero(base.keep)
+    hit = kept[:10]
+    arr[hit[:5]] = 0.0
+    arr[hit[5:]] = -1.0
+    sp2.slots["e_split__hw1"] = arr
+    ctx = fig_f6.prepare(sp2)
+    kidx = np.searchsorted(kept, hit)
+    assert (ctx.res["hw1"][kidx] == -1.0).all()
+    allc = ctx.classes[-1]
+    assert allc.n_slots == base.classes[-1].n_slots
+    in_all = allc.mask[kidx]
+    assert allc.lost["hw1"] >= int(in_all.sum())
+    assert allc.lost["hw1"] - base.classes[-1].lost["hw1"] == int((in_all & (base.e_hat["hw1"][kidx] > 0)).sum())
+
+
+def test_text_boxes_cover_no_point(built):
+    fig, rec = built
+    axes = rec["axes"]
+    assert rec["box_hits"] == []
+    for c in range(3):
+        assert fig_f6.box_hits(axes[0, c], rec["boxes"][c], rec["panels"][c]) == []
+
+
+def test_empty_panels_say_so(built):
+    fig, rec = built
+    for c, p in enumerate(rec["panels"]):
+        texts = [t.get_text() for t in rec["axes"][0, c].texts]
+        assert (fig_f6.NO_BIN in texts) == p["empty"]
+
+
+def test_self_ratio_is_one():
+    rng = np.random.default_rng(1)
+    reps = np.abs(rng.normal(1.0, 0.1, 500))
+    est = stats.ratio_estimate(0.9, reps, 0.9, reps, 100, "m", n_clusters=50)
+    assert est.value == 1.0 and est.lo == est.hi == 1.0
