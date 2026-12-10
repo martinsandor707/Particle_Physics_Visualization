@@ -1,0 +1,105 @@
+"""Tests of ai4eic/style.py, colour.py and numbers.py: the deck's colours measured, type sizes, output files."""
+
+from __future__ import annotations
+
+import json
+
+import numpy as np
+import pytest
+
+pytest.importorskip("matplotlib")
+
+from ai4eic import colour, numbers, stats, style  # noqa: E402
+
+
+def test_de2000_matches_the_published_reference_pairs():
+    # Sharma, Wu & Dalal (2005), pairs 1, 7 and 17 of their test data.
+    pairs = [((50.0, 2.6772, -79.7751), (50.0, 0.0, -82.7485), 2.0425),
+             ((50.0, 0.0, 0.0), (50.0, -1.0, 2.0), 2.3669),
+             ((50.0, 2.5, 0.0), (73.0, 25.0, -18.0), 27.1492)]
+    for lab1, lab2, want in pairs:
+        assert colour.de2000(lab1, lab2) == pytest.approx(want, abs=1e-4)
+
+
+def test_every_series_clears_three_to_one_on_the_figure_face():
+    for c in style.figure_colours():
+        assert colour.contrast(c, style.FACE) >= 3.0, c
+        assert colour.contrast(c, "#ffffff") >= 3.0, c
+
+
+def test_the_colours_sharing_a_figure_stay_apart_in_three_visions():
+    """The plan's measurement (2026-12-10): the closest pairs are the sum against ePIC 7 under deuteranopia (14.6) and
+    hw#1 against ePIC 7 under protanopia (18.8); both are also told apart by dash or marker. Ink, the literature
+    curves' colour, is at least 28.7 from every series."""
+    worst, (a, b, vision) = colour.worst_pair(style.figure_colours())
+    assert worst == pytest.approx(14.6, abs=0.1)
+    assert {a, b} == {style.SUM_STYLE.colour, style.READOUT_STYLE["epic7"].colour} and vision == "deuteranopia"
+    ro = [s.colour for s in style.READOUT_STYLE.values()]
+    w2, (a2, b2, v2) = colour.worst_pair(ro)
+    assert w2 == pytest.approx(18.8, abs=0.1) and {a2, b2} == {"#d95f02", "#1b9e77"} and v2 == "protanopia"
+    ink = min(colour.distance(style.INK, c, v) for c in ro + [style.SUM_STYLE.colour] for v in colour.CVD)
+    assert ink >= 28.7
+
+
+def test_markers_and_dashes_tell_the_series_apart_without_colour():
+    markers = [s.marker for s in style.READOUT_STYLE.values()]
+    assert len(set(markers)) == 3 and None not in markers
+    assert style.SUM_STYLE.linestyle == "--" and style.LITERATURE_STYLE.linestyle == ":"
+
+
+def test_no_text_below_eleven_points_and_the_check_catches_one():
+    fig, ax = style.new_figure(style.HALF)
+    ax.plot([5, 80], [1, 2], **style.READOUT_STYLE["60"].line_kw())
+    ax.set_xlabel("p [GeV/c]")
+    ax.set_ylabel("σ/E (%)")
+    ax.set_title("a title")
+    style.legend_below(fig, *ax.get_legend_handles_labels())
+    style.draw_literature(ax, style.LITERATURE["pi"], 5, 80)
+    assert style.check_min_text(fig) == []
+    ax.text(0.5, 0.5, "tiny", fontsize=8)
+    assert style.check_min_text(fig) == ["'tiny' at 8 pt"]
+
+
+def test_save_writes_three_stable_files(tmp_path):
+    def draw():
+        fig, ax = style.new_figure(style.HALF)
+        ax.plot([5, 80], [-1, 2])
+        return fig
+    a = style.save(draw(), tmp_path / "a", "fig")
+    b = style.save(draw(), tmp_path / "b", "fig")
+    assert [p.suffix for p in a] == [".pdf", ".svg", ".png"]
+    for pa, pb in zip(a, b):
+        assert pa.read_bytes() == pb.read_bytes(), pa.name
+    import matplotlib.image as mpimg
+    h, w = mpimg.imread(a[2]).shape[:2]
+    assert (w, h) == (round(6.2 * 300), round(4.6 * 300))
+
+
+def test_helpers():
+    assert style.num(-1.234, 1) == "−1.2" and style.num(None) == "–" and style.num(float("nan")) == "–"
+    assert style.d_label(0, 20) == "D < 20 mm" and style.d_label(500, None) == "D ≥ 500 mm"
+    assert style.d_label(20, 50) == "D 20–50 mm" and style.d_label(0, 100) == "D 0–100 mm"
+    assert style.nice_top(0.37) == 0.4 and style.nice_top(11.0) == 12.0 and style.nice_top(0.0) == 1.0
+    assert style.dodge(0, 3) == -0.6 and style.dodge(1, 3) == 0.0 and style.dodge(2, 4) == pytest.approx(0.3)
+    lit = style.LITERATURE["pi"]
+    assert lit.sigma_over_e(np.array([1.0]))[0] == pytest.approx(np.hypot(0.272, 0.010))
+
+
+def test_terms_table(tmp_path):
+    paths = style.terms_table([["60 layers", "45.1 ± 1.2", "3.1 ± 0.4"], ["hw#1 (13 ch)", "48.0 ± 1.3", "0 (held)"]],
+                              ["series", "a (%·√GeV)", "b (%)"], tmp_path, "f1_terms", title="a/√E ⊕ b")
+    assert all(p.is_file() and p.stat().st_size > 0 for p in paths)
+
+
+def test_numbers_files(tmp_path):
+    nb = numbers.Numbers()
+    est = stats.Estimate(-0.0123, -0.02, -0.004, 0.004, 812, "cluster bootstrap over pairs, B = 1,000, seed 42")
+    nb.add("15", "plus_x.pion.hw1", "+x% vs single π (hw#1)", est, unit="%", scale=100.0, n_pairs=406,
+           definition="median over the 5–70 GeV/c bins of (ratio − 1)")
+    nb.unavailable("11", "was_21", "was 21.4%", "the old 3-D network (issue #3); v3 holds no such output")
+    pj, pm = nb.write(tmp_path)
+    d = json.loads(pj.read_text())
+    assert d["numbers"][0]["value"] == pytest.approx(-1.23) and d["numbers"][0]["lo"] == pytest.approx(-2.0)
+    assert d["numbers"][1]["available"] is False
+    md = pm.read_text()
+    assert "−1.23%" in md and "(406 pairs)" in md and "not available" in md and "## Slide 15" in md

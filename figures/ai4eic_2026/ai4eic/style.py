@@ -1,0 +1,301 @@
+"""The deck's figure style and the readouts' identity (plan §4).
+
+**Style.** Tamás's ``v3_figures.py``: DejaVu Sans; ink ``#0b0b0b``, secondary ink ``#52514e``, grid ``#ecebe6`` on y
+only, face ``#fcfcfb``, spines ``#c3c2b7``; titles at the left; constrained layout; the legend outside at the bottom,
+with no frame. Type is scaled up from his report sizes for projection: ticks 11 pt, labels and legend 12 pt, titles
+13 pt (:data:`MIN_PT` is the smallest any text may be).
+
+**Identity.** Every figure draws a readout in one colour and marker:
+
+=========  =====================  =========  ============================================
+readout    colour                 marker     why
+=========  =====================  =========  ============================================
+60 layers  ``#2a78d6`` blue       circle     Tamás's (4.4:1 on white)
+hw#1       ``#d95f02`` orange     square     ColorBrewer Dark2 (3.8:1)
+ePIC 7     ``#1b9e77`` green      diamond    Dark2 (3.4:1)
+energy sum ``#666666`` grey       dashed     Dark2's grey (5.7:1)
+=========  =====================  =========  ============================================
+
+Tamás's grey ``#a3a29b`` (2.5:1) and green ``#1baf7a`` (2.8:1) are below CLAUDE.md's 3:1 and are replaced. The
+literature curves are ink, dotted, with no markers, and labelled at their right end (:func:`draw_literature`): the
+dashboard's print colours for them sit 8.8 (π± brown against hw#1, protanopia) and 12.2 (e± purple against 60 layers,
+deuteranopia) CIEDE2000 from a neighbour, ink at least 28.7 from every series. ``tests/test_style.py`` measures the
+pairs again under normal vision, deuteranopia and protanopia (``ai4eic/colour.py``).
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Iterable, Sequence
+
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt  # noqa: E402
+import matplotlib.text  # noqa: E402,F401
+from matplotlib.lines import Line2D  # noqa: E402
+from matplotlib.patches import Patch  # noqa: E402
+
+INK, INK2, GRID, FACE, SPINE = "#0b0b0b", "#52514e", "#ecebe6", "#fcfcfb", "#c3c2b7"
+#: The light wash of the training-range edge and other reserved zones.
+WASH = "#ecebe6"
+
+TICK_PT, LABEL_PT, LEGEND_PT, TITLE_PT = 11, 12, 12, 13
+#: No text below this (CLAUDE.md legibility; ``check_min_text`` enforces it).
+MIN_PT = 11
+
+#: Figure sizes (inches) for a 16:9 slide.
+FULL = (12.5, 4.6)
+HALF = (6.2, 4.6)
+F6_SIZE = (12.5, 6.2)
+F7_SIZE = (12.5, 4.2)
+F7_GRID_SIZE = (12.5, 8.0)
+DPI = 300
+FORMATS = ("pdf", "svg", "png")
+
+#: Markers of different series are dodged by this much along p (GeV/c); fits use the exact positions.
+DODGE_GEV = 0.6
+
+TRAINING_EDGE_LABEL = "training-range edge (not fitted)"
+MINUS = "−"
+
+
+@dataclass(frozen=True)
+class SeriesStyle:
+    key: str
+    label: str
+    colour: str
+    marker: str | None
+    linestyle: str
+
+    def line_kw(self, **extra) -> dict:
+        kw = {"color": self.colour, "linestyle": self.linestyle, "label": self.label}
+        if self.marker:
+            kw.update(marker=self.marker, markersize=6.5 if self.marker != "D" else 5.8,
+                      markeredgecolor=self.colour, markerfacecolor=self.colour)
+        kw.update(extra)
+        return kw
+
+
+READOUT_STYLE: dict[str, SeriesStyle] = {
+    "60": SeriesStyle("60", "60 layers", "#2a78d6", "o", "-"),
+    "hw1": SeriesStyle("hw1", "hw#1 (13 ch)", "#d95f02", "s", "-"),
+    "epic7": SeriesStyle("epic7", "ePIC 7 ch", "#1b9e77", "D", "-"),
+}
+SUM_STYLE = SeriesStyle("sum", "energy sum", "#666666", None, "--")
+
+
+@dataclass(frozen=True)
+class Literature:
+    key: str
+    label: str
+    a: float        # stochastic term, fraction × √GeV
+    b: float        # constant term, fraction
+    equation: str   # as the deck's ECCE figure's legend prints it
+
+    def sigma_over_e(self, e_gev):
+        import numpy as np
+        e = np.asarray(e_gev, dtype=float)
+        return np.sqrt(self.a ** 2 / e + self.b ** 2)
+
+
+#: Transcribed from the deck's ECCE figure (Dual-Readout Inlay, 2.55 < η < 3.98); no uncertainty reported.
+LITERATURE: dict[str, Literature] = {
+    "pi": Literature("pi", "π±", 0.272, 0.010, "σ/E = 27.2/√E ⊕ 1.0"),
+    "e": Literature("e", "e±", 0.140, 0.004, "σ/E = 14.0/√E ⊕ 0.4"),
+}
+SPECIES_LITERATURE = {"proton": "pi", "pion": "pi", "electron": "e"}
+LITERATURE_STYLE = SeriesStyle("literature", "literature", INK, None, ":")
+SPECIES_LABEL = {"proton": "proton", "pion": "pion", "electron": "electron"}
+
+
+def figure_colours(*, with_sum: bool = True, with_literature: bool = True) -> list[str]:
+    cs = [s.colour for s in READOUT_STYLE.values()]
+    if with_sum:
+        cs.append(SUM_STYLE.colour)
+    if with_literature:
+        cs.append(LITERATURE_STYLE.colour)
+    return cs
+
+
+# ------------------------------------------------------------------------------------------------- rcParams --
+
+def rc() -> dict:
+    return {
+        "font.family": "DejaVu Sans",
+        "font.size": LABEL_PT,
+        "axes.titlesize": TITLE_PT,
+        "axes.titlelocation": "left",
+        "axes.titlecolor": INK,
+        "axes.labelsize": LABEL_PT,
+        "axes.labelcolor": INK2,
+        "axes.edgecolor": SPINE,
+        "axes.facecolor": FACE,
+        "axes.grid": True,
+        "axes.grid.axis": "y",
+        "axes.axisbelow": True,
+        "axes.unicode_minus": True,
+        "grid.color": GRID,
+        "grid.linewidth": 0.6,
+        "xtick.labelsize": TICK_PT,
+        "ytick.labelsize": TICK_PT,
+        "xtick.color": INK2,
+        "ytick.color": INK2,
+        "legend.fontsize": LEGEND_PT,
+        "legend.frameon": False,
+        "figure.titlesize": TITLE_PT,
+        "figure.facecolor": FACE,
+        "savefig.facecolor": FACE,
+        "text.color": INK,
+        "lines.linewidth": 1.7,
+        "lines.markersize": 6.0,
+        "errorbar.capsize": 3.0,
+        "pdf.fonttype": 42,
+        "svg.hashsalt": "ai4eic-2026",
+        "path.simplify": False,
+    }
+
+
+def apply() -> None:
+    matplotlib.rcParams.update(rc())
+
+
+def new_figure(size=FULL, nrows: int = 1, ncols: int = 1, **kw):
+    """A constrained-layout figure in the deck's style; ``axes`` as plt.subplots returns them."""
+    apply()
+    fig, axes = plt.subplots(nrows, ncols, figsize=size, layout="constrained", **kw)
+    return fig, axes
+
+
+def suptitle(fig, text: str) -> None:
+    fig.suptitle(text, x=0.01, ha="left", fontsize=TITLE_PT, color=INK)
+
+
+def legend_below(fig, handles: Sequence, labels: Sequence[str], ncol: int | None = None) -> None:
+    fig.legend(handles, labels, loc="outside lower center", ncol=ncol or len(labels), frameon=False,
+               fontsize=LEGEND_PT)
+
+
+def training_edge(ax, lo: float = 70.0, hi: float = 80.0) -> None:
+    """Shade the training range's edge (never fitted, never summarised)."""
+    ax.axvspan(lo, hi, color=WASH, alpha=0.9, lw=0, zorder=0)
+
+
+def training_edge_handle() -> Patch:
+    return Patch(facecolor=WASH, edgecolor="none", label=TRAINING_EDGE_LABEL)
+
+
+def literature_handle(lit: Literature) -> Line2D:
+    return Line2D([], [], color=INK, linestyle=":", linewidth=1.6, label=f"{lit.label} {lit.equation}")
+
+
+def draw_literature(ax, lit: Literature, e_lo: float, e_hi: float, *, percent: bool = True, label_end: bool = True,
+                    n: int = 200) -> None:
+    """The curve, ink and dotted, over [e_lo, e_hi], labelled at its right end with species and equation."""
+    import numpy as np
+    e = np.linspace(e_lo, e_hi, n)
+    y = lit.sigma_over_e(e) * (100.0 if percent else 1.0)
+    ax.plot(e, y, color=INK, linestyle=":", linewidth=1.6, zorder=2)
+    if label_end:
+        ax.annotate(f"{lit.label}  {lit.equation}", (e[-1], y[-1]), xytext=(-4, 6), textcoords="offset points",
+                    ha="right", va="bottom", fontsize=TICK_PT, color=INK)
+
+
+def dodge(i: int, n: int) -> float:
+    """The p offset of series i of n, centred on 0."""
+    return (i - (n - 1) / 2.0) * DODGE_GEV
+
+
+def num(v: float | None, nd: int = 2, unit: str = "") -> str:
+    """A number for text, with U+2212 for its sign; an en dash for a missing one."""
+    if v is None or (isinstance(v, float) and not math.isfinite(v)):
+        return "–"
+    s = f"{v:.{nd}f}".replace("-", MINUS)
+    return f"{s}{unit}"
+
+
+def d_label(lo: float, hi: float | None) -> str:
+    """A separation class: "D 0–20 mm", "D ≥ 500 mm", "D < 100 mm"."""
+    if hi is None or not math.isfinite(hi):
+        return f"D ≥ {lo:g} mm"
+    if lo <= 0:
+        return f"D < {hi:g} mm" if hi < 100 else f"D 0–{hi:g} mm"
+    return f"D {lo:g}–{hi:g} mm"
+
+
+TOP_MANTISSAS: tuple[float, ...] = (1.0, 1.2, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0)
+
+
+def nice_top(peak: float) -> float:
+    """calosrv's ``performance_bins.nice_top``: the smallest m × 10^k (m in TOP_MANTISSAS) at or above ``peak``."""
+    if not (peak > 0 and math.isfinite(peak)):
+        return 1.0
+    exponent = math.floor(math.log10(peak))
+    for k in (exponent, exponent + 1):
+        for m in TOP_MANTISSAS:
+            top = round(m * 10.0 ** k, max(0, 1 - k))
+            if top >= peak * (1 - 1e-12):
+                return top
+    return peak
+
+
+def mark_clipped(ax, x: Iterable[float], top: float, colour: str) -> int:
+    """A caret at the top edge for each point beyond the range (its true value goes to numbers.json)."""
+    xs = list(x)
+    if xs:
+        ax.plot(xs, [top] * len(xs), linestyle="none", marker="^", markersize=7, color=colour, clip_on=False,
+                zorder=5)
+    return len(xs)
+
+
+# --------------------------------------------------------------------------------------------------- output --
+
+def save(fig, out_dir: Path | str, stem: str) -> list[Path]:
+    """Write ``stem`` as PDF, SVG and a 300-dpi PNG; the files carry no date, so a rerun is byte-stable."""
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    paths = []
+    for fmt in FORMATS:
+        p = out / f"{stem}.{fmt}"
+        meta = {"pdf": {"CreationDate": None, "ModDate": None}, "svg": {"Date": None}, "png": {}}[fmt]
+        fig.savefig(p, dpi=DPI, metadata=meta or None)
+        paths.append(p)
+    plt.close(fig)
+    return paths
+
+
+def check_min_text(fig, min_pt: float = MIN_PT) -> list[str]:
+    """Every visible, non-empty text of the figure below ``min_pt`` (draws the figure first, so ticks exist)."""
+    fig.canvas.draw()
+    small = []
+    for t in fig.findobj(matplotlib.text.Text):
+        if not t.get_visible() or not t.get_text().strip():
+            continue
+        if t.get_fontsize() < min_pt - 1e-9:
+            small.append(f"{t.get_text()!r} at {t.get_fontsize():g} pt")
+    return small
+
+
+def terms_table(rows: Sequence[Sequence[str]], columns: Sequence[str], out_dir: Path | str, stem: str,
+                title: str | None = None) -> list[Path]:
+    """A companion table image of fitted terms, at the figures' type sizes, for a slide to place beside its plot."""
+    apply()
+    n = len(rows)
+    width = max(4.5, 1.55 * len(columns))
+    fig = plt.figure(figsize=(width, 0.42 * (n + 1) + (0.5 if title else 0.15)), layout="constrained")
+    ax = fig.add_subplot()
+    ax.axis("off")
+    tab = ax.table(cellText=[list(r) for r in rows], colLabels=list(columns), loc="upper left", cellLoc="left",
+                   colLoc="left", edges="horizontal")
+    tab.auto_set_font_size(False)
+    tab.set_fontsize(TICK_PT)
+    tab.scale(1.0, 1.45)
+    for (r, _c), cell in tab.get_celld().items():
+        cell.set_edgecolor(SPINE)
+        cell.get_text().set_color(INK if r else INK2)
+        cell.set_facecolor(FACE)
+    if title:
+        ax.set_title(title, fontsize=LABEL_PT, color=INK, loc="left")
+    return save(fig, out_dir, stem)
