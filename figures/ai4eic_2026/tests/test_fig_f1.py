@@ -78,3 +78,49 @@ def test_numbers(synth_aggregates):
             s = byk[f"sigma68.pion.sum.{lo:g}-{hi:g}"].value
             n = byk[f"sigma68.pion.{k}.{lo:g}-{hi:g}"].value
             assert g.value == pytest.approx(s / n, rel=1e-9)
+
+
+def test_fits_are_drawn_over_their_fitted_bins_only(pion):
+    fig, rec = fig_f1.build_main(pion)
+    seen = 0
+    for k, f in rec["fits"].items():
+        fit = pion.fits[k]
+        if not len(f["x"]):
+            assert fit is None or not fit.converged
+            continue
+        e = pion.ss.positions.e[sorted(fit.bins)]
+        assert f["x"][0] == pytest.approx(e.min()) and f["x"][-1] == pytest.approx(e.max())
+        assert f["x"][0] > fig_f1.FIT_E_LO              # the first bin's position, never the 5 GeV/c edge
+        seen += 1
+    assert seen
+
+
+def test_a_curve_above_the_top_gets_a_caret_and_its_peak():
+    import matplotlib.pyplot as plt
+    x = np.linspace(5, 80, 200)
+    y = 30.0 / np.sqrt(x)                                # 13.4 at 5, 6.0 at 25
+    assert style.curve_clipped(x, y, 20.0) is None
+    info = style.curve_clipped(x, y, 6.0)
+    assert info["peak"] == pytest.approx(y[0]) and info["x_peak"] == 5.0
+    assert info["edge_x"] == [pytest.approx(25.0, abs=0.2)]      # where 30/√x meets 6
+    assert info["x_over"][0] == 5.0 and info["x_over"][1] < 25.0
+    every = style.curve_clipped(x, y + 100.0, 6.0)
+    assert every["edge_x"] == [5.0]                      # wholly above: the caret at its peak
+    fig, ax = plt.subplots()
+    ax.set_ylim(0, 6.0)
+    n_lines = len(ax.lines)
+    got = fig_f1.mark_curves(ax, {"fit:sum": {"x": x, "y": y, "colour": "#666666"},
+                                  "fit:60": {"x": x, "y": y / 10, "colour": "#2a78d6"}}, 6.0)
+    assert set(got) == {"fit:sum"} and len(ax.lines) == n_lines + 1
+    plt.close(fig)
+
+
+def test_clipped_curves_are_counted(synth_aggregates, tmp_path):
+    sp = aggregates.load(synth_aggregates, "proton")
+    nb = numbers.Numbers()
+    fig_f1.make(sp, tmp_path, nb)
+    item = {i.key: i for i in nb.items}["clipped_curves.proton"]
+    assert item.value == len(item.extra["curves"])
+    for name, c in item.extra["curves"].items():
+        assert name == "literature" or name.startswith("fit:")
+        assert c["peak"] > 0 and c["p_above_top"][0] <= c["p_above_top"][1]

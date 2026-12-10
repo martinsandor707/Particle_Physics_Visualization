@@ -167,6 +167,8 @@ uv run figures/ai4eic_2026/plot.py --agg aggregates/ --out out/ \
   - Where Ê ≤ 0 it is undefined, and it is counted as missing.
   - **The sample.** It is measured on pairs with D < 100 mm, where the split matters. A fixed band keeps the
     separation mix from drifting with p.
+  - A slot with no visible deposit has no true centroid. It is left out of every series and counted apart
+    (`f7.empty_slots`), never as a lost split.
 - **Angle (F7).** σ68(θ̂ − θ) in mrad.
 - **Separation D** is `centroid_AB_distance`: the 3-D distance between the two showers' absolute-frame centroids.
 - **The overlap oracle (F4, F5).** It works on truth only, over the towers where both showers deposit.
@@ -180,8 +182,10 @@ uv run figures/ai4eic_2026/plot.py --agg aggregates/ --out out/ \
     layers b−1 and b.
 - **MAE_w60** is the energy-weighted error of the A share at 60-layer granularity, s against t per hit row. Two
   forms are computed from the per-pair sums:
-  - the mean over pairs of ΣE|s − t|/ΣE, with a Student-t interval over pairs;
+  - the mean over pairs of ΣE|s − t|/ΣE;
   - the ratio of the sums over all pairs.
+  - Both take the two-way bootstrap over pairs and showers ("Pairs share showers", below), from one set of
+    resamples: the ratio form is the ratio of each resample's sums.
   - **Which form a slide quotes.** Both are reported, and `numbers.md` gives each one's difference from Tamás's
     table. A slide quotes the form that matches the table to 10⁻⁴. If neither does, neither is quoted until Martin
     decides.
@@ -200,16 +204,80 @@ Every plotted aggregate carries a 95% interval. Which kind depends on what was r
 | Sample | Interval | Used by |
 |---|---|---|
 | de-duplicated single showers | exact bootstrap of the quantiles, 2,000 replicates, seed 42 | F1, F7 energy and angle |
-| anything mixing the two showers of a pair (split errors, centroids, F6's ratios) | pair-cluster bootstrap, 1,000 resamples over pairs, paired across series and bins | F3, F6, F7 position |
-| oracle quantities (η, seam importance) | jackknife over 32 pair groups (a hash of the event number), Student-t with ν = 31 | F4, F5 |
+| anything measured on pairs (split errors, centroids, F6's ratios, slide 11's numbers, MAE_w60) | two-way bootstrap: 1,000 resamples of the pairs and 1,000 of the showers, paired across series and bins | F3, F6, F7 position |
+| oracle quantities (η, seam importance, mixing shares) | dyadic-robust jackknife over 32 pair groups and 32 shower groups, Student-t with ν = 31 | F4, F5 |
 
-- **Why the pair-cluster bootstrap.** Ê_A − E_A = −(Ê_B − E_B), so the two showers of a pair are not independent.
+- **Why pairs are resampled whole.** Ê_A − E_A = −(Ê_B − E_B), so the two showers of a pair are not independent.
   Where pairs are resampled, N_pairs is recorded beside N_showers.
 - **Gates.**
   - A value is reported from N = 2.
-  - An interval, a drawn mark and a fit need N ≥ 20 per bin. A weaker bin is not drawn and is counted.
+  - An interval, a drawn mark and a fit need N ≥ 20 per bin, counted in pairs where pairs are resampled. A weaker
+    bin is not drawn and is counted.
+  - η, the mixing shares and the seam importance rest on the pairs that share a tower, since a pair with none adds
+    0 to every W. They are gated on those pairs (`pairs_with_shared_tower`), never on all pairs. A per-pair mean
+    (O60 per pair, the energy fraction) is gated on all pairs.
+  - An interval is withheld when more than 2.5% of its bootstrap replicates are undefined (a resample that leaves
+    a bin empty), and a jackknife gives none when any leave-one-out value is undefined. The defined replicates
+    alone would condition the interval, and a dropped group would leave the others' identical values, a zero width.
+    `numbers.md` gives the reason beside the value, and a figure that leaves such a point out says so at its
+    place.
 - **Ranges.** Axis ranges are set by points with N ≥ 20 only; a point beyond is marked at the edge and counted.
   Bars and densities start at zero, and every ratio panel has a y = 1 rule.
+
+#### Pairs share showers
+
+The v3 test pairs are built from a pool of test showers, about two pairs per shower on average and many more for
+the showers that make the high-overlap pairs. Two pairs that share a shower are not independent: they share its
+deposit, its network outputs and its isolated-shower estimate. A bootstrap that resamples pairs misses that
+covariance, and its intervals come out too narrow.
+
+- **Not connected components.** Grouping every pair with every other pair it shares a shower with would merge
+  nearly all pairs into one component at this reuse, which leaves nothing to resample.
+- **The two-way bootstrap** (`stats.cluster_quantiles` and `cluster_means` with `showers`, `stats.summarise`).
+  - Each statistic gets two sets of replicates: B resamples of the pairs, and B pigeonhole resamples of the
+    showers, in which every shower is drawn with replacement and every pair is weighted by the product of its two
+    showers' draws (Owen 2007).
+  - The variance is the dyadic-robust V = max(V_pig − 2·V_pair, V_pair) (Fafchamps & Gubert 2007; Aronow, Samii &
+    Assenova 2015). The pigeonhole variance counts each pair's own variance twice more than the pair bootstrap,
+    so subtracting 2·V_pair leaves the pairs' variance plus their covariance through shared showers.
+  - The interval is the pair bootstrap's percentile interval widened about the value by f = √(V/V_pair), so it
+    keeps its shape. The SE is √V. f is recorded with every such number (`dyadic_inflation`).
+  - Where the pair replicates are all equal and the shower ones are not, no factor can widen a zero-width
+    interval, and none is given; the number says why.
+  - A pair holding one shower twice (both slots under one key) depends on that shower alone, so it takes its
+    draw once (`stats.pigeonhole_weights`): squared, its weight would average about 2 where every other pair's
+    averages about 1. `numbers.md` counts such pairs.
+  - Seeds: the pair set takes the call's seed, the shower set that seed with 99 appended.
+- **The oracle's jackknife** (F4, F5). `extract.py` keeps W per pair group (a hash of the event number) and per
+  shower group (a hash of the shower's (p, θ, φ)): a pair joins the shower groups of both its showers, once when
+  both fall in one group. Deleting a shower group removes every pair that touches it. The variance is
+  max(V_shower − V_pair, V_pair): deleting a shower group removes each pair's own variance once more than deleting
+  a pair group does. Aggregates written before the shower groups existed fall back to the pair groups alone, and
+  the legends and `numbers.md` say "pairs only".
+- **Calibration.** On simulated pairs y = b_A + b_B + e with unit shower and pair variances, 300 pairs, 400
+  simulations, against the exact variance (Σk² + P)/P² of the pair mean (k: the pairs holding each shower). The
+  jackknife columns use 32 pair groups and 32 shower groups drawn at random, as the oracle's hashes do:
+
+  | Shower reuse | Σk²/Σk | Pair bootstrap | Two-way bootstrap | Pair-group jackknife | Dyadic jackknife |
+  |---|---|---|---|---|---|
+  | none (600 showers) | 1.0 | 1.00 | 1.13 | 1.01 | 1.30 |
+  | light (300 showers, ~2 pairs each) | 2.95 | 0.43 | 0.95 | 0.43 | 1.04 |
+  | heavy (60 showers, ~10 pairs each) | 10.96 | 0.13 | 0.92 | 0.13 | 0.99 |
+
+  Resampling pairs alone would understate the variance 2.3× at v3's level of reuse, and 8× where a few showers
+  make many pairs. Both dyadic estimators are within 8% wherever showers are shared. Where nothing is shared they
+  are conservative, the jackknife more so (its 32 groups give noisier variances, and the max() keeps the larger):
+  its interval is then about 14% wider than it needs to be. `tests/test_stats.py` holds the heavy case of both.
+- **How much the real pairs share.** `numbers.md` opens with each species' distinct showers, the mean and largest
+  number of pairs per shower and Σk²/Σk. F3's payloads carry the same per separation class (`shower_reuse`).
+- **What it does not cover.** Two distinct showers under one (p, θ, φ) key count as one, which can only add
+  dependence, never remove it. The de-duplicated single-shower figures (F1, F7's energy and angle) are unaffected:
+  each shower appears once there.
+- **References.**
+  - A. B. Owen, "The pigeonhole bootstrap", *Ann. Appl. Stat.* 1 (2007) 386–411.
+  - M. Fafchamps and F. Gubert, "The formation of risk sharing networks", *J. Dev. Econ.* 83 (2007) 326–350.
+  - P. M. Aronow, C. Samii and V. A. Assenova, "Cluster-robust variance estimation for dyadic data", *Polit.
+    Anal.* 23 (2015) 564–577.
 
 ### Fits
 
@@ -222,8 +290,12 @@ fits.
   bins. A bin's own error never weights it.
 - **What is reported.** a and b ± SE (scaled by S). A held term is exactly 0 and reads "b = 0 (held)".
 - **How a fit is drawn.**
+  - Over the bins it was fitted to, from the first one's position to the last one's: never extrapolated.
   - A misfit (S > 5) is drawn faded and said.
   - A fit that did not converge is not drawn, and the figure says so.
+  - A curve never sets the range. A fit or literature curve that rises above the top, which the points' whiskers
+    set, is cut there and marked with a caret where it meets the edge, and counted with its true peak
+    (`clipped_curves.<species>` for F1, `f6.<species>.<class>.clipped_curves` for F6).
 - **The terms are never drawn in the plot.** At slide sizes they would cover the curves. They go to `numbers.md`
   and to the companion table image `<figure>_fit_terms.{svg,png}`, which a slide can place beside the plot.
 
@@ -282,9 +354,9 @@ slide shows the dashboard.
 These are recorded on purpose:
 
 - **F3 changes the card's intervals and its range.**
-  - The card's i.i.d. intervals are replaced by the pair-cluster bootstrap, since pooling A and B puts both
-    showers of a pair in one series. A bin with N_pairs < 20 gets no interval and is drawn faded, as the card draws
-    any point without one.
+  - The card's i.i.d. intervals are replaced by the two-way bootstrap over pairs and showers, since pooling A and
+    B puts both showers of a pair in one series and the pairs share showers. A bin with N_pairs < 20 gets no
+    interval and is drawn faded, as the card draws any point without one.
   - The three classes share one y range, set by the points with N_pairs ≥ 20 across them. A weaker point beyond it
     is clipped by the card's own caret and counted.
   - The card's MAE and bias are left out of the payload, because their intervals would be the i.i.d. ones.
@@ -298,7 +370,13 @@ These are recorded on purpose:
   measured (half-width at most the value), else by the point alone. A wider interval is clipped at the axis, marked
   and counted, so one ill-measured layer never sets the scale.
 - **F6 makes room for its boxes.** Each top panel's "+x% vs single" box sits in its upper right corner. The shared
-  top is raised until no marker or whisker sits under any box, so the range is somewhat taller than its points need.
+  top is raised until no marker, whisker or fit sits under any box, so the range is somewhat taller than its points
+  need. After 12 raises it gives up: the covered marks are logged, kept in the layout report and counted
+  (`f6.<species>.box_overlap`).
+- **F6 counts the bins it leaves out.** A bin with values but without 20 pairs and an interval is not drawn; each
+  series' such bins, with N, N_pairs and the reason, are in `f6.<species>.<class>.<series>.not_drawn`. The box's
+  median excess is taken over the drawn bins only, the same bins as the plot and the fit; a bootstrap replicate in
+  which any of them is undefined is undefined, and counts against the 2.5% rule.
 - **F7 prints no N per bin** on the plot: there is no room. Each bin's N, and N_pairs for position, is in
   `numbers.json`.
 - **Fit terms** are in a companion table rather than on the plot (above).
@@ -358,9 +436,12 @@ uv run --no-project --with numpy,duckdb==1.5.5,pyarrow,matplotlib,pytest \
 - **What they cover:**
   - every statistic against numpy or brute force;
   - the streaming pass against batch size and readout misalignment;
-  - the oracle and its jackknife groups against per-pair brute force;
+  - the oracle and its jackknife groups, pair and shower, against per-pair brute force;
   - the partitions' DP against brute force, and the landscape total of C(59, 12);
-  - the cluster bootstrap's pairing;
+  - the cluster bootstrap's pairing, the two-way bootstrap's halves, its weights (a pair holding one shower twice
+    included) and its calibration where pairs share showers, and the dyadic jackknife and its calibration;
+  - every withheld interval (undefined replicates, a tied pair half, an undefined leave-one-out) says why, in
+    the figure and in `numbers.md`;
   - the calibration's folds;
   - the constrained fit against a grid;
   - every figure's type size and colours.

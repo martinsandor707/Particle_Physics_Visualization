@@ -9,8 +9,10 @@
 - (c) **the DP-optimal 13-channel layout of the class** as a strip of alternating shades, with its η ± the 95%
   half-width, above the mean energy fraction per layer (layer_frac_sum / M).
 
-Every curve carries its 95% delete-one-group jackknife band (32 groups of pairs), named in the legend. A class below
-20 pairs, or one where nothing mixes (O1 − O60 ≤ 0), is not drawn: its panels say why, and it is counted.
+Every curve carries its 95% delete-one-group jackknife band (32 groups of pairs and 32 of showers, the dyadic-robust
+variance: pairs that share a shower covary), named in the legend. A class with fewer than 20 pairs that mix (at least
+one shared tower: the only pairs (a), (b) and the layout rest on), or one where nothing mixes (O1 − O60 ≤ 0), is not
+drawn: its panels say why, and it is counted. The energy fraction (c), a mean over every pair, is gated on all pairs.
 
 **The by-product** (:func:`build_layouts`, stem ``f5_<species>_layouts``): slide 14's layout chart on all v3 pairs:
 the named partitions of slide 13 as rows of alternating shades with their η, above the energy fraction per layer and
@@ -76,9 +78,10 @@ def _front_share(n_front: int):
 
 
 def analyse_class(sel: ov.Selection) -> dict:
-    row = {"label": sel.label, "n": sel.M, "drawable": sel.drawable, "defined": sel.defined()}
+    row = {"label": sel.label, "n": sel.M, "n_mixing": sel.n_mixing, "drawable": sel.drawable,
+           "defined": sel.defined()}
     if not (row["drawable"] and row["defined"]):
-        row["reason"] = (f"N = {sel.M:,} pairs < 20" if not row["drawable"]
+        row["reason"] = (f"{sel.n_mixing:,} of {sel.M:,} pairs\nmix (< 20)" if not row["drawable"]
                          else "nothing mixes\n(O1 − O60 ≤ 0)")
     if not row["defined"]:
         return row
@@ -89,7 +92,7 @@ def analyse_class(sel: ov.Selection) -> dict:
     row["mixing"] = sel.jackknife_vec(lambda W, M, lf: partitions.layer_mixing(W))
     row["seam_x"] = partitions.seam_importance(sel.W)[0]
     row["seam"] = sel.jackknife_vec(lambda W, M, lf: partitions.seam_importance(W)[1])
-    row["energy"] = sel.jackknife_vec(_energy_fraction)
+    row["energy"] = sel.jackknife_vec(_energy_fraction, n=sel.M)
     row["front10"] = sel.jackknife(_front_share(min(10, L)))
     share = row["mixing"]["value"]
     order = np.argsort(-share, kind="stable")
@@ -101,11 +104,12 @@ def analyse_class(sel: ov.Selection) -> dict:
 
 def analyse(sp: aggregates.Species) -> dict:
     allp = ov.select_all(sp.oracle)
-    rec = {"species": sp.name, "n_pairs": allp.M, "G": allp.G, "n_layers": allp.n_layers,
+    rec = {"species": sp.name, "n_pairs": allp.M, "G": allp.G, "shower_groups": allp.has_shower_groups,
+           "n_layers": allp.n_layers,
            "pairs_without_d": allp.notes.get("pairs_without_d", 0), "classes": {}}
     for lo, hi in ov.F5_CLASSES:
         rec["classes"][ov.class_key(lo, hi)] = analyse_class(ov.select(sp.oracle, lo, hi))
-    rec["not_drawn"] = [(k, r["n"], r["reason"]) for k, r in rec["classes"].items() if "reason" in r]
+    rec["not_drawn"] = [(k, r["n"], r["n_mixing"], r["reason"]) for k, r in rec["classes"].items() if "reason" in r]
     return rec
 
 
@@ -211,7 +215,9 @@ def build_f5(sp: aggregates.Species, rec: dict | None = None):
                Patch(facecolor=style.INK2, alpha=BAND_ALPHA, edgecolor="none"),
                Patch(facecolor=LAYOUT_SHADES[1], edgecolor=LAYOUT_SHADES[0])]
     names = ["(a) where they mix: W(l, l + 1)/O60", "(b) η lost by summing layers b − 1 and b",
-             "(c) mean energy fraction per layer", f"shaded: 95% jackknife ({rec['G']} groups of pairs)",
+             "(c) mean energy fraction per layer",
+             "shaded: 95% jackknife over pairs and showers" if rec.get("shower_groups", True)
+             else "shaded: 95% jackknife over pairs only",
              "(c) strip: DP-optimal 13 channels, η ± 95%"]
     n_clip = sum(v["n"] for v in rec["clipped"].values())
     if n_clip:
@@ -239,8 +245,8 @@ def build_layouts(sp: aggregates.Species):
     if "hw1" in keys and "B" in keys and named["hw1"] == named["B"]:
         keys.remove("hw1")
     etas = {k: sel.jackknife(ov.eta_of(named[k])) for k in keys}
-    energy = sel.jackknife_vec(_energy_fraction)
-    o60l = sel.jackknife_vec(_o60_per_layer)
+    energy = sel.jackknife_vec(_energy_fraction, n=sel.M)
+    o60l = sel.jackknife_vec(_o60_per_layer, n=sel.M)
     L = sel.n_layers
     n = len(keys)
     fig, (lay, en, mx) = style.new_figure(style.F6_SIZE, nrows=3, ncols=1, sharex=True,
@@ -285,7 +291,8 @@ def build_layouts(sp: aggregates.Species):
                Patch(facecolor=EPIC_SHADES[1], edgecolor=EPIC_SHADES[0]),
                Line2D([], [], color=style.INK, marker="|", markersize=9, linestyle="none")]
     labs = ["13-channel layout", "ePIC 7 / 8 ch: outside the 13-channel space",
-            f"η ± and whiskers: 95% delete-one-group jackknife ({sel.G} groups of pairs)"]
+            "η ± and whiskers: 95% jackknife over pairs and showers" if sel.has_shower_groups
+            else "η ± and whiskers: 95% jackknife over pairs only"]
     style.legend_below(fig, handles, labs, ncol=2)
     rec.update(keys=keys, widths={k: named[k] for k in keys}, eta=etas)
     return fig, rec
@@ -302,11 +309,12 @@ def add_numbers(nb: numbers.Numbers, sp: aggregates.Species, rec: dict) -> None:
             continue
         w = row["widths"]
         nb.add(SLIDE, f"{s}.f5.optimum.{k}", f"{s}: η of the DP-optimal 13-channel layout, {row['label']}",
-               row["eta"], n_pairs=row["n"],
+               row["eta"], n_pairs=row["n"], n_mixing_pairs=row["n_mixing"],
                definition=f"DP optimum chosen on the class's own W, held fixed in the jackknife: widths "
                           f"{ov.widths_text(w)}.", widths=list(w), drawn=row["drawable"])
         nb.add(SLIDE, f"{s}.f5.o60_front10.{k}", f"{s}: share of O60 in layers 0–9, {row['label']}", row["front10"],
-               n_pairs=row["n"], definition="Σ_{l<10} W(l, l + 1) / O60: the mixing 60 single layers keep in front.",
+               n_pairs=row["n"], n_mixing_pairs=row["n_mixing"],
+               definition="Σ_{l<10} W(l, l + 1) / O60: the mixing 60 single layers keep in front.",
                front_layers_for_half=row["front_layers_50"], front_layers_for_80pct=row["front_layers_80"],
                top_layers=[{"layer": i, "share_of_o60": v} for i, v in row["top_layers"]])
 

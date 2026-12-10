@@ -9,13 +9,17 @@ cross-fitted calibration, assigned by the same shower key), so no ML energy regr
 - the isolated shower: p̂ from the shower's own true deposit (``e_vis``), exactly F1's "energy sum" for that shower.
 
 Panels: the pair separation D classes (>= 500, 200–500, 100–200 mm). Top: σ68(p̂/p − 1) in %, capped whiskers = the 95%
-pair-cluster bootstrap interval (both showers of a pair are resampled together, paired across series and bins). Bottom:
-each readout's σ68 divided by the isolated shower's. Each top panel's box carries the median excess of that ratio over
-the bins from 5 to 70 GeV/c with at least 20 pairs. Fits are a/√E ⊕ b through 5–70 GeV/c.
+interval of the two-way bootstrap over pairs and showers (``stats``): both showers of a pair are resampled together,
+and the showers themselves are resampled too, because the test pairs reuse their showers and the isolated series
+depends on the shower alone; paired across series and bins. Bottom: each readout's σ68 divided by the isolated
+shower's. Each top panel's box carries the median excess of that ratio over the bins from 5 to 70 GeV/c that are
+drawn (at least 20 pairs and an interval). Fits are a/√E ⊕ b through the 5–70 GeV/c bins, drawn over the bins they were fitted to; a curve that rises
+above the top is cut there and marked with a caret, and counted in the numbers. A bin not drawn is counted there too.
 """
 
 from __future__ import annotations
 
+import logging
 import math
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -25,7 +29,9 @@ from matplotlib.lines import Line2D
 
 from . import aggregates, numbers, singles, stats, style
 from .fig_f1 import (FIT_ALPHA_MISFIT, HEIGHT_RATIOS, SUM_MARKER, SUM_MARKER_SIZE, TOP_LABEL, _draw_fit,
-                     _errorbar, _pm)
+                     _errorbar, _pm, clipped_curve_numbers, mark_curves)
+
+LOG = logging.getLogger("ai4eic.fig_f6")
 
 SLIDE = "15"
 SPLIT_READOUTS = ("60", "hw1", "epic7")
@@ -84,6 +90,7 @@ class Context:
     d: np.ndarray
     res: dict                           # series -> residual over the kept slots
     e_hat: dict                         # readout -> split deposit over the kept slots
+    dyads: np.ndarray | None = None     # (kept slots, 2): each slot's pair's two showers (Species.dyads)
     classes: list = field(default_factory=list)
 
 
@@ -106,7 +113,8 @@ def prepare(sp: aggregates.Species) -> Context:
         res[r] = cf.p_hat(e, fold) / p - 1.0
     res[ISO] = cf.p_hat(sp.slot("e_vis")[keep], fold) / p - 1.0
     ctx = Context(sp, ss, cf, readouts, readouts + (ISO,), keep, int(np.count_nonzero(~keep)), p,
-                  sp.pair_of_slot[keep], np.asarray(sp.slots["d"], dtype=np.float64)[keep], res, e_hat)
+                  sp.pair_of_slot[keep], np.asarray(sp.slots["d"], dtype=np.float64)[keep], res, e_hat,
+                  dyads=sp.dyads(np.flatnonzero(keep)))
     for c, (key, lo, hi) in enumerate(CLASSES):
         ctx.classes.append(analyse_class(ctx, c, key, lo, hi))
     return ctx
@@ -115,17 +123,21 @@ def prepare(sp: aggregates.Species) -> Context:
 def _excess(ctx: Context, cr_args: dict, s: int, iso: int, pt, reps, ratio_ests) -> dict | None:
     cq, bins, mask_p, pair = cr_args["cq"], cr_args["bins"], cr_args["pos"], cr_args["pair"]
     use = ~mask_p.in_training_edge()
-    sel = [b for b in range(N_BINS) if use[b] and ratio_ests[b].drawable]
+    # the bins the plot and the fit draw: N_pairs ≥ 20 and an interval
+    sel = [b for b in range(N_BINS) if use[b] and is_drawn(ratio_ests[b])]
     if not sel:
         return None
     vals = np.array([ratio_ests[b].value - 1.0 for b in sel])
+    num, den = reps[s][sel], reps[iso][sel]                    # (bins, B or 2B)
     with np.errstate(invalid="ignore", divide="ignore"):
-        rr = reps[s][sel] / reps[iso][sel] - 1.0              # (bins, B)
-    rep = np.nanmedian(rr, axis=0)
+        rr = np.where(den > 0, num / den, np.nan) - 1.0
+    # a replicate with a bin undefined is undefined: the median over fewer bins would be another statistic
+    rep = np.median(rr, axis=0)
     in_s = np.isin(bins, sel)
     n = int(in_s.sum())
     n_cl = int(np.unique(pair[in_s]).size)
-    est = stats.summarise(float(np.median(vals)), rep, n, f"paired {cq.method}", n_clusters=n_cl)
+    est = stats.summarise(float(np.median(vals)), rep, n, f"paired {cq.method}", n_clusters=n_cl,
+                          two_way=cq.two_way)
     return {"est": est, "bins": sel, "min": float(vals.min()), "max": float(vals.max())}
 
 
@@ -137,7 +149,7 @@ def analyse_class(ctx: Context, c: int, key: str, lo: float, hi: float) -> Class
     pos = stats.bin_positions(p, bins)
     series = [ctx.res[k][slot_mask] for k in ctx.keys]
     cq = stats.cluster_quantiles(series, cluster=pair, bins=bins, n_bins=N_BINS, probs=stats.RESOLUTION_PROBS,
-                                 seed=(42, 15, c))
+                                 seed=(42, 15, c), showers=ctx.dyads[slot_mask])
     pt, reps = cq.sigma68_arrays()
     iso = ctx.keys.index(ISO)
     i50 = cq.prob_index(0.5)
@@ -150,11 +162,12 @@ def analyse_class(ctx: Context, c: int, key: str, lo: float, hi: float) -> Class
         if k == ISO:
             continue
         ratio[k] = [stats.ratio_estimate(pt[s, b], reps[s, b], pt[iso, b], reps[iso, b], int(cq.n[s, b]),
-                                         cq.method, n_clusters=int(cq.n_clusters[s, b])) for b in range(N_BINS)]
+                                         cq.method, n_clusters=int(cq.n_clusters[s, b]), two_way=cq.two_way)
+                    for b in range(N_BINS)]
         bias[k] = [stats.summarise(
             float(cq.point[s, b, i50] - cq.point[iso, b, i50]) if cq.n[s, b] and cq.n[iso, b] else None,
             cq.replicates[s, b, i50] - cq.replicates[iso, b, i50], int(cq.n[s, b]), f"paired {cq.method}",
-            n_clusters=int(cq.n_clusters[s, b])) for b in range(N_BINS)]
+            n_clusters=int(cq.n_clusters[s, b]), two_way=cq.two_way) for b in range(N_BINS)]
         excess[k] = _excess(ctx, {"cq": cq, "bins": bins, "pos": pos, "pair": pair}, s, iso, pt, reps, ratio[k])
         e = ctx.e_hat[k][slot_mask]
         lost[k] = int(np.count_nonzero(np.isfinite(e) & (e <= 0)))
@@ -164,12 +177,17 @@ def analyse_class(ctx: Context, c: int, key: str, lo: float, hi: float) -> Class
 
 # ---------------------------------------------------------------------------------------------------- drawing --
 
+def is_drawn(est: stats.Estimate) -> bool:
+    """A point is drawn with N_pairs ≥ 20 and an interval (a value without one stays in the numbers only)."""
+    return est.drawable and est.lo is not None and est.hi is not None
+
+
 def _points(cr: ClassResult, ests, i: int, n: int, scale: float = 100.0):
     """x (dodged), y, lo, hi of the drawable bins, the bins' indices and those not drawn."""
     e = cr.positions.e
     xs, ys, los, his, drawn, skipped = [], [], [], [], [], []
     for b, est in enumerate(ests):
-        if not (est.drawable and est.lo is not None and np.isfinite(e[b])):
+        if not (is_drawn(est) and np.isfinite(e[b])):
             skipped.append(b)
             continue
         xs.append(e[b] + style.dodge(i, n))
@@ -182,8 +200,11 @@ def _points(cr: ClassResult, ests, i: int, n: int, scale: float = 100.0):
 
 
 def _signed(v: float, nd: int = 1) -> str:
+    """+x or −x; a value that rounds to zero is printed unsigned, so "[0.0, …]" never reads as excluding zero."""
     s = style.num(v, nd)
-    return s if s.startswith(style.MINUS) else "+" + s
+    if round(v, nd) == 0 or s.startswith(style.MINUS):
+        return s
+    return "+" + s
 
 
 def box_text(cr: ClassResult, symbol: str) -> str:
@@ -216,6 +237,13 @@ def box_hits(ax, text, record: dict, pad_px: float = BOX_PAD_PX) -> list[str]:
         for j in range(s["x"].size):
             if top[j, 0] >= x0 and top[j, 0] <= x1 and top[j, 1] >= y0 and bot[j, 1] <= y1:
                 hits.append(f"{k} bin {s['drawn'][j]}")
+    for k, f in record.get("fits", {}).items():
+        if not len(f["x"]):
+            continue
+        xy = ax.transData.transform(np.column_stack([f["x"], f["y"]]))
+        inside = (xy[:, 0] >= x0) & (xy[:, 0] <= x1) & (xy[:, 1] >= y0) & (xy[:, 1] <= y1)
+        if inside.any():
+            hits.append(f"{k} fit")
     return hits
 
 
@@ -227,7 +255,7 @@ def _legend(fig) -> None:
                               markersize=SUM_MARKER_SIZE if k == ISO else 6))
         labels.append(LEGEND_LABEL[k] if k != ISO else fig._f6_iso_label)
     handles += [Line2D([], [], color=style.INK2, linestyle="-", linewidth=1.1), style.training_edge_handle()]
-    labels += ["a/√E ⊕ b fits, 5–70 GeV/c", style.TRAINING_EDGE_LABEL]
+    labels += ["a/√E ⊕ b fits, over the fitted bins", style.TRAINING_EDGE_LABEL]
     style.legend_below(fig, handles, labels, ncol=3)
 
 
@@ -253,7 +281,7 @@ def build(ctx: Context):
             if pts["hi"].size:
                 peak_top = max(peak_top, float(pts["hi"].max()))
             prec["series"][k] = pts
-            prec["fits"][k] = _draw_fit(top, _style(k), cr.fits[k])
+            prec["fits"][k] = _draw_fit(top, _style(k), cr.fits[k], cr.positions.e)
             if k != ISO:
                 rp = _points(cr, cr.ratio[k], i, n, scale=1.0)
                 _errorbar(bot, _style(k), rp["x"], rp["y"], rp["lo"], rp["hi"], False)
@@ -310,6 +338,8 @@ def build(ctx: Context):
                 over = [float(x) for x, h in zip(s["x"], s["hi"]) if h > ylim * (1 + 1e-9)]
                 record["panels"][c]["clipped"]["top" if part == "series" else "ratio"] += style.mark_clipped(
                     ax, over, ylim, _style(k).colour)
+        fits = {f"fit:{k}": v for k, v in record["panels"][c]["fits"].items() if len(v["x"])}
+        record["panels"][c]["clipped_curves"] = mark_curves(axes[0, c], fits, top_y)
     return fig, record
 
 
@@ -361,9 +391,65 @@ def _label(ctx: Context, k: str) -> str:
 
 # ---------------------------------------------------------------------------------------------------- numbers --
 
-def add_numbers(ctx: Context, nb: numbers.Numbers) -> None:
+def _bin_text(cr: ClassResult, b: int) -> str:
+    e = cr.positions.edges
+    return f"{e[b]:g}–{e[b + 1]:g}"
+
+
+def _why_not(est: stats.Estimate) -> str:
+    if est.value is None:
+        return f"N_pairs = {est.n_gate}: no value below 2 pairs"
+    if est.weak:
+        return f"N_pairs = {est.n_gate} < {stats.MIN_N}"
+    why = est.method.partition("; no interval: ")[2]
+    return f"no interval: {why}" if why else "no interval"
+
+
+def not_drawn(ctx: Context, cr: ClassResult) -> dict:
+    """Per series, the bins holding values that the panel leaves out: σ68 points without N_pairs ≥ 20 and an
+    interval; for a readout also its ratio points left out while its σ68 point is drawn."""
+    out = {}
+    for s, k in enumerate(ctx.keys):
+        rows = [{"bin": _bin_text(cr, b), "n": int(cr.cq.n[s, b]), "n_pairs": int(cr.cq.n_clusters[s, b]),
+                 "why": _why_not(cr.sigma[k][b])}
+                for b in range(N_BINS) if cr.cq.n[s, b] > 0 and not is_drawn(cr.sigma[k][b])]
+        ratio_rows = []
+        if k != ISO:
+            ratio_rows = [{"bin": _bin_text(cr, b),
+                           "why": ("no value: the isolated shower's σ68 is undefined or 0"
+                                   if cr.ratio[k][b].value is None else _why_not(cr.ratio[k][b]))}
+                          for b in range(N_BINS) if is_drawn(cr.sigma[k][b]) and not is_drawn(cr.ratio[k][b])]
+        out[k] = {"sigma": rows, "ratio": ratio_rows}
+    return out
+
+
+def add_numbers(ctx: Context, nb: numbers.Numbers, record: dict | None = None) -> None:
+    """The slide's numbers; ``record`` (``build``'s) adds the curves each panel cut at its top."""
     sname = ctx.sp.name
     symbol = SYMBOL[sname]
+    for c, cr in enumerate(ctx.classes[:len(PANELS)]):
+        cl = class_label(cr.lo, cr.hi)
+        common = {"species": sname, "d_class": cr.key}
+        nd = not_drawn(ctx, cr)
+        for k in ctx.keys:
+            rows = nd[k]["sigma"]
+            nb.add(SLIDE, f"f6.{sname}.{cr.key}.{k}.not_drawn", f"{sname} {_label(ctx, k)}: bins not drawn, {cl}",
+                   len(rows), definition=("5-GeV/c bins with values that the panel leaves out: fewer than 20 pairs, "
+                                          "or no interval (too many undefined bootstrap replicates); they are left "
+                                          "out of the fit and the box too. ratio_not_drawn: the readout's ratio "
+                                          "points left out while its σ68 point is drawn (the isolated shower's σ68 "
+                                          "has none there)."),
+                   bins=rows, ratio_not_drawn=nd[k]["ratio"], series=k, **common)
+        if record is not None:
+            clipped_curve_numbers(nb, SLIDE, f"f6.{sname}.{cr.key}.clipped_curves",
+                                  f"{sname} fits cut at the top, {cl}", record["panels"][c].get("clipped_curves", {}),
+                                  **common)
+    if record is not None:
+        nb.add(SLIDE, f"f6.{sname}.box_overlap", f"{sname} points or fits under the excess boxes",
+               len(record["box_hits"]), definition=("drawn points (marker and whisker) or fits that the boxes "
+                                                    "still cover after the shared top was raised up to 12 times; "
+                                                    "0 is the aim."), items=list(record["box_hits"]),
+               raises=record["headroom_raises"], species=sname)
     for cr in ctx.classes:
         cl = class_label(cr.lo, cr.hi)
         base = f"f6.{sname}.{cr.key}"
@@ -374,12 +460,14 @@ def add_numbers(ctx: Context, nb: numbers.Numbers) -> None:
         for r in ctx.readouts:
             name = LEGEND_LABEL[r]
             ex = cr.excess[r]
-            defin = (f"median over the 5-GeV/c bins from 5 to 70 GeV/c with at least 20 pairs of "
+            defin = (f"median over the drawn 5-GeV/c bins from 5 to 70 GeV/c (at least 20 pairs and an interval) of "
                      f"σ68(p̂_split/p − 1) ÷ σ68(p̂_isolated/p − 1) − 1; p̂ = f(deposit), single-{sname} "
-                     f"calibration; both showers of a pair resampled together, paired across series and bins.")
+                     f"calibration; two-way bootstrap over pairs and showers, paired across series and bins; a "
+                     f"replicate with any of those bins undefined is undefined.")
             if ex is None:
                 nb.add(SLIDE, f"{base}.{r}.excess", f"{sname} {name} excess vs single {symbol}, {cl}", None,
-                       definition=defin, note="no bin from 5 to 70 GeV/c reaches 20 pairs", bins_used=[], **common)
+                       definition=defin, note="no bin from 5 to 70 GeV/c is drawn (20 pairs and an interval)",
+                       bins_used=[], **common)
             else:
                 nb.add(SLIDE, f"{base}.{r}.excess", f"{sname} {name} excess vs single {symbol}, {cl}", ex["est"],
                        unit="%", scale=100.0, definition=defin, bins_used=ex["bins"], n_bins=len(ex["bins"]),
@@ -393,7 +481,7 @@ def add_numbers(ctx: Context, nb: numbers.Numbers) -> None:
                    med, unit="%", scale=100.0,
                    definition="median over the drawable bins from 5 to 70 GeV/c of median(p̂_split/p) − "
                               "median(p̂_isolated/p): the bias σ68 does not show. Per-bin values in per_bin "
-                              "(lower edge GeV/c), with their paired cluster-bootstrap intervals.",
+                              "(lower edge GeV/c), with their paired two-way bootstrap intervals.",
                    per_bin=per_bin, n_bins=len(sel), **common)
             nb.add(SLIDE, f"{base}.{r}.lost", f"{sname} {name} slots with split deposit ≤ 0 (p̂ = 0), {cl}",
                    cr.lost[r], n=cr.n_slots, n_pairs=cr.n_pairs,
@@ -432,9 +520,15 @@ def make(sp: aggregates.Species, out_dir: Path, nb: numbers.Numbers) -> list[Pat
     out = Path(out_dir)
     ctx = prepare(sp)
     paths: list[Path] = []
-    fig, _rec = build(ctx)
-    paths += style.save(fig, out, f"f6_{sp.name}")
+    fig, rec = build(ctx)
+    stem = f"f6_{sp.name}"
+    paths += style.save(fig, out, stem)
+    if rec["box_hits"]:
+        msg = (f"the excess boxes still cover {', '.join(rec['box_hits'])} after {rec['headroom_raises']} raises of "
+               "the shared top")
+        style.LAYOUT_REPORT.setdefault(stem, []).append(msg)
+        LOG.warning("%s: %s", stem, msg)
     paths += style.terms_table(table_rows(ctx), TABLE_COLUMNS, out, f"f6_{sp.name}_fit_terms",
                                title=f"{sp.name}, two showers: fitted σ/E = a/√E ⊕ b")
-    add_numbers(ctx, nb)
+    add_numbers(ctx, nb, rec)
     return paths

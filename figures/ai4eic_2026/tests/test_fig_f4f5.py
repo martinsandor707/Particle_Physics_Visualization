@@ -147,14 +147,22 @@ def _synthetic_oracle(identical: bool, L: int = 60, G: int = 32, seed: int = 5) 
     Mg[0] = 50
     lfg = np.zeros((k, G, L))
     lfg[0] = 50.0 / L
-    return {"W": Wg.sum(1), "M": Mg.sum(1), "layer_frac_sum": lfg.sum(1), "W_groups": Wg, "M_groups": Mg,
-            "layer_frac_sum_groups": lfg, "d_edges_mm": np.asarray(schema.D_EDGES_MM), "n_groups": np.array(G)}
+    # Shower groups: pair group g's two showers fall in shower groups g and g + 1, so every pair touches two.
+    nxt = np.roll(np.arange(G), -1)
+    Wt, Mt, lft = Wg + Wg[:, nxt], Mg + Mg[:, nxt], lfg + lfg[:, nxt]
+    M = Mg.sum(1)
+    return {"W": Wg.sum(1), "M": M, "layer_frac_sum": lfg.sum(1), "W_groups": Wg, "M_groups": Mg,
+            "layer_frac_sum_groups": lfg, "d_edges_mm": np.asarray(schema.D_EDGES_MM), "n_groups": np.array(G),
+            "pairs_with_shared_tower": M.copy(), "W_touch_groups": Wt, "M_touch_groups": Mt,
+            "layer_frac_sum_touch_groups": lft, "pairs_in_two_shower_groups": M.copy()}
 
 
 def test_the_jackknife_holds_its_value_and_vanishes_for_identical_groups():
     sel = ov.select_all(_synthetic_oracle(identical=False))
+    assert sel.has_shower_groups and sel.n_mixing == sel.M == 50 * 32
     e = sel.jackknife(ov.eta_of(partitions.HW1))
     assert e.lo < e.value < e.hi and e.hi - e.lo > 0
+    assert e.inflation is not None and e.inflation >= 1.0 and "dyadic-robust" in e.method
     v = sel.jackknife_vec(lambda W, M, lf: partitions.layer_mixing(W))
     ok = np.isfinite(v["lo"])
     assert ok.any() and np.all(v["lo"][ok] <= v["value"][ok] + 1e-15) and np.all(v["value"][ok] <= v["hi"][ok] + 1e-15)
@@ -170,18 +178,27 @@ def test_a_class_below_twenty_pairs_is_not_drawn_and_is_counted(proton):
     Wn, Mn = np.array(proton.oracle["W"]), np.array(proton.oracle["M"])
     Wg, Mg = np.array(proton.oracle["W_groups"]), np.array(proton.oracle["M_groups"])
     lf, lfg = np.array(proton.oracle["layer_frac_sum"]), np.array(proton.oracle["layer_frac_sum_groups"])
+    Wt, Mt = np.array(proton.oracle["W_touch_groups"]), np.array(proton.oracle["M_touch_groups"])
+    lft = np.array(proton.oracle["layer_frac_sum_touch_groups"])
+    mix = np.array(proton.oracle["pairs_with_shared_tower"])
     for c in fine:                                       # D >= 500 mm keeps 7 pairs of its first fine class
         if c != keep:
             Wn[c] = 0; Mn[c] = 0; Wg[c] = 0; Mg[c] = 0; lf[c] = 0; lfg[c] = 0
+            Wt[c] = 0; Mt[c] = 0; lft[c] = 0; mix[c] = 0
     g = np.flatnonzero(Mg[keep] > 0)
     Mg[keep] = 0
     Mg[keep, g[0]] = 7
+    Mt[keep] = 0
+    Mt[keep, g[0]] = 7
     Mn[keep] = 7
-    sp = _with_oracle(proton, W=Wn, M=Mn, W_groups=Wg, M_groups=Mg, layer_frac_sum=lf, layer_frac_sum_groups=lfg)
+    mix[keep] = 7
+    sp = _with_oracle(proton, W=Wn, M=Mn, W_groups=Wg, M_groups=Mg, layer_frac_sum=lf, layer_frac_sum_groups=lfg,
+                      W_touch_groups=Wt, M_touch_groups=Mt, layer_frac_sum_touch_groups=lft,
+                      pairs_with_shared_tower=mix)
     rec = fig_f5.analyse(sp)
     row = rec["classes"]["d500_inf"]
-    assert row["n"] == 7 and not row["drawable"] and "< 20" in row["reason"]
-    assert ("d500_inf", 7, row["reason"]) in rec["not_drawn"]
+    assert row["n"] == 7 and row["n_mixing"] == 7 and not row["drawable"] and "< 20" in row["reason"]
+    assert ("d500_inf", 7, 7, row["reason"]) in rec["not_drawn"]
     fig, _ = fig_f5.build_f5(sp, rec)
     assert style.check_min_text(fig) == []
     if "eta" in row:                                     # reported from 2 pairs, never with an interval below 20
@@ -190,7 +207,7 @@ def test_a_class_below_twenty_pairs_is_not_drawn_and_is_counted(proton):
     assert not f4["by_class"]["d1000_inf"]["drawable"] or f4["by_class"]["d1000_inf"]["n"] >= 20
     _, out = fig_f4.build_by_d(sp, f4)
     gated = [c for c, r in f4["by_class"].items() if not r["drawable"]]
-    assert [c for c, _ in out["not_drawn"]] == gated
+    assert [c for c, *_ in out["not_drawn"]] == gated
     for k, classes in out["drawn"].items():
         assert not set(classes) & set(gated)
 
@@ -248,3 +265,42 @@ def test_f5_numbers_name_the_layout_and_the_front_layers(proton):
         assert row["front_layers_50"] <= row["front_layers_80"]
     keys = {i.key for i in nb.items}
     assert {f"proton.f5.optimum.{k}" for k in rec["classes"]} <= keys
+
+
+def _texts(fig) -> list[str]:
+    from matplotlib.text import Text
+    return [t.get_text() for t in fig.findobj(Text)]
+
+
+def test_aggregates_without_shower_groups_fall_back_to_pair_groups(proton):
+    sp = dataclasses.replace(proton, oracle={k: v for k, v in proton.oracle.items() if "touch" not in k})
+    rec = fig_f4.analyse(sp)
+    e = rec["eta"]["hw1"]
+    assert rec["shower_groups"] is False and e.lo is not None
+    assert e.inflation is None and "dyadic-robust" not in e.method and "groups of pairs" in e.method
+    fig, _ = fig_f4.build_by_d(sp, rec)
+    assert any("(pairs only)" in t for t in _texts(fig))
+    fig, _ = fig_f4.build_landscape(sp, rec)
+    assert any("(pairs only)" in t for t in _texts(fig))
+    f5 = fig_f5.analyse(sp)
+    assert f5["shower_groups"] is False
+    fig, _ = fig_f5.build_f5(sp, f5)
+    assert any("over pairs only" in t for t in _texts(fig))
+    assert not any("over pairs and showers" in t for t in _texts(fig))
+
+
+def test_a_class_whose_jackknife_gives_no_interval_is_said_and_counted(proton, f4_rec, tmp_path):
+    rec = dict(f4_rec)
+    rec["by_class"] = {c: dict(r) for c, r in f4_rec["by_class"].items()}
+    c = next(c for c, r in rec["by_class"].items() if r["drawable"] and r["defined"])
+    why = "θ is undefined with 1 of 32 shower groups left out"
+    row = rec["by_class"][c]
+    row["eta"] = {k: dataclasses.replace(e, lo=None, hi=None, method=f"{e.method}; no interval: {why}")
+                  for k, e in row["eta"].items()}
+    fig, out = fig_f4.build_by_d(proton, rec)
+    series = [k for k in ("optimum", "hw1", "epic7") if k in rec["named"]]
+    assert sorted(out["no_interval"]) == sorted((k, c, why) for k in series)
+    assert all(c not in classes for classes in out["drawn"].values())
+    assert "no interval: not drawn" in _texts(fig)
+    style.save(fig, tmp_path, "f4_no_interval")
+    assert style.LAYOUT_REPORT["f4_no_interval"] == []

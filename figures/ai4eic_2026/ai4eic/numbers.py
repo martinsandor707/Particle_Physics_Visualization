@@ -13,6 +13,8 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+
 from .stats import Estimate
 from .style import MINUS
 
@@ -65,10 +67,14 @@ class Numbers:
         """
         if isinstance(est, Estimate):
             e = est.scaled(scale)
+            if e.inflation is not None:
+                extra.setdefault("dyadic_inflation", e.inflation)
             item = Number(slide, key, label, e.value, unit, e.lo, e.hi, e.se, e.n if n is None else n,
                           e.n_clusters if n_pairs is None else n_pairs, definition, e.method, note, True, extra)
         else:
-            v = None if est is None else float(est) * scale
+            # a count stays an integer (markdown prints it without decimals)
+            is_count = isinstance(est, (int, np.integer)) and not isinstance(est, bool) and scale == 1.0
+            v = None if est is None else int(est) if is_count else float(est) * scale
             s = None if se is None or v is None else abs(float(se) * scale)
             item = Number(slide, key, label, v, unit, se=s, n=n, n_pairs=n_pairs, definition=definition, note=note,
                           extra=extra)
@@ -113,6 +119,9 @@ class Numbers:
                 interval = (f"[{_fmt(i.lo)}, {_fmt(i.hi)}]{i.unit}" if i.lo is not None else
                             f"± {_fmt(i.se)}{i.unit} (SE)" if i.se is not None else "")
                 what = i.definition + (f" Interval: {i.method}." if i.method and i.lo is not None else "")
+                withheld = (i.method or "").partition("; no interval: ")[2]
+                if i.lo is None and withheld:
+                    what += f" No interval: {withheld}."
                 if i.note:
                     what += f" {i.note}"
                 lines.append(f"| {i.label} | {_fmt(i.value)}{i.unit} | {interval} | {n} | {what.strip()} |")
@@ -123,6 +132,8 @@ class Numbers:
 def _fmt(v: float | None) -> str:
     if v is None:
         return "–"
+    if isinstance(v, (int, np.integer)) and not isinstance(v, bool):
+        return f"{int(v):,}".replace("-", MINUS)
     a = abs(v)
     nd = 4 if a < 0.1 else 3 if a < 1 else 2 if a < 100 else 1
     return f"{v:.{nd}f}".replace("-", MINUS)

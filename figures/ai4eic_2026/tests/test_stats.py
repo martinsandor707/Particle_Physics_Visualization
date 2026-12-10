@@ -312,3 +312,216 @@ def test_jackknife_of_a_mean_is_the_standard_error():
     assert "32 groups" in est.method
     weak = stats.jackknife(full, loo, n=12)
     assert weak.value == full and weak.lo is None
+
+
+def test_jackknife_with_an_undefined_group_gives_no_interval():
+    loo = np.r_[np.full(31, 0.4), np.nan]
+    est = stats.jackknife(0.4, loo, n=500)
+    assert est.value == 0.4 and est.lo is None and "undefined with 1 of 32 pair groups" in est.method
+
+
+def test_dyadic_jackknife_is_max_of_touch_minus_pair_and_pair():
+    rng = np.random.default_rng(11)
+    loo = 0.5 + rng.normal(0, 0.01, 32)
+    touch = 0.5 + rng.normal(0, 0.03, 32)
+    v_pair = 31 / 32 * ((loo - loo.mean()) ** 2).sum()
+    v_touch = 31 / 32 * ((touch - touch.mean()) ** 2).sum()
+    est = stats.jackknife(0.5, loo, n=500, touch=touch)
+    assert est.se == pytest.approx(math.sqrt(max(v_touch - v_pair, v_pair)), rel=1e-12)
+    assert est.inflation == pytest.approx(math.sqrt(max(v_touch - v_pair, v_pair) / v_pair), rel=1e-12)
+    assert "dyadic-robust" in est.method
+    # shower groups no more variable than pair groups: the pair variance stands
+    low = stats.jackknife(0.5, loo, n=500, touch=loo)
+    assert low.se == pytest.approx(math.sqrt(v_pair), rel=1e-12) and low.inflation == pytest.approx(1.0)
+    bad = stats.jackknife(0.5, loo, n=500, touch=np.r_[touch[:-1], np.nan])
+    assert bad.lo is None and "shower groups" in bad.method
+    with pytest.raises(ValueError):
+        stats.jackknife(0.5, loo, n=500, touch=touch[:5])
+
+
+# ------------------------------------------------------------------------------------------ pairs share showers --
+
+def test_two_way_summarise_combines_the_halves():
+    rng = np.random.default_rng(3)
+    pair = rng.normal(1.0, 0.1, 1000)
+    pig = rng.normal(1.0, 0.4, 1000)
+    est = stats.summarise(1.0, np.r_[pair, pig], 400, "m", 200, two_way=True)
+    v_pair, v_pig = pair.var(ddof=1), pig.var(ddof=1)
+    v = max(v_pig - 2 * v_pair, v_pair)
+    f = math.sqrt(v / v_pair)
+    lo, hi = np.quantile(pair, [0.025, 0.975])
+    assert est.se == pytest.approx(math.sqrt(v), rel=1e-12) and est.inflation == pytest.approx(f, rel=1e-12)
+    assert (est.lo, est.hi) == pytest.approx((1.0 - f * (1.0 - lo), 1.0 + f * (hi - 1.0)), rel=1e-12)
+    assert est.as_dict()["dyadic_inflation"] == pytest.approx(f)
+    # a pigeonhole variance below 3·V_pair leaves the pair interval as it is
+    calm = stats.summarise(1.0, np.r_[pair, pair], 400, "m", 200, two_way=True)
+    assert calm.inflation == 1.0 and (calm.lo, calm.hi) == pytest.approx((lo, hi))
+    with pytest.raises(ValueError):
+        stats.summarise(1.0, np.r_[pair, pig[:1]], 400, "m", 200, two_way=True)
+
+
+def test_an_interval_is_withheld_when_replicates_are_undefined():
+    r = np.random.default_rng(4).normal(size=1000)
+    ok = stats.summarise(0.0, np.where(np.arange(1000) < 25, np.nan, r), 100, "m", 50)
+    assert ok.lo is not None                       # 2.5% undefined: kept
+    gone = stats.summarise(0.0, np.where(np.arange(1000) < 26, np.nan, r), 100, "m", 50)
+    assert gone.value == 0.0 and gone.lo is None and "2.6% of the replicates undefined" in gone.method
+    pig_bad = np.r_[r, np.where(np.arange(1000) < 100, np.nan, r)]
+    assert stats.summarise(0.0, pig_bad, 100, "m", 50, two_way=True).lo is None
+
+
+def test_the_pair_half_of_a_two_way_set_is_the_pair_only_call():
+    rng = np.random.default_rng(5)
+    n_pairs = 150
+    cluster = np.repeat(np.arange(n_pairs), 2)
+    bins = rng.integers(0, 3, 2 * n_pairs)
+    v = rng.normal(size=2 * n_pairs)
+    showers = rng.integers(0, 90, (n_pairs, 2))[cluster]
+    one = stats.cluster_quantiles([v], cluster, bins, 3, replicates=200, seed=(1, 2))
+    two = stats.cluster_quantiles([v], cluster, bins, 3, replicates=200, seed=(1, 2), showers=showers)
+    assert two.two_way and not one.two_way and two.replicates.shape[-1] == 400
+    np.testing.assert_array_equal(two.replicates[..., :200], one.replicates)
+    np.testing.assert_array_equal(two.point, one.point)
+    assert two.n_showers == np.unique(showers).size
+    m1 = stats.cluster_means([v], cluster, bins, 3, replicates=200, seed=(1, 2))
+    m2 = stats.cluster_means([v], cluster, bins, 3, replicates=200, seed=(1, 2), showers=showers)
+    np.testing.assert_array_equal(m2[1][..., :200], m1[1])
+    with pytest.raises(ValueError):
+        stats.cluster_quantiles([v], cluster, bins, 3, replicates=10, showers=showers[:, :1])
+
+
+def test_a_pigeonhole_replicate_weights_each_pair_by_its_two_showers_draws():
+    rng = np.random.default_rng(6)
+    n = 40
+    showers = np.column_stack([np.arange(n) % 13, (np.arange(n) * 7 + 3) % 17 + 13])
+    v = rng.normal(size=n)
+    pt, reps, _ = stats.cluster_means([v], np.arange(n), np.zeros(n, np.int64), 1, replicates=5, seed=(9,),
+                                      showers=showers)
+    sid = np.unique(showers.ravel(), return_inverse=True)[1].reshape(n, 2)
+    mult = next(stats.cluster_multiplicities(int(sid.max()) + 1, 5, stats.pigeonhole_seed((9,)), 5))
+    for b in range(5):
+        w = mult[b, sid[:, 0]] * mult[b, sid[:, 1]]
+        want = (w @ v) / w.sum() if w.sum() > 0 else np.nan
+        assert reps[0, 0, 5 + b] == pytest.approx(want, rel=1e-12, nan_ok=True)
+
+
+def _shared_shower_design(n_showers: int, n_pairs: int, rng) -> np.ndarray:
+    a = rng.integers(0, n_showers, n_pairs)
+    b = (a + rng.integers(1, n_showers, n_pairs)) % n_showers      # two distinct showers per pair
+    return np.column_stack([a, b])
+
+
+def test_two_way_variance_is_calibrated_where_pairs_share_showers():
+    """60 showers in 300 pairs (10 pairs each): the pair bootstrap misses the shared showers, the two-way does not.
+
+    y = b_A + b_B + e with unit variances, so the pair mean's exact variance is (Σk² + P)/P², k the pairs per shower
+    (measured with 400 simulations: two-way 0.92 of it, pair-only 0.13; README).
+    """
+    rng = np.random.default_rng(12)
+    dy = _shared_shower_design(60, 300, rng)
+    n = dy.shape[0]
+    k = np.bincount(dy.ravel(), minlength=60).astype(float)
+    exact = ((k ** 2).sum() + n) / n ** 2
+    est_pair, est_two = [], []
+    for _ in range(200):
+        b = rng.normal(0.0, 1.0, 60)
+        v = b[dy[:, 0]] + b[dy[:, 1]] + rng.normal(0.0, 1.0, n)
+        seed = tuple(int(s) for s in rng.integers(0, 2**31, 2))
+        pt, reps, _ = stats.cluster_means([v], np.arange(n), np.zeros(n, np.int64), 1, replicates=200, seed=seed,
+                                          showers=dy)
+        est_two.append(stats.summarise(float(pt[0, 0]), reps[0, 0], n, "m", n, two_way=True).se ** 2)
+        est_pair.append(stats.summarise(float(pt[0, 0]), reps[0, 0, :200], n, "m", n).se ** 2)
+    assert 0.82 < np.mean(est_two) / exact < 1.1
+    assert np.mean(est_pair) / exact < 0.25
+
+
+def test_a_pair_holding_one_shower_twice_takes_its_draw_once():
+    mult = next(stats.cluster_multiplicities(50, 4000, (3,), 4000))
+    sid = np.array([[0, 1], [2, 2], [3, 4]])
+    w = stats.pigeonhole_weights(mult, sid)
+    np.testing.assert_array_equal(w[:, 0], mult[:, 0] * mult[:, 1])
+    np.testing.assert_array_equal(w[:, 1], mult[:, 2])
+    # every pair's weight averages about 1; squared, the one-shower pair's would average about 2
+    assert abs(w[:, 0].mean() - 1) < 0.1 and abs(w[:, 1].mean() - 1) < 0.1
+    assert (mult[:, 2].astype(np.float64) ** 2).mean() > 1.8
+    # and the bootstrap uses exactly these weights
+    rng = np.random.default_rng(14)
+    n = 30
+    showers = np.column_stack([np.arange(n), np.arange(n) + n])
+    showers[0] = (5, 5)
+    v = rng.normal(size=n)
+    _, reps, _ = stats.cluster_means([v], np.arange(n), np.zeros(n, np.int64), 1, replicates=6, seed=(2,),
+                                     showers=showers)
+    sid = np.unique(showers.ravel(), return_inverse=True)[1].reshape(n, 2)
+    m = next(stats.cluster_multiplicities(int(sid.max()) + 1, 6, stats.pigeonhole_seed((2,)), 6))
+    ww = stats.pigeonhole_weights(m, sid)
+    for b in range(6):
+        want = (ww[b] @ v) / ww[b].sum() if ww[b].sum() > 0 else np.nan
+        assert reps[0, 0, 6 + b] == pytest.approx(want, rel=1e-12, nan_ok=True)
+
+
+def test_a_tied_pair_half_withholds_the_two_way_interval():
+    pig = np.random.default_rng(7).normal(1.0, 0.1, 1000)
+    est = stats.summarise(1.0, np.r_[np.ones(1000), pig], 400, "m", 200, two_way=True)
+    assert est.value == 1.0 and est.lo is None and "pair replicates are all equal" in est.method
+    tied = stats.summarise(1.0, np.ones(2000), 400, "m", 200, two_way=True)
+    assert (tied.lo, tied.hi, tied.se, tied.inflation) == (1.0, 1.0, 0.0, 1.0)
+
+
+def test_the_jackknife_gives_no_factor_when_only_shower_groups_move_theta():
+    touch = 0.5 + np.random.default_rng(8).normal(0, 0.02, 32)
+    est = stats.jackknife(0.5, np.full(32, 0.5), n=500, touch=touch)
+    v = 31 / 32 * ((touch - touch.mean()) ** 2).sum()
+    assert est.se == pytest.approx(math.sqrt(v), rel=1e-12) and est.inflation is None and est.lo < 0.5 < est.hi
+
+
+def test_a_bin_whose_pairs_join_two_showers_loses_its_interval_end_to_end():
+    """20 pairs of bin 1 all join showers 0 and 1: about 60% of the pigeonhole replicates draw neither or only one of
+    them, so the bin's weights are all 0 there; the pair half alone would give an interval."""
+    rng = np.random.default_rng(15)
+    n = 300
+    showers = np.column_stack([rng.permutation(np.arange(2, 2 + n)), rng.permutation(np.arange(2 + n, 2 + 2 * n))])
+    showers[280:] = (0, 1)
+    bins = np.r_[np.zeros(280, np.int64), np.ones(20, np.int64)]
+    v = rng.normal(size=n)
+    two = stats.cluster_quantiles([v], np.arange(n), bins, 2, replicates=400, seed=(4,), showers=showers)
+    one = stats.cluster_quantiles([v], np.arange(n), bins, 2, replicates=400, seed=(4,))
+    assert one.quantile(0, 1, 0.5).lo is not None and two.n_clusters[0, 1] == 20
+    e = two.quantile(0, 1, 0.5)
+    assert e.value is not None and e.lo is None and "of the replicates undefined" in e.method
+    share = np.isnan(two.replicates[0, 1, 0, 400:]).mean()
+    assert 0.45 < share < 0.75
+    assert two.quantile(0, 0, 0.5).lo is not None
+
+
+def test_dyadic_jackknife_is_calibrated_where_pairs_share_showers():
+    """The two-way bootstrap's design (60 showers in 300 pairs), with 32 pair groups and 32 shower groups at random.
+
+    The dyadic jackknife's variance of the pair mean against the exact one (measured over 10 seeds: 0.99 to 1.08;
+    1.11 to 1.13 at light reuse, Σk²/Σk ≈ 2, on the conservative side; README); the pair-only jackknife's 0.13.
+    """
+    rng = np.random.default_rng(21)
+    dy = _shared_shower_design(60, 300, rng)
+    n, G = dy.shape[0], 32
+    k = np.bincount(dy.ravel(), minlength=60).astype(float)
+    exact = ((k ** 2).sum() + n) / n ** 2
+    pg, sg = rng.integers(0, G, n), rng.integers(0, G, 60)
+    keep_p = [pg != g for g in range(G)]
+    keep_s = [(sg[dy[:, 0]] != g) & (sg[dy[:, 1]] != g) for g in range(G)]
+    v_two, v_pair = [], []
+    for _ in range(200):
+        b = rng.normal(0.0, 1.0, 60)
+        y = b[dy[:, 0]] + b[dy[:, 1]] + rng.normal(0.0, 1.0, n)
+        loo = np.array([y[m].mean() for m in keep_p])
+        touch = np.array([y[m].mean() for m in keep_s])
+        v_two.append(stats.jackknife(float(y.mean()), loo, n, touch=touch).se ** 2)
+        v_pair.append(stats.jackknife(float(y.mean()), loo, n).se ** 2)
+    assert 0.85 < np.mean(v_two) / exact < 1.2
+    assert np.mean(v_pair) / exact < 0.25
+
+
+def test_cluster_means_refuses_misaligned_inputs():
+    with pytest.raises(ValueError):
+        stats.cluster_means([np.zeros(5)], np.arange(4), np.zeros(4, np.int64), 1)
+    with pytest.raises(ValueError):
+        stats.cluster_means([np.zeros(4)], np.arange(5), np.zeros(4, np.int64), 1)

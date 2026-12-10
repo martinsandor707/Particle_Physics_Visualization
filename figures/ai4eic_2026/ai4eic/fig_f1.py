@@ -118,16 +118,54 @@ def _errorbar(ax, st: style.SeriesStyle, x, y, lo, hi, is_sum: bool) -> None:
                     elinewidth=1.3, capsize=3, linestyle="none", zorder=4)
 
 
-def _draw_fit(ax, st: style.SeriesStyle, fit: stats.ResolutionFit | None):
-    """Returns 'drawn' | 'faded' | 'none' (no fit) | 'not converged'."""
+def fit_span(fit: stats.ResolutionFit, e_pos) -> tuple[float, float] | None:
+    """The energies a fit is drawn over: from its first fitted bin's position to its last (no extrapolation)."""
+    e = np.asarray(e_pos, dtype=np.float64)[sorted(fit.bins)]
+    e = e[np.isfinite(e)]
+    return (float(e.min()), float(e.max())) if e.size else None
+
+
+def _draw_fit(ax, st: style.SeriesStyle, fit: stats.ResolutionFit | None, e_pos) -> dict:
+    """Draw a fit over its fitted bins' span (``e_pos``: the bins' positions). Returns {"state": 'drawn' | 'faded' |
+    'none' (no fit) | 'not converged', "x", "y" (the drawn curve, in %; empty when not drawn), "colour"}."""
+    out = {"state": "none", "x": np.zeros(0), "y": np.zeros(0), "colour": st.colour}
     if fit is None:
-        return "none"
+        return out
     if not fit.converged:
-        return "not converged"
-    e = np.linspace(FIT_E_LO, FIT_E_HI, 200)
-    ax.plot(e, fit.predict(e) * 100.0, color=st.colour, linestyle=st.linestyle, linewidth=1.1,
+        out["state"] = "not converged"
+        return out
+    span = fit_span(fit, e_pos)
+    if span is None:
+        return out
+    e = np.linspace(span[0], span[1], 200)
+    y = fit.predict(e) * 100.0
+    ax.plot(e, y, color=st.colour, linestyle=st.linestyle, linewidth=1.1,
             alpha=FIT_ALPHA_MISFIT if fit.misfit else 1.0, zorder=2)
-    return "faded" if fit.misfit else "drawn"
+    out.update(state="faded" if fit.misfit else "drawn", x=e, y=y)
+    return out
+
+
+def clipped_curve_numbers(nb: numbers.Numbers, slide: str, key: str, label: str, clipped: dict, **extra) -> None:
+    """The count of drawn curves a panel cuts at its top (``mark_curves``), with each one's true peak."""
+    nb.add(slide, key, label, len(clipped),
+           definition=("drawn curves (fits over their fitted bins, the literature curve) that rise above the panel's "
+                       "top, which the drawable points' whiskers set: each is cut at the top edge and marked with a "
+                       "caret where it meets it, since a curve never sets the range. Per curve: its peak (%) and the "
+                       "p (GeV/c) where it lies above the top."),
+           curves={name: {"peak": info["peak"], "p_at_peak": info["x_peak"], "p_above_top": info["x_over"]}
+                   for name, info in clipped.items()},
+           **extra)
+
+
+def mark_curves(ax, curves: dict, top: float) -> dict:
+    """Carets where the drawn curves (name -> {"x", "y", "colour"}) leave the top; the clipped ones' facts by name."""
+    out = {}
+    for name, c in curves.items():
+        if len(c["x"]):
+            info = style.mark_curve_clipped(ax, c["x"], c["y"], top, c["colour"])
+            if info is not None:
+                out[name] = info
+    return out
 
 
 def _finish_axes(top, bot, top_label: str, bot_label: str, top_ylim: float, bot_ylim: float) -> None:
@@ -170,11 +208,19 @@ def _top(ctx: Context, ax, record: dict) -> float:
         if hi.size:
             peak = max(peak, float(hi.max()))
         record["series"][k] = {"x": x, "y": y, "lo": lo, "hi": hi, "drawn": drawn, "not_drawn": skipped}
-        record["fits"][k] = _draw_fit(ax, st, ctx.fits[k])
+        record["fits"][k] = _draw_fit(ax, st, ctx.fits[k], ctx.ss.positions.e)
     lit = style.LITERATURE[style.SPECIES_LITERATURE[ctx.sp.name]]
     # Named in the legend with its equation: an end label had to float away from the curve to clear the whiskers.
-    style.draw_literature(ax, lit, 5.0, 80.0, label_end=False)
+    lx, ly = style.draw_literature(ax, lit, 5.0, 80.0, label_end=False)
+    record["literature"] = {"x": lx, "y": ly, "colour": style.INK}
     return style.nice_top(peak)
+
+
+def _curves(record: dict) -> dict:
+    """The top panel's drawn curves by name: each fit (``fit:<series>``) and the literature curve."""
+    out = {f"fit:{k}": v for k, v in record["fits"].items() if len(v["x"])}
+    out["literature"] = record["literature"]
+    return out
 
 
 def build_main(ctx: Context):
@@ -193,7 +239,8 @@ def build_main(ctx: Context):
         record["ratio"][k] = {"x": x, "y": y, "lo": lo, "hi": hi, "drawn": drawn, "not_drawn": skipped}
     bot_y = style.nice_top(max(peak, 1.0))
     _finish_axes(top, bot, TOP_LABEL, "Ratio to\nenergy sum", top_y, bot_y)
-    record.update(top_ylim=top.get_ylim(), bottom_ylim=bot.get_ylim())
+    record.update(top_ylim=top.get_ylim(), bottom_ylim=bot.get_ylim(),
+                  clipped_curves=mark_curves(top, _curves(record), top_y))
     _legend(fig, style.LITERATURE[style.SPECIES_LITERATURE[ctx.sp.name]])
     return fig, record
 
@@ -215,7 +262,8 @@ def build_vs_literature(ctx: Context):
         record["ratio"][k] = {"x": x, "y": y, "lo": lo, "hi": hi, "drawn": drawn, "not_drawn": skipped}
     bot_y = style.nice_top(max(peak, 1.0))
     _finish_axes(top, bot, TOP_LABEL, f"Ratio to\n{lit.label} curve", top_y, bot_y)
-    record.update(top_ylim=top.get_ylim(), bottom_ylim=bot.get_ylim())
+    record.update(top_ylim=top.get_ylim(), bottom_ylim=bot.get_ylim(),
+                  clipped_curves=mark_curves(top, _curves(record), top_y))
     _legend(fig, lit)
     return fig, record
 
@@ -349,11 +397,14 @@ def make(sp: aggregates.Species, out_dir: Path, nb: numbers.Numbers) -> list[Pat
     out = Path(out_dir)
     ctx = prepare(sp)
     paths: list[Path] = []
-    fig, _rec = build_main(ctx)
+    fig, rec = build_main(ctx)
     paths += style.save(fig, out, f"f1_{sp.name}")
+    clipped = rec["clipped_curves"]
     fig, _rec = build_vs_literature(ctx)
     paths += style.save(fig, out, f"f1_{sp.name}_vs_literature")
     paths += style.terms_table(table_rows(ctx), TABLE_COLUMNS, out, f"f1_{sp.name}_fit_terms",
                                title=f"{sp.name}: fitted σ/E = a/√E ⊕ b")
     add_numbers(ctx, nb)
+    clipped_curve_numbers(nb, SLIDE, f"clipped_curves.{sp.name}", f"{sp.name}: curves cut at the top of the σ68 "
+                          "panel (both F1 variants)", clipped, species=sp.name)
     return paths

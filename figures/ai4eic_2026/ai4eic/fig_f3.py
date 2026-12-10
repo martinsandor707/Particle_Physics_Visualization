@@ -13,11 +13,15 @@ deposits in the card's three frame series. The frames only carry the colours: ``
 (orange) hw#1 and ``local`` (purple, recoloured to the deck's blue by the renderer) 60 layers. Each series is
 relabelled with its readout.
 
-**Intervals: a pair-cluster bootstrap.** Ê_A − E_A = −(Ê_B − E_B), so the two showers of a pair are not independent,
-and the card's i.i.d. intervals would be too narrow. They are replaced, before ``as_dict()``, by a percentile
-bootstrap that resamples pairs (``stats.cluster_quantiles`` for the median, ``stats.cluster_means`` of (Ê − E)² for
-the RMSE), 1,000 resamples, seed (42, 12, class index), one resample of the class's pairs shared by every readout and
-bin. Each cluster point is checked against calosrv's own point (relative 10⁻¹²); a mismatch raises.
+**Intervals: a two-way bootstrap over pairs and showers.** Ê_A − E_A = −(Ê_B − E_B), so the two showers of a pair are
+not independent, and the v3 test pairs reuse their showers (about two pairs per shower), so two pairs that share a
+shower are not independent either. The card's i.i.d. intervals would be too narrow on both counts. They are replaced,
+before ``as_dict()``, by the two-way bootstrap of ``stats`` (``cluster_quantiles`` for the median, ``cluster_means``
+of (Ê − E)² for the RMSE, both with ``showers``): 1,000 resamples of the class's pairs, seed (42, 12, class index),
+and 1,000 pigeonhole resamples of its showers, seed (42, 12, class index, 99), each shared by every readout and bin.
+The interval is the pair bootstrap's percentile interval widened to the dyadic-robust variance
+max(V_pig − 2·V_pair, V_pair) (``stats.summarise``). Each cluster point is checked against calosrv's own point
+(relative 10⁻¹²); a mismatch raises.
 
 **Gates count pairs.** A bin whose values come from fewer than 20 pairs carries no interval, so the card draws it
 faded (it fades exactly the points without an interval), and it does not set the y range (``drives_scale``). Each
@@ -45,7 +49,6 @@ from calosrv.encode.numbers import SIGNIFICANT, sig
 from calosrv.query import performance_bins as pb
 from calosrv.stats import median as cmedian
 from calosrv.stats import metrics as cmetrics
-from calosrv.stats.gaussian import t_quantile_975
 from calosrv.text import typographic
 
 from . import aggregates, numbers, schema, singles, stats
@@ -65,8 +68,8 @@ FRAME_READOUT: dict[str, str] = {"lab": "epic7", "trans": "hw1", "local": "60"}
 FRAMES: tuple[str, ...] = ("lab", "trans", "local")
 METRICS: tuple[str, ...] = ("median_rel", "rmse")
 QUANTITY_LABELS = {"median_rel": "Median |Ê − E|/E of the split deposit", "rmse": "RMSE of the split deposit"}
-#: The method tag of every interval this figure computes.
-METHOD = "pair_cluster_bootstrap"
+#: The method tag of every interval this figure computes (the card falls back to the quantity's ``interval`` text).
+METHOD = "two_way_bootstrap"
 #: The pairs gate: an interval and the y range need this many pairs.
 MIN_PAIRS = stats.MIN_N
 EDGES = stats.P_EDGES_FROM_0
@@ -76,9 +79,13 @@ MAE_REFERENCE = {"proton": {"60": 0.1232, "hw1": 0.1288, "epic7": 0.1364}}
 REL_TOL = 1e-12
 
 INTERVAL_TEXT = typographic(
-    f"95% percentile interval of a pair-cluster bootstrap: {stats.CLUSTER_REPLICATES:,} resamples of the class's "
-    "pairs with replacement, both showers of a pair kept together, one resample shared by every readout and bin, "
-    f"seed (42, 12, class index); from N_pairs ≥ {MIN_PAIRS}, none below")
+    f"95% interval of a two-way bootstrap: {stats.CLUSTER_REPLICATES:,} resamples of the class's pairs (both showers "
+    f"of a pair kept together) and {stats.CLUSTER_REPLICATES:,} of its showers (each pair weighted by its two showers' "
+    "draws), each shared by every readout and bin, seeds (42, 12, class index) and (42, 12, class index, 99); the "
+    "pair resamples' percentile interval widened to the dyadic-robust variance max(V_showers − 2·V_pairs, V_pairs), "
+    f"since pairs that share a shower covary; from N_pairs ≥ {MIN_PAIRS}, none below")
+#: The interval's short name, for notes.
+INTERVAL_SHORT = "two-way bootstrap over pairs and showers"
 
 
 def _render_module():
@@ -112,6 +119,15 @@ class ClassRows:
     bins: np.ndarray        # int, −1 for none
     true: np.ndarray        # E = Σ E·t
     split: dict[str, np.ndarray]    # readout -> Ê
+    #: (n, 2): each row's pair's two showers (``Species.dyads``); None: every pair's showers are its own.
+    dyads: np.ndarray | None = None
+    #: How the class's pairs share showers (``Species.reuse``), when known.
+    reuse: dict | None = None
+
+    def __post_init__(self) -> None:
+        if self.dyads is None:
+            p = np.asarray(self.pair, dtype=np.int64)
+            self.dyads = np.column_stack([2 * p, 2 * p + 1])
 
     @property
     def n(self) -> int:
@@ -150,7 +166,8 @@ def class_rows(sp: aggregates.Species, index: int) -> ClassRows:
     p = sp.slot("p")[slots]
     return ClassRows(name, index, lo, hi, slots, sp.pair_of_slot[slots], stats.bin_index(p, EDGES),
                      sp.slot("e_true_share")[slots],
-                     {r: sp.slot("e_split", r)[slots] for r in FRAME_READOUT.values()})
+                     {r: sp.slot("e_split", r)[slots] for r in FRAME_READOUT.values()},
+                     dyads=sp.dyads(slots), reuse=sp.reuse(slots))
 
 
 def _pairs_per_bin(valid: np.ndarray, pair: np.ndarray, bins: np.ndarray) -> np.ndarray:
@@ -160,7 +177,7 @@ def _pairs_per_bin(valid: np.ndarray, pair: np.ndarray, bins: np.ndarray) -> np.
     return out
 
 
-# ----------------------------------------------------------------------------------- the pair-cluster payload --
+# -------------------------------------------------------------------------------------- the two-way payload --
 
 @dataclass
 class ClassCard:
@@ -170,6 +187,8 @@ class ClassCard:
     report: pb.MomentumBinReport
     n_pairs: dict[str, dict[str, np.ndarray]]      # quantity -> frame -> per-bin pairs
     payload: dict[str, Any] = field(default_factory=dict)
+    #: quantity -> frame -> per-bin √(V/V_pair), the widening for shared showers (NaN without an interval).
+    inflation: dict[str, dict[str, np.ndarray]] = field(default_factory=dict)
 
 
 def _close(a: float | None, b: float | None) -> bool:
@@ -180,35 +199,45 @@ def _close(a: float | None, b: float | None) -> bool:
     return abs(a - b) <= REL_TOL * max(abs(a), abs(b), 1e-300)
 
 
-def _interval(value: float, reps: np.ndarray, n_pairs: int, label: str):
-    """(lo, hi, se) of the percentile interval from N_pairs ≥ 20, else None."""
-    if n_pairs < MIN_PAIRS or value is None or not np.isfinite(value):
-        return None
-    r = np.asarray(reps, dtype=np.float64)
-    r = r[np.isfinite(r)]
-    if r.size < 2:
-        return None
-    lo, hi = np.quantile(r, [(1.0 - stats.LEVEL) / 2.0, (1.0 + stats.LEVEL) / 2.0])
-    return cmetrics.Interval(float(lo), float(hi), METHOD, label), float(r.std(ddof=1))
+def _interval(value: float | None, reps: np.ndarray, n: int, n_pairs: int, label: str):
+    """One point's two-way interval: ((Interval, se, inflation), "") from N_pairs ≥ 20, else (None, why not).
+
+    ``reps`` is the point's two-way replicate set (2B); ``stats.summarise`` combines its halves and withholds the
+    interval where more than 2.5% of either half is undefined.
+    """
+    if value is None or not np.isfinite(value):
+        return None, ""
+    est = stats.summarise(value, reps, n, METHOD, n_pairs, two_way=True)
+    if est.lo is None or est.hi is None:
+        if n_pairs < MIN_PAIRS:
+            return None, f"N_pairs = {n_pairs}: no interval below N_pairs = {MIN_PAIRS} ({INTERVAL_SHORT})."
+        why = est.method.partition("; no interval: ")[2] or "no interval"
+        return None, typographic(f"No interval: {why} ({INTERVAL_SHORT}).")
+    return (cmetrics.Interval(float(est.lo), float(est.hi), METHOD, label), est.se, est.inflation), ""
 
 
 def build_card(rows: ClassRows) -> ClassCard:
-    """calosrv's report for one class, every median_rel and rmse interval replaced by the pair-cluster bootstrap."""
+    """calosrv's report for one class, every median_rel and rmse interval replaced by the two-way bootstrap."""
     report = pb.build(rows.columns(), bin_axis(), "energy", FRAMES, ("a",))
     seed = (42, 12, rows.index)
     readouts = [FRAME_READOUT[f] for f in FRAMES]
     cq = stats.cluster_quantiles([rows.rel(r) for r in readouts], cluster=rows.pair, bins=rows.bins,
-                                 n_bins=N_BINS, probs=(0.5,), replicates=stats.CLUSTER_REPLICATES, seed=seed)
+                                 n_bins=N_BINS, probs=(0.5,), replicates=stats.CLUSTER_REPLICATES, seed=seed,
+                                 showers=rows.dyads)
     sq = [rows.sq(r) for r in readouts]
     m_pt, m_reps, m_n = stats.cluster_means(sq, cluster=rows.pair, bins=rows.bins, n_bins=N_BINS,
-                                            replicates=stats.CLUSTER_REPLICATES, seed=seed)
-    label = f"95% pair-cluster bootstrap, B = {stats.CLUSTER_REPLICATES:,}, seed 42/12/{rows.index}"
+                                            replicates=stats.CLUSTER_REPLICATES, seed=seed, showers=rows.dyads)
+    label = (f"95% two-way bootstrap over pairs and showers, B = {stats.CLUSTER_REPLICATES:,} each, "
+             f"seed 42/12/{rows.index}")
     n_pairs: dict[str, dict[str, np.ndarray]] = {"median_rel": {}, "rmse": {}}
+    inflation: dict[str, dict[str, np.ndarray]] = {"median_rel": {}, "rmse": {}}
     for s, series in enumerate(report.series):
         frame = series.coord_system
         assert FRAME_READOUT[frame] == readouts[s], "calosrv's series order is the frames' order"
         n_pairs["median_rel"][frame] = cq.n_clusters[s].copy()
         n_pairs["rmse"][frame] = _pairs_per_bin(np.isfinite(sq[s]), rows.pair, rows.bins)
+        for q in METRICS:
+            inflation[q][frame] = np.full(N_BINS, np.nan)
         for b, p in enumerate(series.points):
             where = f"{rows.name} {readouts[s]} bin {b}"
             # median_rel
@@ -217,10 +246,11 @@ def build_card(rows: ClassRows) -> ClassCard:
                 raise RuntimeError(f"F3 {where}: cluster median {mr} (n {int(cq.n[s, b])}) differs from calosrv's "
                                    f"{p.median_rel.value} (n {p.median_rel.n})")
             ncl = int(cq.n_clusters[s, b])
-            got = _interval(mr, cq.replicates[s, b, 0], ncl, label)
-            note = "" if got is not None else (
-                "No values in this selection." if p.median_rel.value is None else
-                f"N_pairs = {ncl}: no interval below N_pairs = {MIN_PAIRS} (pair-cluster bootstrap).")
+            got, why = _interval(mr if np.isfinite(mr) else None, cq.replicates[s, b, 0], int(cq.n[s, b]), ncl,
+                                 label)
+            note = "" if got is not None else ("No values in this selection." if p.median_rel.value is None else why)
+            if got is not None:
+                inflation["median_rel"][frame][b] = got[2]
             p.median_rel = cmedian.MedianEstimate(p.median_rel.value, p.median_rel.n,
                                                   None if got is None else got[0], None, None, note)
             # rmse
@@ -230,13 +260,13 @@ def build_card(rows: ClassRows) -> ClassCard:
                 raise RuntimeError(f"F3 {where}: cluster RMSE {rm} (n {int(m_n[s, b])}) differs from calosrv's "
                                    f"{p.rmse.value} (n {p.rmse.n})")
             npr = int(n_pairs["rmse"][frame][b])
-            got = _interval(rm, np.sqrt(m_reps[s, b]), npr, label) if rm is not None else None
-            note = "" if got is not None else (
-                "No showers in this selection." if rm is None else
-                f"N_pairs = {npr}: no interval below N_pairs = {MIN_PAIRS} (pair-cluster bootstrap).")
+            got, why = _interval(rm, np.sqrt(m_reps[s, b]), int(m_n[s, b]), npr, label)
+            note = "" if got is not None else ("No showers in this selection." if rm is None else why)
+            if got is not None:
+                inflation["rmse"][frame][b] = got[2]
             p.rmse = cmetrics.Estimate(p.rmse.value, None if got is None else got[1],
                                        None if got is None else got[0], int(m_n[s, b]), note)
-    return ClassCard(rows, report, n_pairs)
+    return ClassCard(rows, report, n_pairs, inflation=inflation)
 
 
 # --------------------------------------------------------------------------------------------- the y range --
@@ -365,9 +395,12 @@ def _notes(rows: ClassRows) -> dict[str, str]:
             "showers with E ≤ 0 (counted in excluded.nonpositive_true); the RMSE keeps every finite (Ê, E)."),
         "calibration": "Ê and E are deposits in the same units; no calibration is applied.",
         "whiskers": (
-            "Every whisker is the 95% interval of the aggregate it sits on: a pair-cluster bootstrap, because "
-            "Ê_A − E_A = −(Ê_B − E_B) makes the two showers of a pair dependent. A point from fewer than "
-            f"{MIN_PAIRS} pairs has no interval and is drawn faded; a point of one shower is drawn as a dot."),
+            "Every whisker is the 95% interval of the aggregate it sits on: a two-way bootstrap over pairs and "
+            "showers, because Ê_A − E_A = −(Ê_B − E_B) makes the two showers of a pair dependent, and the test pairs "
+            "reuse their showers, so pairs that share a shower are dependent too. The pair resamples' percentile "
+            "interval is widened to the dyadic-robust variance (the factor is <q>_dyadic_inflation per point). A "
+            f"point from fewer than {MIN_PAIRS} pairs has no interval and is drawn faded; a point of one shower is "
+            "drawn as a dot."),
         "scale": (
             f"A point sets the y range from N_pairs = {MIN_PAIRS}. The range is shared by the three separation "
             "classes, so the panels compare directly. Weaker points above it are clipped, with their true values in "
@@ -412,60 +445,61 @@ def payload_of(card: ClassCard, y_max: dict[str, dict[str, Any]], drawn: str) ->
         s["drives_scale"] = [v >= MIN_PAIRS for v in npr[drawn]]
         s["median_rel_method"] = [METHOD if p.median_rel.interval is not None else None for p in series.points]
         s["rmse_method"] = [METHOD if p.rmse.interval is not None else None for p in series.points]
+        for q in METRICS:
+            f = card.inflation.get(q, {}).get(frame)
+            s[f"{q}_dyadic_inflation"] = ([None if not np.isfinite(v) else float(v) for v in f] if f is not None
+                                          else [None] * N_BINS)
     block["y_max"] = y_max
     block["thresholds"] = {"interval": MIN_PAIRS, "order_statistic": MIN_PAIRS, "scale": MIN_PAIRS,
                            "bootstrap": MIN_PAIRS, "counted_in": "pairs"}
     block["bootstrap"] = {
         "replicates": stats.CLUSTER_REPLICATES,
         "seed": [42, 12, rows.index],
+        "pigeonhole_seed": list(stats.pigeonhole_seed((42, 12, rows.index))),
         "seed_rule": ("numpy SeedSequence((42, 12, class index)), class index 0, 1, 2 for d0-20, d20-50, "
-                      "d500-1000; each replicate resamples the class's pairs with replacement, and every readout "
-                      "and bin of the class reads the same resample"),
-        "sampler": "pair-cluster bootstrap (ai4eic.stats.cluster_quantiles and cluster_means); percentile interval",
+                      "d500-1000: each replicate resamples the class's pairs with replacement; SeedSequence((42, 12, "
+                      "class index, 99)): each replicate resamples the class's showers with replacement and weights "
+                      "each pair by the product of its two showers' draws (the pigeonhole bootstrap). Every readout "
+                      "and bin of the class reads the same resamples"),
+        "sampler": ("two-way bootstrap (ai4eic.stats.cluster_quantiles and cluster_means with showers, "
+                    "ai4eic.stats.summarise): the pair resamples' percentile interval widened about the value by "
+                    "√(V/V_pair), V = max(V_pig − 2·V_pair, V_pair) the dyadic-robust variance"),
     }
     block["notes"] = _notes(rows)
     block["separation"] = {"class": rows.name, "d_lo_mm": rows.lo, "d_hi_mm": rows.hi, "n_showers": rows.n,
-                           "n_pairs": rows.n_pairs}
+                           "n_pairs": rows.n_pairs, "shower_reuse": rows.reuse}
     block["drawn_quantity"] = drawn
     return block
 
 
 # ------------------------------------------------------------------------------------------------- numbers --
 
-def _t_mean(values: np.ndarray, method: str) -> stats.Estimate:
-    """Mean with its Student-t 95% interval (SE = s/√n, ddof = 1); value from 2, interval from 20."""
-    x = stats.finite(values)
-    n = int(x.size)
-    if n < stats.MIN_REPORT_N:
-        return stats.Estimate(None, n=n, method=method)
-    m = float(x.mean())
-    if n < stats.MIN_N:
-        return stats.Estimate(m, n=n, method=method)
-    se = float(x.std(ddof=1)) / math.sqrt(n)
-    half = t_quantile_975(n - 1) * se
-    return stats.Estimate(m, m - half, m + half, se, n, method)
+def mae_w60_forms(sae: np.ndarray, e_tot: np.ndarray, showers: np.ndarray | None = None,
+                  seed=(42, 14)) -> tuple[stats.Estimate, stats.Estimate]:
+    """(A) the mean over pairs of sae/e_tot; (B) Σ sae / Σ e_tot. Both with the two-way bootstrap of ``stats``.
 
-
-def mae_w60_forms(sae: np.ndarray, e_tot: np.ndarray) -> tuple[stats.Estimate, stats.Estimate]:
-    """(A) the mean over pairs of sae/e_tot, Student-t; (B) Σ sae / Σ e_tot, calosrv's linearised ratio.
-
-    Pairs with e_tot > 0 and both sums finite only. Both are gated as everywhere: a value from 2, an interval from 20.
+    ``showers`` (n_pairs, 2): each pair's two showers (``Species.pair_dyads``); None counts every pair's showers as
+    its own. Pairs share showers, so neither a Student-t interval over pairs nor calosrv's linearised ratio (pairs as
+    independent clusters) would be wide enough. One set of resamples serves both forms: (B) is the ratio of the
+    replicates' means of sae and e_tot. Pairs with e_tot > 0 and both sums finite only. Both are gated as everywhere:
+    a value from 2 pairs, an interval from 20.
     """
     sae = np.asarray(sae, dtype=np.float64)
     e_tot = np.asarray(e_tot, dtype=np.float64)
+    k = np.arange(sae.size, dtype=np.int64)
+    dy = np.column_stack([2 * k, 2 * k + 1]) if showers is None else np.asarray(showers)
     ok = np.isfinite(sae) & np.isfinite(e_tot) & (e_tot > 0)
-    a, d = sae[ok], e_tot[ok]
+    a, d, dy = sae[ok], e_tot[ok], dy[ok]
     n = int(a.size)
-    form_a = _t_mean(a / d, f"Student-t 95% interval over pairs (ν = {max(n - 1, 0)}), SE = s/√n, ddof = 1")
-    r = cmetrics.ratio_estimate(float(a.sum()), float(d.sum()), float((a * a).sum()), float((d * d).sum()),
-                                float((a * d).sum()), n)
-    method = "linearised ratio of sums, pairs as clusters, Student-t 95% interval (calosrv metrics.ratio_estimate)"
-    if r.value is None or n < stats.MIN_REPORT_N:
-        form_b = stats.Estimate(None, n=n, method=method)
-    elif n < stats.MIN_N or r.interval is None:
-        form_b = stats.Estimate(float(r.value), n=n, method=method)
-    else:
-        form_b = stats.Estimate(float(r.value), float(r.interval.lo), float(r.interval.hi), r.se, n, method)
+    method_a = f"mean over pairs; {INTERVAL_SHORT}"
+    method_b = f"ratio of sums over pairs; {INTERVAL_SHORT}"
+    if n == 0:
+        return stats.Estimate(None, n=0, method=method_a), stats.Estimate(None, n=0, method=method_b)
+    pt, reps, _ = stats.cluster_means([a / d, a, d], cluster=np.arange(n), bins=np.zeros(n, np.int64), n_bins=1,
+                                      replicates=stats.CLUSTER_REPLICATES, seed=seed, showers=dy)
+    form_a = stats.summarise(float(pt[0, 0]), reps[0, 0], n, method_a, n, two_way=True)
+    form_b = stats.ratio_estimate(float(pt[1, 0]), reps[1, 0], float(pt[2, 0]), reps[2, 0], n, method_b, n,
+                                  two_way=True)
     return form_a, form_b
 
 
@@ -489,7 +523,8 @@ def add_numbers(sp: aggregates.Species, cards: Sequence[ClassCard], nb: numbers.
         rows = card.rows
         cq = stats.cluster_quantiles([rows.rel(r) for r in readouts], cluster=rows.pair,
                                      bins=np.zeros(rows.n, np.int64), n_bins=1, probs=(0.5,),
-                                     replicates=stats.CLUSTER_REPLICATES, seed=(42, 12, rows.index, 1))
+                                     replicates=stats.CLUSTER_REPLICATES, seed=(42, 12, rows.index, 1),
+                                     showers=rows.dyads)
         for s, r in enumerate(readouts):
             est = cq.quantile(s, 0, 0.5)
             nb.add(SLIDE, f"split_median_rel.{sname}.{rows.name}.{r}",
@@ -498,7 +533,8 @@ def add_numbers(sp: aggregates.Species, cards: Sequence[ClassCard], nb: numbers.
                    definition=(f"median over every shower of the pairs with {rows.lo:g} ≤ D < {rows.hi:g} mm (all p) "
                                "of |Ê − E|/E, Ê = Σ E·s the split deposit of this readout's segmentation network, "
                                "E = Σ E·t the true deposit, showers with E ≤ 0 left out; both showers of a pair "
-                               "pooled, so the interval resamples pairs."),
+                               "pooled, and pairs share showers, so the interval is the two-way bootstrap over "
+                               "pairs and showers."),
                    species=sname, readout=r, d_class=rows.name)
         nonpos = int(np.count_nonzero(~(np.isfinite(rows.true) & (rows.true > 0))))
         nb.add(SLIDE, f"split_excluded_e.{sname}.{rows.name}",
@@ -526,26 +562,35 @@ def add_numbers(sp: aggregates.Species, cards: Sequence[ClassCard], nb: numbers.
                 "and E = Σ E·t its true deposit, pairs with E ≤ 0 left out; median over ")
         for tag, sel, what in (("shared", shared, "the pairs with at least one shared tower (n_shared_towers > 0)"),
                                ("all", np.ones(sp.n_pairs, bool), "all pairs")):
-            est = stats.quantile_iid(v[sel], 0.5, seed=(42, 11, code))
+            idx = np.flatnonzero(sel)
+            cq = stats.cluster_quantiles([v[idx]], cluster=idx, bins=np.zeros(idx.size, np.int64), n_bins=1,
+                                         probs=(0.5,), replicates=stats.CLUSTER_REPLICATES, seed=(42, 11, code),
+                                         showers=sp.pair_dyads(idx))
+            est = cq.quantile(0, 0, 0.5)
             nb.add(SLIDE_SPLIT, f"smaller_split_error.{sname}.{r}.{tag}",
                    f"{sname} {schema.READOUT_LABELS[r]} median |Ê/E − 1| of the smaller shower, {what}", est,
                    unit="%", scale=100.0, n_pairs=est.n,
-                   definition=base + what + ". One value per pair, so the pairs are independent: exact bootstrap of "
-                                            f"the median, seed (42, 11, {code}).",
+                   definition=base + what + ". One value per pair, but pairs share showers, so the interval is the "
+                                            f"two-way bootstrap over pairs and showers, seeds (42, 11, {code}) and "
+                                            f"(42, 11, {code}, 99).",
                    species=sname, readout=r, subset=tag)
 
     # slides 11 and 14: MAE_w60
     e_tot = np.asarray(sp.pairs["e_tot"], dtype=np.float64)
     defn = ("MAE_w60 = the mean over pairs of Σ E|s − t| / Σ E over the pair's hit rows (s the readout's "
-            "segmentation share of a row, t the true share), with a Student-t 95% interval over pairs. The packer's "
-            "manifest check checks.mae_w60_from_rows_max (≤ 1e−6 between MAE_w60 recomputed from the rows and the "
-            "packer's final scoring) confirms the scoring used this per-pair mean.")
+            "segmentation share of a row, t the true share), with the 95% interval of the two-way bootstrap over "
+            "pairs and showers (pairs share showers). The packer's manifest check checks.mae_w60_from_rows_max "
+            "(≤ 1e−6 between MAE_w60 recomputed from the rows and the packer's final scoring) confirms the scoring "
+            "used this per-pair mean.")
     defn_b = ("MAE_w60 = Σ over pairs of Σ E|s − t| divided by Σ over pairs of Σ E: the ratio of sums, "
-              "reported beside the mean over pairs.")
+              "reported beside the mean over pairs, with the same two-way bootstrap (the ratio of each resample's "
+              "sums).")
     which = ("Both forms are reported; a slide quotes the one that matches Tamás's table to 1e−4 "
              "(README, MAE_w60), and neither until one does.")
+    dyads = sp.pair_dyads()
     for r in readouts:
-        form_a, form_b = mae_w60_forms(sp.pairs[f"sae__{r}"], e_tot)
+        form_a, form_b = mae_w60_forms(sp.pairs[f"sae__{r}"], e_tot, showers=dyads,
+                                       seed=(42, 14, singles.SERIES_CODE[r]))
         extra: dict[str, Any] = {"species": sname, "readout": r}
         ref = MAE_REFERENCE.get(sname, {}).get(r)
         if ref is not None:

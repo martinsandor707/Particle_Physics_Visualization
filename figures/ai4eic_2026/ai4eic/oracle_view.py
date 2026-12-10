@@ -9,7 +9,11 @@ pairs (G = 32). This module:
   normalisation; the energy fraction per layer is layer_frac_sum / M.
 - **gives every ratio its interval** (:meth:`Selection.jackknife`, :meth:`Selection.jackknife_vec`): the
   delete-one-group jackknife over the G pair groups (``stats.jackknife``), the left-out W being W − W_groups[g] summed
-  over the same classes. The interval is gated as everywhere: a value from 2 pairs, an interval from 20.
+  over the same classes, and over the G shower groups (W − W_touch_groups[g]: every pair touching the group left out),
+  combined into the dyadic-robust variance, since pairs that share a shower covary.
+- **gates on the pairs that mix** (:attr:`Selection.n_mixing`): a pair with no shared tower adds 0 to every W, so η,
+  the mixing shares and the seam importance rest on the pairs with one, not on M. They are reported from 2 such pairs
+  and drawn, with an interval, from 20. A per-pair mean (O60 / M, the energy fraction) is gated on M.
 - **names the partitions** of slides 13 and 14 (:func:`named_partitions`) and fixes their identity on every figure
   (:data:`NAMED_STYLE`, colours measured in :func:`colour_report`).
 
@@ -111,6 +115,10 @@ class Selection:
     Wg: np.ndarray              # (G, L + 1, L + 1)
     Mg: np.ndarray              # (G,)
     lfg: np.ndarray             # (G, L)
+    n_mixing: int = 0           # pairs with at least one shared tower: the only ones W rests on
+    Wt: np.ndarray | None = None    # (G, L + 1, L + 1) per shower group: every pair touching it
+    Mt: np.ndarray | None = None    # (G,)
+    lft: np.ndarray | None = None   # (G, L)
     notes: dict = field(default_factory=dict)
 
     @property
@@ -123,8 +131,8 @@ class Selection:
 
     @property
     def drawable(self) -> bool:
-        """At least :data:`stats.MIN_N` pairs: below that a class is not drawn (and is counted)."""
-        return self.M >= stats.MIN_N
+        """At least :data:`stats.MIN_N` pairs that mix: below that a class is not drawn (and is counted)."""
+        return self.n_mixing >= stats.MIN_N
 
     @property
     def energy_fraction(self) -> np.ndarray:
@@ -132,30 +140,52 @@ class Selection:
         return self.lf / self.M if self.M > 0 else np.full(self.lf.shape, np.nan)
 
     def loo(self, g: int) -> tuple[np.ndarray, int, np.ndarray]:
-        """W, M and the layer-fraction sum with group g left out."""
+        """W, M and the layer-fraction sum with pair group g left out."""
         return self.W - self.Wg[g], int(self.M - self.Mg[g]), self.lf - self.lfg[g]
+
+    def loo_touch(self, g: int) -> tuple[np.ndarray, int, np.ndarray]:
+        """W, M and the layer-fraction sum with every pair touching shower group g left out."""
+        return self.W - self.Wt[g], int(self.M - self.Mt[g]), self.lf - self.lft[g]
+
+    @property
+    def has_shower_groups(self) -> bool:
+        return self.Wt is not None
 
     def defined(self) -> bool:
         """O1 − O60 > 0: η is defined."""
         return self.M > 0 and partitions.o1(self.W) - partitions.o60(self.W) > 0
 
-    def jackknife(self, fn: Callable[[np.ndarray, int, np.ndarray], float], method: str = "") -> stats.Estimate:
-        """fn(W, M, lf) with its delete-one-group jackknife (NaN values are dropped by ``stats.jackknife``)."""
+    def jackknife(self, fn: Callable[[np.ndarray, int, np.ndarray], float], method: str = "",
+                  n: int | None = None) -> stats.Estimate:
+        """fn(W, M, lf) with its delete-one-group jackknife, dyadic-robust with the shower groups.
+
+        ``n`` gates it: the mixing pairs by default (η and every quantity of W); pass ``M`` for a mean over all pairs.
+        """
         full = _safe(fn, self.W, self.M, self.lf)
         loo = [_safe(fn, *self.loo(g)) for g in range(self.G)]
-        return stats.jackknife(full if np.isfinite(full) else None, loo, n=self.M, method=method)
+        touch = [_safe(fn, *self.loo_touch(g)) for g in range(self.G)] if self.has_shower_groups else None
+        return stats.jackknife(full if np.isfinite(full) else None, loo, n=self.n_mixing if n is None else n,
+                               method=method or self._method(), touch=touch)
 
-    def jackknife_vec(self, fn: Callable[[np.ndarray, int, np.ndarray], np.ndarray]) -> dict[str, np.ndarray]:
+    def jackknife_vec(self, fn: Callable[[np.ndarray, int, np.ndarray], np.ndarray],
+                      n: int | None = None) -> dict[str, np.ndarray]:
         """A vector-valued fn with an element-wise jackknife: value, lo, hi, se (NaN where not reported)."""
         full = np.asarray(fn(self.W, self.M, self.lf), dtype=np.float64)
         loo = np.stack([np.asarray(fn(*self.loo(g)), dtype=np.float64) for g in range(self.G)])
+        touch = (np.stack([np.asarray(fn(*self.loo_touch(g)), dtype=np.float64) for g in range(self.G)])
+                 if self.has_shower_groups else None)
+        gate = self.n_mixing if n is None else n
         out = {k: np.full(full.shape, np.nan) for k in ("value", "lo", "hi", "se")}
         for i in range(full.size):
-            e = stats.jackknife(full[i] if np.isfinite(full[i]) else None, loo[:, i], n=self.M)
+            e = stats.jackknife(full[i] if np.isfinite(full[i]) else None, loo[:, i], n=gate,
+                                method=self._method(), touch=None if touch is None else touch[:, i])
             for k in out:
                 v = getattr(e, k)
                 out[k][i] = np.nan if v is None else v
         return out
+
+    def _method(self) -> str:
+        return jackknife_method(self.G, self.has_shower_groups)
 
 
 def _safe(fn, *args) -> float:
@@ -169,17 +199,23 @@ def _safe(fn, *args) -> float:
 def _sum_classes(oracle: dict, classes: list[int], label: str) -> Selection:
     W = np.asarray(oracle["W"], dtype=np.float64)
     L1 = W.shape[-1]
+    L = L1 - 1
+    G = int(np.asarray(oracle["W_groups"]).shape[1])
     idx = list(classes)
+    touch = "W_touch_groups" in oracle
     if not idx:
-        G = int(np.asarray(oracle["W_groups"]).shape[1])
-        L = L1 - 1
+        zg = (np.zeros((G, L1, L1)), np.zeros(G, np.int64), np.zeros((G, L))) if touch else (None, None, None)
         return Selection(label, [], np.zeros((L1, L1)), 0, np.zeros(L), np.zeros((G, L1, L1)), np.zeros(G, np.int64),
-                         np.zeros((G, L)))
+                         np.zeros((G, L)), 0, *zg)
+
+    def summed(key, dtype=np.float64):
+        return np.asarray(oracle[key], dtype=dtype)[idx].sum(axis=0)
+
+    tg = ((summed("W_touch_groups"), summed("M_touch_groups", np.int64), summed("layer_frac_sum_touch_groups"))
+          if touch else (None, None, None))
     return Selection(label, idx, W[idx].sum(axis=0), int(np.asarray(oracle["M"])[idx].sum()),
-                     np.asarray(oracle["layer_frac_sum"], dtype=np.float64)[idx].sum(axis=0),
-                     np.asarray(oracle["W_groups"], dtype=np.float64)[idx].sum(axis=0),
-                     np.asarray(oracle["M_groups"])[idx].sum(axis=0).astype(np.int64),
-                     np.asarray(oracle["layer_frac_sum_groups"], dtype=np.float64)[idx].sum(axis=0))
+                     summed("layer_frac_sum"), summed("W_groups"), summed("M_groups", np.int64),
+                     summed("layer_frac_sum_groups"), int(summed("pairs_with_shared_tower", np.int64)), *tg)
 
 
 def select(oracle: dict, lo: float, hi: float | None) -> Selection:
@@ -255,8 +291,12 @@ def pm_text(e: stats.Estimate, nd: int = 3) -> str:
     return s + (f" ± < {10.0 ** -nd:.{nd}f}" if h < 0.5 * 10.0 ** -nd else f" ± {style.num(h, nd)}")
 
 
-def jackknife_method(G: int) -> str:
-    return f"95% delete-one-group jackknife ({G} groups of pairs)"
+def jackknife_method(G: int, shower_groups: bool = True) -> str:
+    if not shower_groups:
+        return (f"95% delete-one-group jackknife ({G} groups of pairs; these aggregates carry no shower groups, so "
+                "pairs that share a shower are treated as independent)")
+    return (f"95% delete-one-group jackknife, dyadic-robust: {G} groups of pairs and {G} of showers, variance "
+            "max(V_showers − V_pairs, V_pairs), since pairs that share a shower covary")
 
 
 def front_layers_holding(share: np.ndarray, level: float) -> int | None:

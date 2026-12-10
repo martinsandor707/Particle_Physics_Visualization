@@ -219,3 +219,27 @@ def test_numbers_files(tmp_path):
     assert d["numbers"][1]["available"] is False
     md = pm.read_text()
     assert "−1.23%" in md and "(406 pairs)" in md and "not available" in md and "## Slide 15" in md
+
+
+def test_counts_print_as_integers_and_a_withheld_interval_says_why(tmp_path):
+    nb = numbers.Numbers()
+    nb.add("6", "nd", "bins not drawn", 0, definition="bins with N < 20.")
+    nb.add("6", "big", "slots", np.int64(12345), definition="slots.")
+    nb.add("6", "frac", "a share", 0.5, unit="%", scale=100.0)
+    gone = stats.Estimate(0.25, n=500, method="two-way bootstrap; no interval: 3.0% of the replicates undefined",
+                          n_clusters=250)
+    nb.add("6", "gone", "a value without an interval", gone)
+    d = nb.as_dict()["numbers"]
+    assert d[0]["value"] == 0 and isinstance(d[0]["value"], int) and d[1]["value"] == 12345
+    assert d[2]["value"] == pytest.approx(50.0)
+    md = nb.markdown()
+    assert "| bins not drawn | 0 |" in md and "| slots | 12,345 |" in md and "| a share | 50.00% |" in md
+    assert "No interval: 3.0% of the replicates undefined." in md
+
+
+def test_a_curve_beside_an_undefined_sample_crosses_at_a_sample():
+    x = np.arange(6, dtype=float)
+    y = np.array([1.0, np.nan, 9.0, 9.0, 2.0, 1.0])
+    info = style.curve_clipped(x, y, 5.0)
+    assert all(np.isfinite(info["edge_x"]))
+    assert info["edge_x"][0] == 2.0 and info["edge_x"][1] == pytest.approx(3 + 4 / 7)

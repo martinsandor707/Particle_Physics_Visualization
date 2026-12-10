@@ -66,7 +66,8 @@ def test_energy_and_angle_points(pion_sp, pion):
 def test_only_close_pairs_enter(pion_sp, pion):
     d = pion_sp.slot("d")[pion.pos_slots]
     assert np.all(np.isfinite(d)) and np.all(d < 100)
-    assert pion.pos_slots.size == np.count_nonzero(pion_sp.d_class_mask(0, 100) & (pion_sp.slot("p") > 0))
+    assert pion.pos_slots.size == np.count_nonzero(pion_sp.d_class_mask(0, 100) & (pion_sp.slot("p") > 0)
+                                                   & (pion_sp.slot("e_vis") > 0))
 
 
 def test_perfect_centroid_gives_zero(pion_sp):
@@ -141,3 +142,29 @@ def test_numbers(pion_sp, pion):
     assert any(k.startswith("f7.depth.sigma68.pion") for k in byk)
     assert "f7.no_centroid.pion.60" in byk
     assert all(k.startswith("f7.") for k in byk)
+
+
+def test_an_empty_slot_is_counted_apart_from_lost_splits(pion_sp):
+    sp = copy.deepcopy(pion_sp)
+    base = fig_f7.prepare(pion_sp)
+    close = np.flatnonzero(sp.d_class_mask(0, 100) & (sp.slot("p") > 0) & (sp.slot("e_vis") > 0))
+    hit = close[:4]
+    sp.slots["e_vis"] = sp.slots["e_vis"].copy()
+    sp.slots["e_vis"][hit] = 0.0
+    for a in "xy":
+        sp.slots[f"c_true_{a}"] = sp.slots[f"c_true_{a}"].copy()
+        sp.slots[f"c_true_{a}"][hit] = np.nan          # no deposit, no true centroid
+    ctx = fig_f7.prepare(sp)
+    assert ctx.pos_empty == base.pos_empty + 4 and ctx.pos_slots.size == base.pos_slots.size - 4
+    assert not np.isin(hit, ctx.pos_slots).any()
+    for r in ctx.readouts:                               # not counted as a lost split
+        assert ctx.pos_missing[r].sum() == base.pos_missing[r].sum()
+    nb = numbers.Numbers()
+    fig_f7.add_numbers(ctx, nb)
+    assert {i.key: i for i in nb.items}["f7.empty_slots.pion"].value == ctx.pos_empty
+
+
+def test_position_intervals_are_two_way(pion):
+    assert pion.pos_cq.two_way
+    drawn = [e for r in pion.readouts for e in pion.est["position"][r] if e.lo is not None]
+    assert drawn and all(e.inflation is not None for e in drawn)

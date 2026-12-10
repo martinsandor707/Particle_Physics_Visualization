@@ -5,9 +5,10 @@ Per species ``f7_<species>``, three panels (1 x 3); ``f7_grid``, three rows x on
 - **Energy**: σ68(p̂/p − 1) in %, from the de-duplicated single showers (exactly F1's network points);
 - **Position**: R68, the 68% containment radius of the transverse centroid error after the segmentation network's
   split, in mm, absolute (detector) frame, over the shower slots whose pair has D < 100 mm (a fixed band, so the D mix
-  does not change with p), binned by the slot's own p. The interval is the pair-cluster bootstrap (both showers of a
-  pair are resampled together). A slot whose split deposit is <= 0 has no centroid: it is left out of that readout's
-  series and counted;
+  does not change with p), binned by the slot's own p. The interval is the two-way bootstrap over pairs and showers
+  (``stats``: both showers of a pair are resampled together, and the showers too, since the test pairs reuse them).
+  A slot whose split deposit is <= 0 has no centroid: it is left out of that readout's series and counted. A slot
+  with no visible deposit (an empty shower: no true centroid) is left out of every series and counted apart;
 - **Polar angle**: σ68(θ̂ − θ) in mrad, from the single showers.
 
 Marks at the bin position 1/⟨1/√p⟩², series dodged, one capped 95% whisker per point, markers only (no lines, no
@@ -43,7 +44,7 @@ YLABEL = {"energy": "σ68(p̂/p − 1) (%)",
           "angle": "σ68(θ̂ − θ) (mrad)"}
 EMPTY_TEXT = {"energy": "no bin reaches 20 showers", "position": "no bin reaches 20 pairs",
               "angle": "no bin reaches 20 showers"}
-WHISKER_LABEL = "95% interval: exact bootstrap; position: pair-cluster bootstrap"
+WHISKER_LABEL = "95% interval: exact bootstrap; position: bootstrap over pairs and showers"
 MARKER_SIZE = 6.0
 
 
@@ -67,12 +68,20 @@ class Context:
     pos_n_slots: np.ndarray   # (bins,) slots of the band in each bin
     pos_missing: dict = field(default_factory=dict)   # readout -> (bins,) slots without a centroid
     pos_cq: stats.ClusterQuantiles | None = None
+    pos_empty: int = 0        # band slots with a finite p > 0 but no visible deposit (no true centroid)
 
 
 def position_slots(sp: aggregates.Species, band=D_BAND) -> np.ndarray:
-    """Slots of the separation band [lo, hi) with a finite p > 0."""
+    """Slots of the separation band [lo, hi) with a finite p > 0 and a visible deposit (so a true centroid)."""
     p = sp.slot("p")
-    return np.flatnonzero(sp.d_class_mask(*band) & np.isfinite(p) & (p > 0))
+    return np.flatnonzero(sp.d_class_mask(*band) & np.isfinite(p) & (p > 0) & (sp.slot("e_vis") > 0))
+
+
+def empty_slots(sp: aggregates.Species, band=D_BAND) -> int:
+    """Slots of the band with a finite p > 0 but no visible deposit: no true centroid, so in no position series."""
+    p = sp.slot("p")
+    e = sp.slot("e_vis")
+    return int(np.count_nonzero(sp.d_class_mask(*band) & np.isfinite(p) & (p > 0) & ~(e > 0)))
 
 
 def centroid_error(sp: aggregates.Species, slots: np.ndarray, r: str) -> np.ndarray:
@@ -99,7 +108,7 @@ def prepare(sp: aggregates.Species) -> Context:
     positions = stats.bin_positions(p, bins, stats.P_EDGES)
     series = [centroid_error(sp, slots, r) for r in readouts]
     cq = stats.cluster_quantiles(series, cluster=sp.pair_of_slot[slots], bins=bins, n_bins=n_bins,
-                                 probs=(POSITION_PROB,), seed=(stats.SEED, SEED_TAG, 0))
+                                 probs=(POSITION_PROB,), seed=(stats.SEED, SEED_TAG, 0), showers=sp.dyads(slots))
     in_bin = bins >= 0
     n_slots = np.bincount(bins[in_bin], minlength=n_bins)[:n_bins]
     missing = {}
@@ -108,7 +117,7 @@ def prepare(sp: aggregates.Species) -> Context:
         missing[r] = n_slots - cq.n[i]
     return Context(sp, ss, readouts, res, angle, est, {"energy": ss.positions.e, "angle": ss.positions.e,
                                                         "position": positions.e}, n_bins, slots, bins, n_slots,
-                   missing, cq)
+                   missing, cq, empty_slots(sp))
 
 
 # ---------------------------------------------------------------------------------------------------- drawing --
@@ -248,8 +257,9 @@ def build_grid(ctxs: list[Context]):
 def _band_r68(sp, band, code: int):
     slots = position_slots(sp, band)
     series = [centroid_error(sp, slots, r) for r in sp.readouts]
-    cq = stats.cluster_quantiles(series, cluster=sp.pair_of_slot[slots], bins=np.zeros(slots.size, np.int64), n_bins=1,
-                                 probs=(POSITION_PROB,), seed=(stats.SEED, SEED_TAG, code))
+    cq = stats.cluster_quantiles(series, cluster=sp.pair_of_slot[slots], bins=np.zeros(slots.size, np.int64),
+                                 n_bins=1, probs=(POSITION_PROB,), seed=(stats.SEED, SEED_TAG, code),
+                                 showers=sp.dyads(slots))
     return slots, cq
 
 
@@ -275,8 +285,9 @@ def add_numbers(ctx: Context, nb: numbers.Numbers) -> None:
     # slide F7: R68 over all p, D < 100 mm
     slots, cq = _band_r68(sp, D_BAND, SEED_OVERALL)
     r_def = ("R68: the 68% quantile (type-7) of R = hypot(Δx, Δy), the split centroid against the true one, absolute "
-             "frame, over the shower slots of pairs with D < 100 mm and a finite p > 0; slots without a split "
-             "centroid (Ê ≤ 0) are left out. Interval: pair-cluster bootstrap.")
+             "frame, over the shower slots of pairs with D < 100 mm with a finite p > 0 and a visible deposit; "
+             "slots without a split centroid (Ê ≤ 0) are left out. Interval: two-way bootstrap over pairs and showers "
+             "(pairs share showers).")
     for i, r in enumerate(ctx.readouts):
         est = cq.quantile(i, 0, POSITION_PROB)
         nb.add(SLIDE, f"f7.position.r68.{sname}.{r}.D<100.all-p", f"{sname} {style.READOUT_STYLE[r].label} R68, "
@@ -295,13 +306,14 @@ def add_numbers(ctx: Context, nb: numbers.Numbers) -> None:
     # depth error (not drawn)
     series = [sp.slot("c_split_z", r)[slots] - sp.slot("c_true_z")[slots] for r in ctx.readouts]
     dcq = stats.cluster_quantiles(series, cluster=sp.pair_of_slot[slots], bins=np.zeros(slots.size, np.int64),
-                                  n_bins=1, seed=(stats.SEED, SEED_TAG, SEED_DEPTH))
+                                  n_bins=1, seed=(stats.SEED, SEED_TAG, SEED_DEPTH), showers=sp.dyads(slots))
     for i, r in enumerate(ctx.readouts):
         nb.add(SLIDE, f"f7.depth.sigma68.{sname}.{r}.D<100", f"{sname} {style.READOUT_STYLE[r].label} depth-error "
                "σ68, D < 100 mm", dcq.sigma68(i, 0), unit=" mm",
                definition="σ68 of c_split_z − c_true_z over the shower slots of pairs with D < 100 mm and a split "
                           "centroid. The summed readouts place a hit at its channel's centre, so this includes the "
-                          "readout's own depth quantisation. Interval: pair-cluster bootstrap. Not drawn.",
+                          "readout's own depth quantisation. Interval: two-way bootstrap over pairs and showers. "
+                          "Not drawn.",
                species=sname, series=r)
     # per-bin values with their N
     defs = {"energy": ("σ68 of p̂/p − 1, de-duplicated single showers", "%"),
@@ -329,7 +341,12 @@ def add_numbers(ctx: Context, nb: numbers.Numbers) -> None:
                "without a split centroid", int(miss.sum()),
                definition="shower slots of pairs with D < 100 mm in the 5–80 GeV/c bins whose split deposit Ê ≤ 0, "
                           "so the centroid is undefined; left out of this readout's R68.",
-               species=sname, series=r, per_bin=[int(x) for x in miss], n_slots_per_bin=[int(x) for x in ctx.pos_n_slots])
+               species=sname, series=r, per_bin=[int(x) for x in miss],
+               n_slots_per_bin=[int(x) for x in ctx.pos_n_slots])
+    nb.add(SLIDE, f"f7.empty_slots.{sname}", f"{sname}: D < 100 mm slots with no visible deposit", ctx.pos_empty,
+           definition="shower slots of pairs with D < 100 mm and a finite p > 0 whose visible deposit is 0: the "
+                      "shower has no true centroid, so the slot is in no readout's R68 (and not counted as Ê ≤ 0).",
+           species=sname)
 
 
 # ------------------------------------------------------------------------------------------------------ make --

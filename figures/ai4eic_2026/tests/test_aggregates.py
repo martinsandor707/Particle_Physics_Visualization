@@ -67,3 +67,27 @@ def test_load_species(agg):
     assert m.sum() == np.isfinite(sp.slots["d"]).sum()
     with pytest.raises(FileNotFoundError, match="pion"):
         aggregates.load(agg, "pion")
+
+
+def _keyed_species(keys_ab: list[tuple[int, int]]) -> aggregates.Species:
+    """Pairs whose showers are given as integer ids: one (p, θ, φ) key per id."""
+    ids = np.asarray(keys_ab, dtype=np.int64).ravel()
+    slots = {"event": np.repeat(np.arange(len(keys_ab)), 2), "p": 5.0 + ids.astype(np.float64),
+             "theta": 0.1 + 1e-3 * ids, "phi": -1.0 + 1e-3 * ids}
+    return aggregates.Species("proton", Path("."), {"readouts": ["60"]}, slots, {"event": np.arange(len(keys_ab))},
+                              {}, {})
+
+
+def test_shower_ids_dyads_and_reuse():
+    # shower 7 sits in three pairs, shower 2 in two; pair 3 holds the same shower twice
+    sp = _keyed_species([(7, 2), (7, 9), (2, 7), (4, 4)])
+    sid = sp.shower_id
+    assert sid[0] == sid[2] == sid[5] and sid[1] == sid[4] and sid[6] == sid[7]
+    assert np.unique(sid).size == 4
+    np.testing.assert_array_equal(sp.dyads(np.array([0, 1, 5])), [[sid[0], sid[1]]] * 2 + [[sid[4], sid[5]]])
+    np.testing.assert_array_equal(sp.pair_dyads(), sid.reshape(-1, 2))
+    r = sp.reuse()
+    # pair memberships: 7 -> 3, 2 -> 2, 9 -> 1, 4 -> 1 (pair 3 holds it twice and counts once)
+    assert r == {"pairs": 4, "showers": 4, "pairs_holding_one_shower_twice": 1, "showers_in_two_or_more_pairs": 2,
+                 "max_pairs_per_shower": 3, "mean_pairs_per_shower": 7 / 4, "sum_k2_over_sum_k": (9 + 4 + 1 + 1) / 7}
+    assert sp.reuse(np.array([2, 3]))["pairs"] == 1

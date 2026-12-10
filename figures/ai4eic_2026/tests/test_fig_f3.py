@@ -1,9 +1,8 @@
-"""F3: the split-deposit card per separation class, its pair-cluster intervals, its shared y range and its numbers."""
+"""F3: the split-deposit card per separation class, its two-way intervals, its shared y range and its numbers."""
 
 from __future__ import annotations
 
 import json
-import math
 import re
 import shutil
 from pathlib import Path
@@ -13,7 +12,6 @@ import pytest
 
 from ai4eic import aggregates, fig_f3, numbers, schema, stats
 from calosrv.query import performance_bins as pb
-from calosrv.stats.gaussian import t_quantile_975
 
 RENDER = bool(shutil.which("node") and shutil.which("rsvg-convert"))
 needs_render = pytest.mark.skipif(not RENDER, reason="node or rsvg-convert missing")
@@ -84,12 +82,14 @@ def test_labels_and_truthful_payload(cards):
         for s in p["series"]:
             assert "mae" not in s and "bias" not in s
         for q in fig_f3.METRICS:
-            assert "pair-cluster" in p["quantities"][q]["interval"]
+            assert "two-way bootstrap" in p["quantities"][q]["interval"]
         text = json.dumps(p["notes"], ensure_ascii=False)
         for stale in ("e1_bin", "Showers A and B are separate", "predict the momentum scale"):
             assert stale not in text
         assert p["bootstrap"]["replicates"] == stats.CLUSTER_REPLICATES
+        assert p["bootstrap"]["pigeonhole_seed"] == [42, 12, card.rows.index, stats.PIGEONHOLE_SEED_TAG]
         assert p["separation"]["class"] == card.rows.name
+        assert p["separation"]["shower_reuse"]["pairs"] == card.rows.n_pairs
 
 
 def test_pairs_gate(cards):
@@ -255,11 +255,10 @@ def test_split_family_against_numpy(proton):
         sae = proton.pairs[f"sae__{r}"].astype(float)
         et = proton.pairs["e_tot"].astype(float)
         x = sae / et
-        n = x.size
-        half = t_quantile_975(n - 1) * x.std(ddof=1) / math.sqrt(n)
         a = got[f"mae_w60.proton.{r}"]
         assert a.value == pytest.approx(x.mean(), rel=1e-12)
-        assert (a.lo, a.hi) == pytest.approx((x.mean() - half, x.mean() + half), rel=1e-10)
+        assert a.lo < a.value < a.hi and "two-way bootstrap" in a.method
+        assert a.extra["dyadic_inflation"] >= 1.0
         assert a.extra["reference"] == fig_f3.MAE_REFERENCE["proton"][r]
         b = got[f"mae_w60.proton.{r}.ratio_of_sums"]
         assert b.value == pytest.approx(sae.sum() / et.sum(), rel=1e-12)
@@ -279,7 +278,9 @@ def test_split_family_against_numpy(proton):
 def _tiny_species(e_true: np.ndarray, e_split: np.ndarray, d: np.ndarray, p: np.ndarray, smaller, sae, e_tot,
                   shared) -> aggregates.Species:
     n_pairs = len(d)
-    slots = {"event": np.repeat(np.arange(n_pairs), 2), "p": p, "d": np.repeat(d, 2), "e_true_share": e_true}
+    k = np.arange(2 * n_pairs, dtype=np.float64)
+    slots = {"event": np.repeat(np.arange(n_pairs), 2), "p": p, "d": np.repeat(d, 2), "e_true_share": e_true,
+             "theta": 0.1 + 1e-3 * k, "phi": -1.0 + 1e-3 * k}
     for r in ("60", "hw1", "epic7"):
         slots[f"e_split__{r}"] = e_split
     pairs = {"event": np.arange(n_pairs), "d": d, "smaller": np.asarray(smaller, np.int8),
@@ -330,3 +331,30 @@ def test_identical_split_gives_zero_error():
     assert fig_f3.smaller_split_error(sp, "hw1") == pytest.approx(np.zeros(n_pairs))
     a, b = fig_f3.mae_w60_forms(sp.pairs["sae__hw1"], sp.pairs["e_tot"])
     assert a.value == 0.0 and b.value == 0.0
+
+
+def test_shared_showers_widen_the_card_intervals():
+    """60 pairs drawn from 12 showers whose split errors are their own: the two-way interval widens, and says so."""
+    rng = np.random.default_rng(8)
+    n_pairs, n_showers = 60, 12
+    a = rng.integers(0, n_showers, n_pairs)
+    b = (a + rng.integers(1, n_showers, n_pairs)) % n_showers
+    shower = np.column_stack([a, b]).ravel()                       # each slot's shower
+    err = rng.normal(0.0, 0.2, n_showers)
+    true = 5.0 + shower.astype(float)
+    split = {r: true * (1.0 + err[shower] + rng.normal(0, 0.01, shower.size)) for r in ("epic7", "hw1", "60")}
+    pair = np.repeat(np.arange(n_pairs), 2)
+    bins = np.full(2 * n_pairs, 4, np.int64)
+    dyads = np.column_stack([a, b])[pair]
+    shared = fig_f3.ClassRows("d0-20", 0, 0.0, 20.0, np.arange(2 * n_pairs), pair, bins, true, split, dyads=dyads)
+    alone = fig_f3.ClassRows("d0-20", 0, 0.0, 20.0, np.arange(2 * n_pairs), pair, bins, true, split)
+    widths = []
+    for rows in (shared, alone):
+        card = fig_f3.build_card(rows)
+        card.payload = fig_f3.payload_of(card, fig_f3.shared_y_max([card])[0], "median_rel")
+        s = card.payload["series"][2]
+        assert s["median_rel"][4] is not None and s["median_rel_lo"][4] is not None
+        widths.append((s["median_rel_hi"][4] - s["median_rel_lo"][4], s["median_rel_dyadic_inflation"][4]))
+    (w_shared, f_shared), (w_alone, f_alone) = widths
+    assert f_shared > 1.5 and w_shared > 1.5 * w_alone
+    assert f_alone >= 1.0

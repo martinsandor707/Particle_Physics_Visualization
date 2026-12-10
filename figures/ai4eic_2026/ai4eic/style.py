@@ -216,8 +216,11 @@ def literature_handle(lit: Literature) -> Line2D:
 
 
 def draw_literature(ax, lit: Literature, e_lo: float, e_hi: float, *, percent: bool = True, label_end: bool = True,
-                    n: int = 200) -> None:
-    """The curve, ink and dotted, over [e_lo, e_hi], labelled at its right end with species and equation."""
+                    n: int = 200):
+    """The curve, ink and dotted, over [e_lo, e_hi], labelled at its right end with species and equation.
+
+    Returns the drawn (x, y), so the caller can mark where it leaves the top (:func:`mark_curve_clipped`).
+    """
     import numpy as np
     e = np.linspace(e_lo, e_hi, n)
     y = lit.sigma_over_e(e) * (100.0 if percent else 1.0)
@@ -225,6 +228,7 @@ def draw_literature(ax, lit: Literature, e_lo: float, e_hi: float, *, percent: b
     if label_end:
         ax.annotate(f"{lit.label}  {lit.equation}", (e[-1], y[-1]), xytext=(-4, 6), textcoords="offset points",
                     ha="right", va="bottom", fontsize=TICK_PT, color=INK)
+    return e, y
 
 
 def dodge(i: int, n: int) -> float:
@@ -274,6 +278,39 @@ def mark_clipped(ax, x: Iterable[float], top: float, colour: str) -> int:
         ax.plot(xs, [top] * len(xs), linestyle="none", marker="^", markersize=7, color=colour, clip_on=False,
                 zorder=5)
     return len(xs)
+
+
+def curve_clipped(x, y, top: float) -> dict | None:
+    """Where a drawn curve rises above ``top``: None when it stays inside, else where it meets the top edge and its
+    true peak. ``edge_x`` holds the crossings, interpolated linearly between the curve's samples (the peak's x when
+    the whole curve lies above)."""
+    x = np.asarray(x, dtype=np.float64)
+    y = np.asarray(y, dtype=np.float64)
+    over = np.isfinite(y) & (y > top * (1 + 1e-9))
+    if not over.any():
+        return None
+    edges = []
+    for i in np.flatnonzero(over[1:] != over[:-1]):
+        y0, y1 = y[i], y[i + 1]
+        if not (np.isfinite(y0) and np.isfinite(y1)):
+            # beside an undefined sample: the crossing is the sample above the top
+            edges.append(float(x[i + 1] if over[i + 1] else x[i]))
+            continue
+        f = (top - y0) / (y1 - y0) if y1 != y0 else 0.5
+        edges.append(float(x[i] + f * (x[i + 1] - x[i])))
+    k = int(np.nanargmax(np.where(np.isfinite(y), y, -np.inf)))
+    if not edges:
+        edges = [float(x[k])]
+    return {"edge_x": edges, "peak": float(y[k]), "x_peak": float(x[k]), "x_over": [float(x[over][0]),
+                                                                                    float(x[over][-1])]}
+
+
+def mark_curve_clipped(ax, x, y, top: float, colour: str) -> dict | None:
+    """A caret where a drawn curve leaves the top edge, as for a clipped point; returns :func:`curve_clipped`."""
+    info = curve_clipped(x, y, top)
+    if info is not None:
+        mark_clipped(ax, info["edge_x"], top, colour)
+    return info
 
 
 # --------------------------------------------------------------------------------------------------- output --

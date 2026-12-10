@@ -8,6 +8,10 @@ whose repeats differ is a collision: counted, and each distinct version kept.
 **Folds.** The energy-sum calibration is cross-fitted on two folds (``stats.cross_fit``). A shower's fold is a hash
 of its key alone (:func:`fold_of`), so the same shower takes the same fold, and so the same out-of-fold calibration,
 wherever it appears: in F1's single showers and in F6's pairs.
+
+**Pairs share showers.** The pair statistics' intervals resample showers as well as pairs (``stats``, the two-way
+bootstrap): :meth:`Species.shower_id` numbers the distinct keys, :meth:`Species.dyads` gives each row's pair's two
+showers, and :meth:`Species.reuse` says how much the pairs share them.
 """
 
 from __future__ import annotations
@@ -134,6 +138,50 @@ class Species:
     @cached_property
     def fold(self) -> np.ndarray:
         return fold_of(self.key)
+
+    @cached_property
+    def shower_id(self) -> np.ndarray:
+        """Each slot's shower: the index of its key (p, θ, φ) among the species' distinct keys (int64).
+
+        Two distinct showers under one key (a collision, ``Singles.collisions``) count as one here, which can only
+        add dependence to the intervals, never remove it.
+        """
+        if self.n_slots == 0:
+            return np.zeros(0, np.int64)
+        _, inv = np.unique(self.key, axis=0, return_inverse=True)
+        return inv.ravel().astype(np.int64)
+
+    def dyads(self, slots: np.ndarray) -> np.ndarray:
+        """(n, 2): the two showers (A, B) of each given slot's pair, the units of the two-way bootstrap."""
+        pair = self.pair_of_slot[np.asarray(slots, dtype=np.int64)]
+        return np.column_stack([self.shower_id[2 * pair], self.shower_id[2 * pair + 1]])
+
+    def pair_dyads(self, pairs: np.ndarray | None = None) -> np.ndarray:
+        """(n, 2): the two showers of each given pair (all pairs by default)."""
+        k = np.arange(self.n_pairs, dtype=np.int64) if pairs is None else np.asarray(pairs, dtype=np.int64)
+        return np.column_stack([self.shower_id[2 * k], self.shower_id[2 * k + 1]])
+
+    def reuse(self, slots: np.ndarray | None = None) -> dict:
+        """How the given slots' pairs (all by default) share showers: the dependence the two-way intervals count.
+
+        ``mean_pairs_per_shower`` = Σk/S over the S distinct showers, k the pairs holding each; ``sum_k2_over_sum_k``
+        = Σk²/Σk, the factor by which a shower's own variance enters a pair mean when its pairs covary fully (1 with
+        no reuse). A pair holding one shower twice (both slots with one key) counts once for it, and is counted in
+        ``pairs_holding_one_shower_twice``.
+        """
+        s = np.arange(self.n_slots) if slots is None else np.asarray(slots, dtype=np.int64)
+        pairs = np.unique(self.pair_of_slot[s])
+        dy = self.pair_dyads(pairs)
+        same = dy[:, 0] == dy[:, 1]
+        k = np.bincount(np.concatenate([dy[:, 0], dy[~same, 1]]))
+        k = k[k > 0]
+        tot = int(k.sum())
+        return {"pairs": int(pairs.size), "showers": int(k.size),
+                "pairs_holding_one_shower_twice": int(np.count_nonzero(same)),
+                "showers_in_two_or_more_pairs": int(np.count_nonzero(k > 1)),
+                "max_pairs_per_shower": int(k.max(initial=0)),
+                "mean_pairs_per_shower": float(tot / k.size) if k.size else None,
+                "sum_k2_over_sum_k": float((k.astype(np.float64) ** 2).sum() / tot) if tot else None}
 
     @cached_property
     def singles(self) -> Singles:

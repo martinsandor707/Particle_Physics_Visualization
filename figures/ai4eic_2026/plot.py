@@ -56,6 +56,16 @@ def _header(agg: Path, species: list[aggregates.Species]) -> str:
         lines.append(f"- {sp.name}: {sp.n_pairs:,} pairs ({sp.n_slots:,} shower slots), readouts "
                      f"{', '.join(sp.readouts)}" + (f"; checks failed: {', '.join(failed)}" if failed else "") +
                      (f"; limited to {sp.meta.get('limit_pairs'):,} pairs" if sp.meta.get("limited") else ""))
+        if sp.n_pairs:
+            r = sp.reuse()
+            twice = r["pairs_holding_one_shower_twice"]
+            jk = ("the oracle's jackknife over groups of pairs and of showers" if "W_touch_groups" in sp.oracle else
+                  "the oracle's jackknife over groups of pairs only (these aggregates have no shower groups)")
+            lines.append(f"  - showers shared between pairs: {r['showers']:,} distinct showers, "
+                         f"{r['mean_pairs_per_shower']:.2f} pairs per shower on average, at most "
+                         f"{r['max_pairs_per_shower']:,}; Σk²/Σk = {r['sum_k2_over_sum_k']:.2f} (1 without sharing)"
+                         + (f"; {twice:,} pairs hold one shower twice" if twice else "") +
+                         f". Pair intervals: the two-way bootstrap over pairs and showers, and {jk} (README).")
     return "\n".join(lines)
 
 
