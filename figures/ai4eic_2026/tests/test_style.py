@@ -117,10 +117,36 @@ def test_layout_check_ignores_undrawn_ticks_on_a_log_axis():
     assert style.layout_problems(fig) == []
 
 
+def test_subtitle_sits_under_the_title_without_a_second_reservation():
+    """The subtitle is placed in the room it reserves: under the title, above the panel titles, and the gap between
+    it and the panels is small (the title's own reservation is counted once)."""
+    fig, axes = style.new_figure(style.FULL, ncols=3)
+    for ax in axes:
+        ax.plot([0, 1], [0, 1])
+        ax.set_title("Two pions, D ≥ 500 mm")
+    style.suptitle(fig, "Pion energy resolution with a second particle in the detector")
+    sub = style.subtitle(fig, "Segmented visible-energy sum, single-pion calibration")
+    assert style.layout_problems(fig) == []
+    r = fig.canvas.get_renderer()
+    sup, sb = fig._suptitle.get_window_extent(r), sub.get_window_extent(r)
+    panel_top = max(ax.title.get_window_extent(r).y1 for ax in axes)
+    assert sup.y0 >= sb.y1 - 1.0 and sb.y0 > panel_top
+    assert sb.y0 - panel_top < 2.5 * sb.height
+
+
+def test_layout_check_sees_the_figure_title():
+    fig, ax = style.new_figure(style.HALF)
+    ax.plot([0, 1], [0, 1])
+    style.suptitle(fig, "a title far too long for a half-width figure, so that it runs off the right edge of the canvas")
+    assert any("figure title" in m and "leaves the canvas" in m for m in style.layout_problems(fig))
+
+
 def test_helpers():
     assert style.num(-1.234, 1) == "−1.2" and style.num(None) == "–" and style.num(float("nan")) == "–"
     assert style.d_label(0, 20) == "D < 20 mm" and style.d_label(500, None) == "D ≥ 500 mm"
-    assert style.d_label(20, 50) == "D 20–50 mm" and style.d_label(0, 100) == "D 0–100 mm"
+    assert style.d_label(20, 50) == "D 20–50 mm" and style.d_label(0, 100) == "D < 100 mm"
+    assert style.d_label(0, None) == "any D" and style.d_label(0, float("inf")) == "any D"
+    assert style.num(-0.04, 1) == "0.0" and style.num(-0.06, 1) == "−0.1" and style.num(-0.0) == "0.00"
     assert style.nice_top(0.37) == 0.4 and style.nice_top(11.0) == 12.0 and style.nice_top(0.0) == 1.0
     assert style.dodge(0, 3) == -0.6 and style.dodge(1, 3) == 0.0 and style.dodge(2, 4) == pytest.approx(0.3)
     lit = style.LITERATURE["pi"]

@@ -175,6 +175,27 @@ def suptitle(fig, text: str) -> None:
     fig.suptitle(text, x=0.01, ha="left", fontsize=TITLE_PT, color=INK)
 
 
+def subtitle(fig, text: str) -> matplotlib.text.Text:
+    """A smaller INK2 line under the suptitle (set by :func:`suptitle` first); call it after every other artist.
+
+    Constrained layout reserves room for the suptitle alone, so the line is placed under it and the layout's rect is
+    lowered by the line, counting the suptitle's own reservation once (the engine keeps it under the rect's top).
+    """
+    sub = fig.text(0.01, 0.0, text, ha="left", va="top", fontsize=LEGEND_PT, color=INK2)
+    fig.canvas.draw()
+    r = fig.canvas.get_renderer()
+    sup = fig._suptitle.get_window_extent(r)
+    h = sub.get_window_extent(r).height
+    fh = fig.bbox.height
+    sub.set_y((sup.y0 - 0.35 * h) / fh)
+    engine = fig.get_layout_engine()
+    reserved = fig._suptitle.get_tightbbox(r).height + 2.0 * engine.get()["h_pad"] * fig.dpi
+    axes_top = sup.y0 - 0.35 * h - 1.5 * h
+    engine.set(rect=(0.0, 0.0, 1.0, min(1.0, (axes_top + reserved) / fh)))
+    fig.canvas.draw()
+    return sub
+
+
 def legend_below(fig, handles: Sequence, labels: Sequence[str], ncol: int | None = None) -> None:
     fig.legend(handles, labels, loc="outside lower center", ncol=ncol or len(labels), frameon=False,
                fontsize=LEGEND_PT)
@@ -214,16 +235,18 @@ def num(v: float | None, nd: int = 2, unit: str = "") -> str:
     """A number for text, with U+2212 for its sign; an en dash for a missing one."""
     if v is None or (isinstance(v, float) and not math.isfinite(v)):
         return "–"
+    if round(v, nd) == 0:
+        v = 0.0                 # never "−0.0": a value that rounds to zero carries no sign
     s = f"{v:.{nd}f}".replace("-", MINUS)
     return f"{s}{unit}"
 
 
 def d_label(lo: float, hi: float | None) -> str:
-    """A separation class: "D 0–20 mm", "D ≥ 500 mm", "D < 100 mm"."""
+    """A separation class: "D 20–50 mm", "D ≥ 500 mm", "D < 100 mm" (from 0), "any D" (from 0, unbounded)."""
     if hi is None or not math.isfinite(hi):
-        return f"D ≥ {lo:g} mm"
+        return "any D" if lo <= 0 else f"D ≥ {lo:g} mm"
     if lo <= 0:
-        return f"D < {hi:g} mm" if hi < 100 else f"D 0–{hi:g} mm"
+        return f"D < {hi:g} mm"
     return f"D {lo:g}–{hi:g} mm"
 
 
@@ -268,11 +291,16 @@ def _drawn_texts(fig) -> list[tuple[matplotlib.text.Text, str]]:
     """The texts a reader sees: figure and axes texts, labels, titles, legends, table cells, and the tick labels of
     ticks inside each axis' view interval (matplotlib keeps label objects for ticks it does not draw)."""
     out: list[tuple[matplotlib.text.Text, str]] = []
+    seen: set[int] = set()
 
     def add(t, kind: str) -> None:
-        if t is not None and t.get_visible() and t.get_text().strip():
+        # The suptitle is also one of fig.texts: each text counts once.
+        if t is not None and id(t) not in seen and t.get_visible() and t.get_text().strip():
+            seen.add(id(t))
             out.append((t, kind))
 
+    for name in ("_suptitle", "_supxlabel", "_supylabel"):
+        add(getattr(fig, name, None), "figure title")
     for t in fig.texts:
         add(t, "figure text")
     for leg in fig.legends:
