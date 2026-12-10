@@ -121,6 +121,46 @@ def test_cluster_bootstrap_widens_for_correlated_pairs():
     assert "over pairs" in pairs.method and "over showers" in iid.method
 
 
+def test_cluster_estimates_are_gated_by_their_pairs():
+    """A pair-resampled quantity counts its pairs, the independent units: 30 showers in 15 pairs get a value and no
+    interval, as 15 independent showers would; 40 showers in 20 pairs get both."""
+    for n_pairs, has_interval in ((15, False), (20, True)):
+        v = np.abs(RNG.normal(size=2 * n_pairs))
+        cq = stats.cluster_quantiles([v], np.arange(v.size) // 2, np.zeros(v.size, np.int64), 1, replicates=200)
+        for est in (cq.quantile(0, 0, 0.5), cq.sigma68(0, 0)):
+            assert est.n == 2 * n_pairs and est.n_clusters == n_pairs and est.n_gate == n_pairs
+            assert est.value is not None
+            assert (est.lo is not None) is has_interval and est.weak is (not has_interval)
+            assert est.as_dict()["n_pairs"] == n_pairs
+        pt, reps = cq.sigma68_arrays()
+        r = stats.ratio_estimate(pt[0, 0], reps[0, 0], pt[0, 0], reps[0, 0], 2 * n_pairs, cq.method, n_pairs)
+        assert r.n_clusters == n_pairs and (r.lo is not None) is has_interval
+    single = stats.summarise(1.0, np.ones(100), 25, "iid")
+    assert single.n_clusters is None and single.n_gate == 25 and not single.weak
+    assert single.scaled(2.0).n_clusters is None
+    paired = stats.summarise(1.0, np.ones(100), 40, "pairs", n_clusters=20)
+    assert paired.scaled(-1.0).n_clusters == 20
+
+
+def test_fit_weights_count_a_clustered_bin_in_pairs():
+    """The pooled law se = c·ŷ/√N reads N_pairs for a pair-resampled bin: doubling every bin's showers at fixed
+    pairs leaves the fit unchanged."""
+    e = np.array([10.0, 20.0, 30.0, 40.0, 50.0])
+    x = 1 / np.sqrt(e)
+    r = np.sqrt((50 / np.sqrt(e)) ** 2 + 5.0 ** 2) / 100
+    pairs = np.array([400, 300, 200, 150, 100])
+    rel = 0.05 / np.sqrt(pairs / 100)
+
+    def ests(n):
+        return [stats.Estimate(v, v * 0.9, v * 1.1, v * k, int(m), "pairs", int(c))
+                for v, k, m, c in zip(r, rel, n, pairs)]
+
+    f1 = stats.fit_resolution(x, ests(2 * pairs))
+    f2 = stats.fit_resolution(x, ests(pairs + RNG.integers(0, 50, pairs.size)))
+    assert f1 is not None and f2 is not None
+    assert f1.a == pytest.approx(f2.a, rel=1e-12) and f1.b == pytest.approx(f2.b, rel=1e-12)
+
+
 def test_cluster_means_point_and_pairing():
     n = 500
     v = RNG.normal(size=n)

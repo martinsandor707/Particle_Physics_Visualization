@@ -141,7 +141,11 @@ def weighted_quantiles(v_sorted: np.ndarray, weights: np.ndarray, probs: Sequenc
 
 @dataclass(frozen=True)
 class Estimate:
-    """One reported number: its value, 95% interval and bootstrap SE (both from N ≥ 20), N and how it was made."""
+    """One reported number: its value, 95% interval and bootstrap SE (both from N ≥ 20), N and how it was made.
+
+    ``n_clusters`` is set where pairs were resampled (the cluster bootstrap): the number of pairs holding the ``n``
+    values. Such an estimate is gated by its pairs, the independent units, not by its showers.
+    """
 
     value: float | None
     lo: float | None = None
@@ -149,10 +153,16 @@ class Estimate:
     se: float | None = None
     n: int = 0
     method: str = ""
+    n_clusters: int | None = None
+
+    @property
+    def n_gate(self) -> int:
+        """The count the gates read: the pairs where pairs were resampled, else N."""
+        return self.n if self.n_clusters is None else self.n_clusters
 
     @property
     def weak(self) -> bool:
-        return self.n < MIN_N
+        return self.n_gate < MIN_N
 
     @property
     def drawable(self) -> bool:
@@ -173,25 +183,33 @@ class Estimate:
         lo, hi = sc(self.lo), sc(self.hi)
         if f < 0 and lo is not None:
             lo, hi = hi, lo
-        return Estimate(sc(self.value), lo, hi, None if self.se is None else self.se * abs(f), self.n, self.method)
+        return Estimate(sc(self.value), lo, hi, None if self.se is None else self.se * abs(f), self.n, self.method,
+                        self.n_clusters)
 
     def as_dict(self) -> dict:
         return {"value": self.value, "lo": self.lo, "hi": self.hi, "se": self.se, "n": self.n,
-                "weak": self.weak, "method": self.method}
+                "n_pairs": self.n_clusters, "weak": self.weak, "method": self.method}
 
 
-def summarise(value: float | None, replicates: np.ndarray | None, n: int, method: str) -> Estimate:
-    """An Estimate from a point value and its bootstrap replicates (NaN replicates dropped; interval from N ≥ 20)."""
-    if value is None or not np.isfinite(value) or n < MIN_REPORT_N:
-        return Estimate(None, n=int(n), method=method)
-    if replicates is None or n < MIN_N:
-        return Estimate(float(value), n=int(n), method=method)
+def summarise(value: float | None, replicates: np.ndarray | None, n: int, method: str,
+              n_clusters: int | None = None) -> Estimate:
+    """An Estimate from a point value and its bootstrap replicates (NaN replicates dropped).
+
+    A value from 2, an interval from 20, counted in pairs when ``n_clusters`` is given (the cluster bootstrap), else
+    in N.
+    """
+    ncl = None if n_clusters is None else int(n_clusters)
+    gate = int(n) if ncl is None else ncl
+    if value is None or not np.isfinite(value) or gate < MIN_REPORT_N:
+        return Estimate(None, n=int(n), method=method, n_clusters=ncl)
+    if replicates is None or gate < MIN_N:
+        return Estimate(float(value), n=int(n), method=method, n_clusters=ncl)
     r = np.asarray(replicates, dtype=np.float64)
     r = r[np.isfinite(r)]
     if r.size < 2:
-        return Estimate(float(value), n=int(n), method=method)
+        return Estimate(float(value), n=int(n), method=method, n_clusters=ncl)
     lo, hi = np.quantile(r, [(1.0 - LEVEL) / 2.0, (1.0 + LEVEL) / 2.0])
-    return Estimate(float(value), float(lo), float(hi), float(r.std(ddof=1)), int(n), method)
+    return Estimate(float(value), float(lo), float(hi), float(r.std(ddof=1)), int(n), method, ncl)
 
 
 @dataclass(frozen=True)
@@ -285,7 +303,8 @@ class ClusterQuantiles:
 
     def quantile(self, s: int, b: int, p: float) -> Estimate:
         i = self.prob_index(p)
-        return summarise(self.point[s, b, i], self.replicates[s, b, i], int(self.n[s, b]), self.method)
+        return summarise(self.point[s, b, i], self.replicates[s, b, i], int(self.n[s, b]), self.method,
+                         int(self.n_clusters[s, b]))
 
     def sigma68_arrays(self) -> tuple[np.ndarray, np.ndarray]:
         """(point (S, n_bins), replicates (S, n_bins, B)) of σ68 = (q84 − q16)/2."""
@@ -295,7 +314,7 @@ class ClusterQuantiles:
 
     def sigma68(self, s: int, b: int) -> Estimate:
         pt, reps = self.sigma68_arrays()
-        return summarise(pt[s, b], reps[s, b], int(self.n[s, b]), self.method)
+        return summarise(pt[s, b], reps[s, b], int(self.n[s, b]), self.method, int(self.n_clusters[s, b]))
 
     def resolution(self, s: int, b: int) -> Resolution:
         return Resolution(self.sigma68(s, b), self.quantile(s, b, 0.5))
@@ -413,13 +432,16 @@ def jackknife(full: float | None, leave_one_out, n: int, method: str = "") -> Es
 
 
 def ratio_estimate(num_point: float, num_reps: np.ndarray, den_point: float, den_reps: np.ndarray, n: int,
-                   method: str) -> Estimate:
-    """A paired ratio: the point ratio, and the percentile interval of the replicates' ratios."""
+                   method: str, n_clusters: int | None = None) -> Estimate:
+    """A paired ratio: the point ratio, and the percentile interval of the replicates' ratios.
+
+    ``n_clusters``: the pairs behind it, when pairs were resampled (they gate it, as in :func:`summarise`).
+    """
     if not (np.isfinite(num_point) and np.isfinite(den_point) and den_point > 0):
-        return Estimate(None, n=int(n), method=method)
+        return Estimate(None, n=int(n), method=method, n_clusters=None if n_clusters is None else int(n_clusters))
     with np.errstate(invalid="ignore", divide="ignore"):
         r = np.where(den_reps > 0, num_reps / den_reps, np.nan)
-    return summarise(num_point / den_point, r, n, f"paired {method}")
+    return summarise(num_point / den_point, r, n, f"paired {method}", n_clusters)
 
 
 # ---------------------------------------------------------------------------------------------------- bins --
@@ -596,7 +618,8 @@ class ResolutionFit:
 
 
 def fit_resolution(x_fit, values: Sequence[Estimate], use=None) -> ResolutionFit | None:
-    """Fit a/√E ⊕ b through the bins whose Estimate is drawable (N ≥ 20) with a κ, and where ``use`` is true.
+    """Fit a/√E ⊕ b through the bins whose Estimate is drawable (N ≥ 20, in pairs where pairs were resampled) with a
+    κ, and where ``use`` is true.
 
     Returns ``None`` below two such bins or when the solver finds no feasible face. A held term is exactly 0; its SE
     is ``None`` (it was not estimated). SEs are scaled by S (calosrv's ``quadrature_terms``).
@@ -607,10 +630,11 @@ def fit_resolution(x_fit, values: Sequence[Estimate], use=None) -> ResolutionFit
            if use[k] and est.drawable and est.value > 0 and est.kappa is not None and np.isfinite(x_fit[k])]
     if len(idx) < rfit.MIN_POINTS[rfit.FORM_QUADRATURE]:
         return None
-    scale = pooled_scale([values[k].n for k in idx], [values[k].kappa for k in idx])
+    # The pooled law se = c·ŷ/√N counts a cluster-bootstrapped bin in pairs, the units it was resampled in.
+    scale = pooled_scale([values[k].n_gate for k in idx], [values[k].kappa for k in idx])
     if scale is None:
         return None
-    n = np.array([values[k].n for k in idx], dtype=np.float64)
+    n = np.array([values[k].n_gate for k in idx], dtype=np.float64)
     fit = fit_constrained(x_fit[idx], [values[k].value for k in idx], n, scale.kappa(n))
     if fit is None:
         return None

@@ -1,0 +1,324 @@
+# AI4EIC 2026 figures from the v3 dashboard tables
+
+These scripts draw the figures and headline numbers that issue EgyipTomi425/particle#6 asks for in the AI4EIC talk
+at Duke (16 Dec 2026, draft `CalorimeterAIDukeNovitzky_draft.pdf`). They read the nine v3 dashboard tables, and
+they work without the dashboard holding the v3 data.
+
+They live outside `calosrv/`. They import a few pure pieces of it, such as the statistics, the fit solver and the
+D-frame sample checks, and never change it.
+
+| Figure | Slide | What | Drawn by |
+|---|---|---|---|
+| F1 | 6 (left) | σ/E against p: three networks, the calibrated energy sum, the literature curve, ratio panel | `plot.py`, matplotlib |
+| F2 | 11 | the dashboard's D-frame cards, far and close pairs | `dashboard_look/render_dframe.py`, the dashboard itself |
+| F3 | 12 | split-deposit error per 5-GeV/c bin, three separation panels | `plot.py`, the dashboard's own card builder (Node) |
+| F4 | 13 | the η landscape of all 13-channel partitions, with the named readouts | `plot.py`, matplotlib |
+| F5 | new (14) | which layers matter for two nearby showers, per separation class | `plot.py`, matplotlib |
+| F6 | 15 | two pions: ePIC 7 against hw#1 against 60 layers, ratio to the isolated pion | `plot.py`, matplotlib |
+| F7 | new | energy, position and angle resolution against p, per species and as a 3 × 3 | `plot.py`, matplotlib |
+| F8 | new | "good energy highlights the middle, good position the end" | **not drawn yet: its design is open** |
+
+The headline numbers of slides 6, 9, 11, 13, 14 and 15 are written to `numbers.json` and `numbers.md`, each with
+its definition, N and 95% interval.
+
+## Running
+
+There are two steps. The first runs where the data are, the second anywhere.
+
+```
+v3 tables (118.7 GB) --extract.py--> aggregates/ (MBs) --plot.py--> out/ (figures + numbers)
+                                         \--> <species>/dashboard_sample.parquet --render_dframe.py--> out/f2/
+```
+
+### 1. On the data server: `extract.py`
+
+It needs a checkout of this repository (for the `calosrv` imports) and [uv](https://docs.astral.sh/uv/). The
+script declares its own dependencies (numpy, pyarrow, duckdb).
+
+```bash
+# first, a small real sample: check the run time, the alignment and the checks, and look at the figures
+uv run figures/ai4eic_2026/extract.py --root /path/to/dashboard_v3 --out aggregates_sample/ --limit-pairs 2000
+
+# then the full run
+uv run figures/ai4eic_2026/extract.py --root /path/to/dashboard_v3 --out aggregates/ \
+    [--threads 16] [--memory-limit 32GB] [--temp-dir /scratch/duckdb] [--batch-rows 2000000]
+```
+
+- **Input.** `--root` holds the nine folders `v3_<species>_<readout>/`, for the species proton, pion and electron
+  and the readouts `60`, `hw1` and `epic7`. Each folder holds `part-NNNNN.parquet` and `_manifest.json`.
+  - The manifest is the only list of parts; nothing globs the folder.
+  - The tables are only read.
+- **How.** Per species, the three readouts are streamed together, row for row, in whole pairs.
+  - Before the pass, the three manifests must agree on rows, events and event range.
+  - Every batch checks that event, origin and cell agree across the readouts, and stops with an error if they do
+    not.
+  - hw#1 and ePIC 7 supply only their network columns.
+- **Output** (`--out`):
+  - `<species>/{showers,pairs,oracle,attention}.npz` and `<species>/meta.json`;
+  - `<species>/dashboard_sample.parquet`, slide 11's sample: up to 2,000 pairs per separation class
+    (`--sample-pairs`);
+  - `provenance.json`: every manifest, the script's commit and versions, run times and every check's result;
+  - `extract.log`.
+- **Checks.** Each check is reported in `provenance.json` and the log. A failed check does not stop the run; it
+  is named at the end.
+  - `energy_absolute_true` = p to 10⁻⁵ GeV, and `angle_absolute_true` = θ to 2 × 10⁻⁶ rad (calosrv's own ingest
+    tolerances);
+  - the stored centroid against one recomputed from the rows;
+  - the per-shower network columns constant within each shower;
+  - the oracle's direct O60 and O1 against its own sums.
+- **Exit code.** 0 when every species was written, 1 when a table cannot be read as the v3 layout describes it.
+- **Cost, measured on the laptop** on 3,000 synthetic proton pairs (5.26 M rows): 7.0 s, about 0.75 M rows of the
+  60-layer table per second end to end, peak RSS 3.3 GB at 2 M-row batches.
+  - Extrapolated to the real tables (1.72 × 10⁹ rows over the three species): about 40 minutes at that rate.
+  - **This is an extrapolation.** Real pairs hold more rows and more shared towers than the synthetic ones; the
+    `--limit-pairs 2000` run measures it.
+  - Memory follows `--batch-rows`: lower it if the server is short of memory.
+
+Copy `aggregates/` back (a few hundred MB at most, most of it the dashboard samples).
+
+### 2. Anywhere: `plot.py`
+
+```bash
+uv run figures/ai4eic_2026/plot.py --agg aggregates/ --out out/ \
+    [--species proton pion electron] [--figures f1 f3 f4 f5 f6 f7] [--f3-metric median_rel|rmse]
+```
+
+- **Needs:** uv, and for F3 Node (`node` on the path; ECharts is vendored at
+  `calosrv/static/js/vendor/echarts.min.js`) and `rsvg-convert`, which turns F3's SVG into its PNG. Without
+  either, F3 fails with a message saying so and the other figures are still drawn.
+- **Writes:**
+  - `out/<figure>/`: each figure as PDF, SVG and a 300-dpi PNG; F3 as the dashboard's own SVG and a PNG;
+  - a companion table `<figure>_fit_terms.{svg,png}` wherever a figure carries fits (below);
+  - `out/numbers.json` and `out/numbers.md`;
+  - `out/plot.log` and `out/written.json` (every file written, every failure).
+- **Exit code.** 0 when every figure was drawn, 1 when one failed (the others and the numbers are still written),
+  2 when the aggregates cannot be read.
+
+### 3. On the laptop: slide 11's D-frame cards (F2)
+
+```bash
+.venv/bin/python figures/ai4eic_2026/dashboard_look/render_dframe.py \
+    --sample proton=aggregates/proton/dashboard_sample.parquet --out out/f2 \
+    [--classes far:900:1100 close:0:80] [--scratch data/dev/scratch_ai4eic] [--keep-scratch]
+```
+
+- It runs in the repository's `.venv`, which has calosrv's dependencies and Playwright's Chromium.
+- **What it does:**
+  - It boots calosrv in a thread on a free port of its own, with a fresh data folder under
+    `data/dev/scratch_ai4eic/<species>/` and the sample as its seed.
+  - It opens the Physics page in the D-frame for each class, in the light theme, and saves the two cards.
+  - It uses no Docker: a running dashboard container, port 8000 and `data/calorimeter.duckdb` are never touched.
+- **The experiment** is always named `experiment_baseline`, which the picker shows as "Baseline (demonstration
+  dataset)". The saved cards do not show the picker.
+- **Two different renderings per card. Never put them side by side on one slide.**
+  - `f2_<species>_<class>_xy.png` and `_xz.png` are 3× screenshots of the cards as the dashboard shows them, with
+    the title, the "6 layers · 120 mm · ⟨D_entry⟩" line, the controls and the light theme's ramp. These match
+    today's slide 11.
+  - `f2_<species>_<class>_<panel>_export.svg` and `.png` are the card's own Export ("double column, 175 mm"): the
+    print figure, with the standard ramp on white and the plot area only.
+- `f2_<species>.json` records the events shown per class, the D range the page read back and the sample's
+  SHA-256.
+
+## Definitions
+
+- **Momentum bins.** 5-GeV/c bins [lo, lo + 5) for lo = 5 … 75, with p = 80 in the top bin; F3 also keeps 0–5.
+  - A bin is drawn at E = 1/⟨1/√p⟩², the dashboard's rule, so a bin on a fitted a/√E line sits on it.
+  - Markers of different series are dodged by ±0.6 GeV/c, which the figure says. The fits use the exact positions.
+  - **The 70–80 GeV/c bins sit at the training-range edge.** They are shaded, labelled "training-range edge (not
+    fitted)", and left out of every fit and summary.
+- **Resolution.** σ68(p̂/p − 1) with σ68 = (q84 − q16)/2, type-7 quantiles: Tamás's definition, used on slide 6.
+  - p̂ is the network's output, or for an energy sum the calibrated estimate f(deposit).
+  - The median response, median(p̂/p) − 1, is reported beside every σ68 in `numbers.json`. It is a bias σ68 does
+    not show; the bounded-range networks pull inward at the edges of their range.
+- **The energy sum's calibration f.** This is Tamás's `evis` rule: the median ln p in quantile bins of ln E_vis,
+  linearly interpolated, with min(400, max(20, N/50)) bins.
+  - Beyond the end bins, ln p̂ continues with slope 1, a constant response; Tamás's interpolation clamps there.
+    The showers this touches are counted.
+  - He calibrated on the training split, which these tables do not hold. Here f is cross-fitted on the
+    de-duplicated test showers: two folds split by a hash of the shower's (p, θ, φ), each shower calibrated by
+    the fold it is not in.
+  - F6 uses the same two out-of-fold calibrations, assigned by the same key. Its isolated pion is therefore
+    exactly F1's energy-sum curve, restricted to those showers.
+- **Single-shower samples (F1, F7's energy and angle).** The energy and angle networks ran on each shower alone,
+  so a shower repeated across pairs carries one prediction. These figures use the showers de-duplicated by
+  (p, θ, φ).
+  - A repeated key must carry the same E_vis, p̂ and θ̂. A key with differing values is a collision: counted,
+    and both kept.
+- **Split deposit.** Ê_A = Σ E·s over the pair's rows, Ê_B = E_tot − Ê_A, with s the segmentation network's A
+  share. It is per readout.
+  - **The split error (F3)** is |Ê − E|/E against the shower's true deposit E.
+  - **F6's split estimate** is f(Ê). A split deposit Ê ≤ 0 is a shower the split lost entirely: p̂ = 0, which stays
+    in σ68 and is counted.
+- **Position (F7).** R68 is the 68% containment radius of the transverse distance between the split centroid and
+  the true centroid, in mm.
+  - **The split centroid** weights the pair's rows by E·s (A) or E·(1 − s) (B). x and y are the tower's; z is
+    the readout channel's centre, the mean of its layers' stored z, because a summed readout does not know a
+    hit's layer.
+  - Where Ê ≤ 0 it is undefined, and it is counted as missing.
+  - **The sample.** It is measured on pairs with D < 100 mm, where the split matters. A fixed band keeps the
+    separation mix from drifting with p.
+- **Angle (F7).** σ68(θ̂ − θ) in mrad.
+- **Separation D** is `centroid_AB_distance`: the 3-D distance between the two showers' absolute-frame centroids.
+- **The overlap oracle (F4, F5).** It works on truth only, over the towers where both showers deposit.
+  - **W(i, j)** is the sum over pairs of Σ over shared towers of min(ΣE_A, ΣE_B)/E_tot for layers [i, j).
+  - **O(P)** sums W over a partition's 13 intervals; O60 = Σ W(l, l + 1), O1 = W(0, 60).
+  - **η** = (O − O60)/(O1 − O60): 0 at 60 layers, 1 for one channel.
+  - **The landscape** is an exact histogram of all C(59, 12) = 1,119,487,075,980 thirteen-channel partitions,
+    computed by a dynamic program over quantised partial costs (`ai4eic/partitions.py`). Each partition's bin is
+    exact to within 0.05 of a bin.
+  - **Seam importance** Δη_b = [W(b−1, b+1) − W(b−1, b) − W(b, b+1)]/(O1 − O60) is the η a readout loses by summing
+    layers b−1 and b.
+- **MAE_w60** is the energy-weighted error of the A share at 60-layer granularity, s against t per hit row. Two
+  forms are computed from the per-pair sums:
+  - the mean over pairs of ΣE|s − t|/ΣE, with a Student-t interval over pairs;
+  - the ratio of the sums over all pairs.
+  - **Which form is quoted.** The one that matches Tamás's table to 10⁻⁴; the other stays in the JSON.
+  - **About the manifest's check.** The packer's `checks.mae_w60_from_rows_max` is not an MAE. It is the largest
+    difference between MAE_w60 recomputed from the rows and the packer's final scoring, required ≤ 10⁻⁶. It
+    confirms that the scoring used the per-pair mean form.
+- **Literature curves.** π± σ/E = 27.2/√E ⊕ 1.0 and e± σ/E = 14.0/√E ⊕ 0.4 (σ/E in %, E in GeV), transcribed from
+  the deck's ECCE figure.
+  - **No interval is reported** for either curve, and none is drawn.
+  - They are drawn dotted, in ink: π± on the hadron figures, e± on the electron one.
+
+### Intervals and gates
+
+Every plotted aggregate carries a 95% interval. Which kind depends on what was resampled:
+
+| Sample | Interval | Used by |
+|---|---|---|
+| de-duplicated single showers | exact bootstrap of the quantiles, 2,000 replicates, seed 42 | F1, F7 energy and angle |
+| anything mixing the two showers of a pair (split errors, centroids, F6's ratios) | pair-cluster bootstrap, 1,000 resamples over pairs, paired across series and bins | F3, F6, F7 position |
+| oracle quantities (η, seam importance) | jackknife over 32 pair groups (a hash of the event number), Student-t with ν = 31 | F4, F5 |
+
+- **Why the pair-cluster bootstrap.** Ê_A − E_A = −(Ê_B − E_B), so the two showers of a pair are not independent.
+  Where pairs are resampled, N_pairs is recorded beside N_showers.
+- **Gates.**
+  - A value is reported from N = 2.
+  - An interval, a drawn mark and a fit need N ≥ 20 per bin. A weaker bin is not drawn and is counted.
+- **Ranges.** Axis ranges are set by points with N ≥ 20 only; a point beyond is marked at the edge and counted.
+  Bars and densities start at zero, and every ratio panel has a y = 1 rule.
+
+### Fits
+
+σ/E = a/√E ⊕ b, with a², b² ≥ 0. It is fitted in z = (σ/E)² against u = 1/E, as the dashboard's resolution card
+fits.
+
+- **The solver.** Weighted non-negative least squares by face enumeration, built from calosrv's own
+  `stats/resolution_fit.py` pieces: ν = n − free terms, the PDG scale factor S and the misfit rule are calosrv's.
+- **The weights** follow the dashboard's pooled law: se = c·ŷ/√N with c the median √N·SE/value over the fitted
+  bins. A bin's own error never weights it.
+- **What is reported.** a and b ± SE (scaled by S). A held term is exactly 0 and reads "b = 0 (held)".
+- **How a fit is drawn.**
+  - A misfit (S > 5) is drawn faded and said.
+  - A fit that did not converge is not drawn, and the figure says so.
+- **The terms are never drawn in the plot.** At slide sizes they would cover the curves. They go to `numbers.md`
+  and to the companion table image `<figure>_fit_terms.{svg,png}`, which a slide can place beside the plot.
+
+## Style
+
+- **The deck's matplotlib style** (Tamás's `v3_figures.py`): DejaVu Sans; ink `#0b0b0b`, secondary `#52514e`,
+  grid `#ecebe6` (y only), face `#fcfcfb`, spines `#c3c2b7`. The legend sits outside at the bottom.
+  - Type is set for projection, above his report sizes: ticks 11 pt, labels and legend 12 pt, titles 13 pt.
+    A test holds every figure to 11 pt or more.
+- **Readouts** keep one identity on every figure:
+
+  | Readout | Colour | Marker |
+  |---|---|---|
+  | 60 layers | blue `#2a78d6` | circle |
+  | hw#1 | orange `#d95f02` | square |
+  | ePIC 7 | green `#1b9e77` | diamond |
+  | energy sum | grey `#666666` | dashed line |
+
+  - Each clears 3:1 on white.
+  - Every pair is at least 14.6 CIEDE2000 apart under normal vision, deuteranopia and protanopia.
+  - The closest pairs are also told apart by marker or dash.
+- **Sizes** suit a 16:9 slide: 12.5 × 4.6 in full width, 6.2 × 4.6 in half width; F6 12.5 × 6.2 in; F7 12.5 × 4.2 in
+  per species, and its 3 × 3 version 12.5 × 8 in. PNGs are 300 dpi.
+- **Minus signs** are U+2212.
+- **Slides 11 and 12 take the dashboard's own look.**
+  - F3 is drawn by the dashboard's per-bin card builder, `calosrv/static/js/panels/perf_bins.js`, under its print
+    theme (`dashboard_look/perf_bins.mjs`). The only change is the 60-layer series' colour, from the dashboard's
+    purple to the deck's blue, made in the SVG.
+  - F2 is the dashboard itself.
+
+**The plot engine is an exception to the repository's CLAUDE.md.** Its list of approved Python engines (Plotly,
+Altair, Bokeh, HTML/JS) does not include matplotlib. Martin allowed matplotlib for these conference figures
+(2026-12-10), because the deck's existing figures are matplotlib. The dashboard's own look is reproduced where a
+slide shows the dashboard.
+
+## Deviations from the dashboard's rules
+
+These are recorded on purpose:
+
+- **F3 changes the card's intervals.** The card's i.i.d. intervals are replaced by the pair-cluster bootstrap,
+  since pooling A and B puts both showers of a pair in one series. A bin with N_pairs < 20 gets no interval and
+  is drawn faded, as the card draws any point without one.
+- **F7 prints no N per bin** on the plot: there is no room. Each bin's N, and N_pairs for position, is in
+  `numbers.json`.
+- **Fit terms** are in a companion table rather than on the plot (above).
+
+## The numbers (`numbers.json`, `numbers.md`)
+
+| Slide | Numbers |
+|---|---|
+| 6 | σ68 of the energy sum and of each network, and the gain, over 0–80, 5–80 and 5–70 GeV/c |
+| 9 | polar-angle σ68 per readout |
+| 11 | the "4.3%" family: median \|Ê/E − 1\| of the smaller shower over shared-tower pairs, and over all pairs; MAE_w60 per readout |
+| 13 | η of every named partition, with its jackknife interval |
+| 14 | MAE_w60 for 60 / hw#1 / ePIC 7 |
+| 15 | the "+x% vs single π" values per readout and separation class |
+
+- **Numbers the v3 tables cannot give** are listed as unavailable, with the reason. Today's slide 11 "was 21.4%"
+  and "−34%" compare with the old 3-D network, which v3 does not hold.
+- `numbers.md` opens with the aggregates' provenance: extract.py's commit, the run's dates, the pairs per species
+  and any check that failed.
+
+## Validation targets
+
+Tamás's v3 results, on 300,000 test showers. The single-shower figures should match them to within their
+intervals. The pairs may not sample p as the full test set does, so the comparison is made bin by bin as well as
+overall.
+
+| σ68(p̂/p − 1) | energy sum | 60 layers | hw#1 | ePIC 7 |
+|---|---|---|---|---|
+| proton | 19.39% | 7.68% | 8.36% | 8.61% |
+| pion | 19.05% | 8.10% | 8.71% | 8.92% |
+| electron | 7.90% | 4.41% | 4.84% | 5.36% |
+
+- **η.** hw#1 0.240 / 0.251 / 0.175 and ePIC 7 0.476 / 0.484 / 0.443 (proton / pion / electron). His values are
+  from the training pairs, so a difference of about 0.01 is expected.
+- **MAE_w60, proton.** 0.1232 / 0.1288 / 0.1364 (60 / hw#1 / ePIC 7), on the same test pairs.
+
+## Tests
+
+```bash
+uv run --no-project --with numpy,duckdb==1.5.5,pyarrow,matplotlib,pytest \
+    python -m pytest -q -p no:cacheprovider figures/ai4eic_2026/tests
+```
+
+- **The environment.** Use `--no-project`: a plain `uv run` would sync the repository's `.venv`, which lacks
+  pyarrow and matplotlib.
+- **What they cover:**
+  - every statistic against numpy or brute force;
+  - the streaming pass against batch size and readout misalignment;
+  - the oracle and its jackknife groups against per-pair brute force;
+  - the partitions' DP against brute force, and the landscape total of C(59, 12);
+  - the cluster bootstrap's pairing;
+  - the calibration's folds;
+  - the constrained fit against a grid;
+  - every figure's type size and colours.
+- **Where the data come from.** `synth.py` writes v3-like dataset folders (67 columns, manifests, whole pairs) for
+  every test, so the tests run without the real tables.
+- **The browser tests.** `test_render_dframe.py` runs in the repository's `.venv` (Playwright) and is skipped
+  elsewhere.
+- **The repository's own suite never runs these tests:** they sit outside its `testpaths`.
+
+## F8: open
+
+F8 is still open: "good energy highlights the middle of the shower, good position the end". Here "good" means
+the simulated-truth baseline, drawn in the absolute frame only.
+
+- **Waiting on a definition.** It is drawn last, once Martin settles what "highlight" means.
+- **The data are already collected.** `extract.py` collects F8's per-layer energy and attention sums and the
+  example showers now (`attention.npz`), so its design can change without a second server run.
