@@ -25,6 +25,7 @@ pairs again under normal vision, deuteranopia and protanopia (``ai4eic/colour.py
 
 from __future__ import annotations
 
+import logging
 import math
 from dataclasses import dataclass
 from pathlib import Path
@@ -252,8 +253,95 @@ def mark_clipped(ax, x: Iterable[float], top: float, colour: str) -> int:
 
 # --------------------------------------------------------------------------------------------------- output --
 
+LOG = logging.getLogger("ai4eic.style")
+
+#: The layout problems of every figure :func:`save` wrote in this process, by stem: overlapping or clipped text.
+#: Each is also logged as a warning, so a run on real data names any figure whose labels collide.
+LAYOUT_REPORT: dict[str, list[str]] = {}
+
+#: Two texts overlap when their boxes share more than this many display pixels in both directions.
+OVERLAP_TOLERANCE_PX = 1.0
+
+
+def _drawn_texts(fig) -> list[tuple[matplotlib.text.Text, str]]:
+    """The texts a reader sees: figure and axes texts, labels, titles, legends, table cells, and the tick labels of
+    ticks inside each axis' view interval (matplotlib keeps label objects for ticks it does not draw)."""
+    out: list[tuple[matplotlib.text.Text, str]] = []
+
+    def add(t, kind: str) -> None:
+        if t is not None and t.get_visible() and t.get_text().strip():
+            out.append((t, kind))
+
+    for t in fig.texts:
+        add(t, "figure text")
+    for leg in fig.legends:
+        for t in leg.get_texts():
+            add(t, "legend")
+        add(leg.get_title(), "legend title")
+    for ax in fig.axes:
+        if not ax.get_visible():
+            continue
+        for t in (ax.title, getattr(ax, "_left_title", None), getattr(ax, "_right_title", None)):
+            add(t, "title")
+        for t in ax.texts:
+            add(t, "text")
+        leg = ax.get_legend()
+        if leg is not None:
+            for t in leg.get_texts():
+                add(t, "legend")
+        for tab in ax.tables:
+            for cell in tab.get_celld().values():
+                add(cell.get_text(), "table cell")
+        if not ax.axison:
+            continue
+        add(ax.xaxis.label, "x label")
+        add(ax.yaxis.label, "y label")
+        for axis in (ax.xaxis, ax.yaxis):
+            lo, hi = sorted(axis.get_view_interval())
+            eps = 1e-9 * max(abs(lo), abs(hi), 1.0)
+            for tick in axis.get_major_ticks()[:len(axis.get_majorticklocs())]:
+                loc = tick.get_loc()
+                if loc is None or not (lo - eps <= loc <= hi + eps):
+                    continue
+                add(tick.label1, "tick")
+                add(tick.label2, "tick")
+    return out
+
+
+def layout_problems(fig) -> list[str]:
+    """Every pair of drawn texts whose boxes overlap, and every text that leaves the canvas.
+
+    The figure is drawn twice first: constrained layout makes room for a new text only on the draw after it sees it,
+    so one draw can report what the saved figure no longer has.
+    """
+    fig.canvas.draw()
+    fig.canvas.draw()
+    r = fig.canvas.get_renderer()
+    boxes = [(t, kind, t.get_window_extent(r)) for t, kind in _drawn_texts(fig)]
+    canvas = fig.bbox
+    tol = OVERLAP_TOLERANCE_PX
+    out = []
+    for t, kind, b in boxes:
+        if b.x0 < canvas.x0 - tol or b.y0 < canvas.y0 - tol or b.x1 > canvas.x1 + tol or b.y1 > canvas.y1 + tol:
+            out.append(f"{kind} {t.get_text()!r} leaves the canvas")
+    for i in range(len(boxes)):
+        ti, ki, a = boxes[i]
+        for j in range(i + 1, len(boxes)):
+            tj, kj, b = boxes[j]
+            if min(a.x1, b.x1) - max(a.x0, b.x0) > tol and min(a.y1, b.y1) - max(a.y0, b.y0) > tol:
+                out.append(f"{ki} {ti.get_text()!r} overlaps {kj} {tj.get_text()!r}")
+    return out
+
+
 def save(fig, out_dir: Path | str, stem: str) -> list[Path]:
-    """Write ``stem`` as PDF, SVG and a 300-dpi PNG; the files carry no date, so a rerun is byte-stable."""
+    """Write ``stem`` as PDF, SVG and a 300-dpi PNG; the files carry no date, so a rerun is byte-stable.
+
+    The layout is checked first (:func:`layout_problems`): problems are logged and kept in :data:`LAYOUT_REPORT`.
+    """
+    problems = layout_problems(fig)
+    LAYOUT_REPORT[stem] = problems
+    for msg in problems:
+        LOG.warning("%s: %s", stem, msg)
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     paths = []
@@ -284,7 +372,7 @@ def terms_table(rows: Sequence[Sequence[str]], columns: Sequence[str], out_dir: 
     apply()
     n = len(rows)
     width = max(4.5, 1.55 * len(columns))
-    fig = plt.figure(figsize=(width, 0.42 * (n + 1) + (0.5 if title else 0.15)), layout="constrained")
+    fig = plt.figure(figsize=(width, 0.3 * (n + 1) + (0.45 if title else 0.15)), layout="constrained")
     ax = fig.add_subplot()
     ax.axis("off")
     tab = ax.table(cellText=[list(r) for r in rows], colLabels=list(columns), loc="upper left", cellLoc="left",

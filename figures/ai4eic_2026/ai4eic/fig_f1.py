@@ -9,10 +9,11 @@ Two figures per species, plus a companion table of the fitted terms:
   bin's position (the curve has no reported interval, so the ratio's interval is the sigma68 interval over the curve);
 - ``f1_<species>_fit_terms``: the terms of every fit (never in the plot area or the legend).
 
-Encoding. Networks: marker (READOUT_STYLE) with a capped whisker, no line between points. The energy sum: a grey
-whisker with a small horizontal tick for its value (no marker shape), its fit dashed. The fit curves are thin, in the
-series' colour, over 5-70 GeV/c only; a misfit is drawn faded (alpha 0.35), a fit that did not converge is not drawn.
-The numbers are those of :mod:`singles`, so F6 and F7 quote the same ones.
+Encoding. Networks: marker (READOUT_STYLE) with a capped whisker, no line between points. The energy sum: a small
+grey dot with its whisker and a dashed fit, as the deck's "visible energy only" series. The fit curves are thin, in
+the series' colour, over 5-70 GeV/c only; a misfit is drawn faded (alpha 0.35), a fit that did not converge is not
+drawn. The literature curve is named in the legend with its equation, not by a label in the plot. The numbers are
+those of :mod:`singles`, so F6 and F7 quote the same ones.
 """
 
 from __future__ import annotations
@@ -36,6 +37,10 @@ REFERENCE = {
     "electron": {"sum": 7.90, "60": 4.41, "hw1": 4.84, "epic7": 5.36},
 }
 FIT_ALPHA_MISFIT = 0.35
+SUM_MARKER, SUM_MARKER_SIZE = "o", 4.2
+#: Each y label fits its own panel's height (a longer one ran into the other panel's label).
+TOP_LABEL = "σ68(p̂/p − 1) (%)"
+HEIGHT_RATIOS = [1.8, 1]
 FIT_E_LO, FIT_E_HI = 5.0, 70.0
 
 
@@ -106,8 +111,8 @@ def _errorbar(ax, st: style.SeriesStyle, x, y, lo, hi, is_sum: bool) -> None:
         return
     yerr = np.vstack([np.maximum(y - lo, 0), np.maximum(hi - y, 0)])
     if is_sum:
-        ax.errorbar(x, y, yerr=yerr, fmt="none", ecolor=st.colour, elinewidth=1.3, capsize=3, zorder=3)
-        ax.plot(x, y, linestyle="none", marker="_", markersize=9, markeredgewidth=1.6, color=st.colour, zorder=3)
+        ax.errorbar(x, y, yerr=yerr, fmt=SUM_MARKER, color=st.colour, markersize=SUM_MARKER_SIZE, elinewidth=1.3,
+                    capsize=3, linestyle="none", zorder=3)
     else:
         ax.errorbar(x, y, yerr=yerr, fmt=st.marker, color=st.colour, markersize=6.0 if st.marker != "D" else 5.2,
                     elinewidth=1.3, capsize=3, linestyle="none", zorder=4)
@@ -136,6 +141,7 @@ def _finish_axes(top, bot, top_label: str, bot_label: str, top_ylim: float, bot_
     bot.set_ylabel(bot_label)
     bot.set_xlabel("p [GeV/c]")
     bot.axhline(1.0, color=style.INK2, linewidth=0.9, zorder=1)
+    top.figure.align_ylabels([top, bot])
 
 
 def _legend(fig, lit: style.Literature) -> None:
@@ -143,7 +149,8 @@ def _legend(fig, lit: style.Literature) -> None:
     for k in SERIES_ORDER:
         st = _style(k)
         h = Line2D([], [], color=st.colour, linestyle=st.linestyle, linewidth=1.3,
-                   marker=None if k == "sum" else st.marker, markersize=6)
+                   marker=SUM_MARKER if k == "sum" else st.marker,
+                   markersize=SUM_MARKER_SIZE if k == "sum" else 6)
         handles.append(h)
         labels.append(st.label)
     handles += [style.literature_handle(lit), style.training_edge_handle()]
@@ -165,51 +172,27 @@ def _top(ctx: Context, ax, record: dict) -> float:
         record["series"][k] = {"x": x, "y": y, "lo": lo, "hi": hi, "drawn": drawn, "not_drawn": skipped}
         record["fits"][k] = _draw_fit(ax, st, ctx.fits[k])
     lit = style.LITERATURE[style.SPECIES_LITERATURE[ctx.sp.name]]
+    # Named in the legend with its equation: an end label had to float away from the curve to clear the whiskers.
     style.draw_literature(ax, lit, 5.0, 80.0, label_end=False)
-    top = style.nice_top(peak)
-    record["literature_label_y"] = _literature_label(ax, ctx, lit, record, top)
-    return top
-
-
-def _literature_label(ax, ctx: Context, lit: style.Literature, record: dict, top: float) -> float:
-    """The curve's end label (right-aligned at 80 GeV/c), moved to the first free height: the label spans about
-    p = 38-80 GeV/c, so it must clear every drawn whisker there (and the fit lines' heights are not data)."""
-    y_end = float(lit.sigma_over_e(80.0)) * 100.0
-    h = 0.075 * top
-    spans = []
-    for s in record["series"].values():
-        for x, lo, hi in zip(s["x"], s["lo"], s["hi"]):
-            if x >= 36.0:
-                spans.append((lo, hi))
-    cands = [y_end + 0.03 * top, y_end - 0.11 * top] + [f * top for f in (0.92, 0.84, 0.76, 0.68, 0.6, 0.52, 0.44,
-                                                                       0.36, 0.28, 0.2, 0.12, 0.05)]
-    chosen = cands[0]
-    for y in cands:
-        if y < 0.02 * top or y + h > top:
-            continue
-        if all(hi < y or lo > y + h for lo, hi in spans):
-            chosen = y
-            break
-    ax.text(79.0, chosen, f"{lit.label}  {lit.equation}", ha="right", va="bottom", fontsize=style.TICK_PT,
-            color=style.INK, zorder=6)
-    return chosen
+    return style.nice_top(peak)
 
 
 def build_main(ctx: Context):
     ss = ctx.ss
-    fig, (top, bot) = style.new_figure(style.HALF, nrows=2, sharex=True, gridspec_kw={"height_ratios": [2, 1]})
+    fig, (top, bot) = style.new_figure(style.HALF, nrows=2, sharex=True, gridspec_kw={"height_ratios": HEIGHT_RATIOS})
     record = {"kind": "main", "species": ctx.sp.name}
     top_y = _top(ctx, top, record)
     peak, record["ratio"] = 0.0, {}
     nets = [k for k in ctx.keys if k != "sum"]
-    for i, k in enumerate(nets):
-        x, y, lo, hi, drawn, skipped = _points(ctx, ctx.ratio_sum[k], i, len(nets), scale=1.0)
+    for k in nets:
+        # The top panel's dodge, so a readout sits at the same p in both panels.
+        x, y, lo, hi, drawn, skipped = _points(ctx, ctx.ratio_sum[k], ctx.keys.index(k), len(ctx.keys), scale=1.0)
         _errorbar(bot, _style(k), x, y, lo, hi, False)
         if hi.size:
             peak = max(peak, float(hi.max()))
         record["ratio"][k] = {"x": x, "y": y, "lo": lo, "hi": hi, "drawn": drawn, "not_drawn": skipped}
     bot_y = style.nice_top(max(peak, 1.0))
-    _finish_axes(top, bot, "σ/E = σ68(p̂/p − 1) (%)", "÷ energy sum", top_y, bot_y)
+    _finish_axes(top, bot, TOP_LABEL, "Ratio to\nenergy sum", top_y, bot_y)
     record.update(top_ylim=top.get_ylim(), bottom_ylim=bot.get_ylim())
     _legend(fig, style.LITERATURE[style.SPECIES_LITERATURE[ctx.sp.name]])
     return fig, record
@@ -218,7 +201,7 @@ def build_main(ctx: Context):
 def build_vs_literature(ctx: Context):
     ss = ctx.ss
     lit = style.LITERATURE[style.SPECIES_LITERATURE[ctx.sp.name]]
-    fig, (top, bot) = style.new_figure(style.HALF, nrows=2, sharex=True, gridspec_kw={"height_ratios": [2, 1]})
+    fig, (top, bot) = style.new_figure(style.HALF, nrows=2, sharex=True, gridspec_kw={"height_ratios": HEIGHT_RATIOS})
     record = {"kind": "vs_literature", "species": ctx.sp.name}
     top_y = _top(ctx, top, record)
     curve = lit.sigma_over_e(ss.positions.e)          # fraction, at each bin's position
@@ -231,7 +214,7 @@ def build_vs_literature(ctx: Context):
             peak = max(peak, float(hi.max()))
         record["ratio"][k] = {"x": x, "y": y, "lo": lo, "hi": hi, "drawn": drawn, "not_drawn": skipped}
     bot_y = style.nice_top(max(peak, 1.0))
-    _finish_axes(top, bot, "σ/E = σ68(p̂/p − 1) (%)", f"÷ {lit.label} literature", top_y, bot_y)
+    _finish_axes(top, bot, TOP_LABEL, f"Ratio to\n{lit.label} curve", top_y, bot_y)
     record.update(top_ylim=top.get_ylim(), bottom_ylim=bot.get_ylim())
     _legend(fig, lit)
     return fig, record

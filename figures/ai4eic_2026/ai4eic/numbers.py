@@ -57,15 +57,20 @@ class Numbers:
 
     def add(self, slide: str, key: str, label: str, est: Estimate | float | None, *, unit: str = "",
             definition: str = "", scale: float = 1.0, n: int | None = None, n_pairs: int | None = None,
-            note: str = "", **extra) -> Number:
-        """Record one number; an Estimate brings its interval, SE, N and method, multiplied by ``scale``."""
+            note: str = "", se: float | None = None, **extra) -> Number:
+        """Record one number; an Estimate brings its interval, SE, N, N_pairs and method, multiplied by ``scale``.
+
+        ``se``: the standard error of a plain value (a fit term), multiplied by ``scale`` too; markdown shows it as
+        ± SE where there is no interval.
+        """
         if isinstance(est, Estimate):
             e = est.scaled(scale)
-            item = Number(slide, key, label, e.value, unit, e.lo, e.hi, e.se, e.n if n is None else n, n_pairs,
-                          definition, e.method, note, True, extra)
+            item = Number(slide, key, label, e.value, unit, e.lo, e.hi, e.se, e.n if n is None else n,
+                          e.n_clusters if n_pairs is None else n_pairs, definition, e.method, note, True, extra)
         else:
             v = None if est is None else float(est) * scale
-            item = Number(slide, key, label, v, unit, n=n, n_pairs=n_pairs, definition=definition, note=note,
+            s = None if se is None or v is None else abs(float(se) * scale)
+            item = Number(slide, key, label, v, unit, se=s, n=n, n_pairs=n_pairs, definition=definition, note=note,
                           extra=extra)
         self.items.append(item)
         return item
@@ -105,7 +110,8 @@ class Numbers:
                 n = "" if i.n is None else f"{i.n:,}"
                 if i.n_pairs is not None:
                     n += f" ({i.n_pairs:,} pairs)"
-                interval = "" if i.lo is None else f"[{_fmt(i.lo)}, {_fmt(i.hi)}]{i.unit}"
+                interval = (f"[{_fmt(i.lo)}, {_fmt(i.hi)}]{i.unit}" if i.lo is not None else
+                            f"± {_fmt(i.se)}{i.unit} (SE)" if i.se is not None else "")
                 what = i.definition + (f" Interval: {i.method}." if i.method and i.lo is not None else "")
                 if i.note:
                     what += f" {i.note}"

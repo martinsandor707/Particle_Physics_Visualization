@@ -75,6 +75,33 @@ def test_save_writes_three_stable_files(tmp_path):
     assert (w, h) == (round(6.2 * 300), round(4.6 * 300))
 
 
+def test_layout_check_finds_overlaps_and_clipped_text_and_save_reports_them(tmp_path):
+    fig, ax = style.new_figure(style.HALF)
+    ax.plot([5, 80], [1, 2])
+    ax.set_xlabel("p [GeV/c]")
+    ax.set_ylabel("σ/E (%)")
+    assert style.layout_problems(fig) == []
+    ax.text(0.5, 0.5, "first label", transform=ax.transAxes)
+    ax.text(0.5, 0.5, "second label", transform=ax.transAxes)
+    fig.text(1.02, 0.5, "beyond the edge")   # a figure text: constrained layout never moves one
+    found = style.layout_problems(fig)
+    assert any("'first label' overlaps text 'second label'" in m for m in found)
+    assert any("figure text 'beyond the edge' leaves the canvas" in m for m in found)
+    style.save(fig, tmp_path, "crowded")
+    assert style.LAYOUT_REPORT["crowded"] == found
+
+
+def test_layout_check_ignores_tick_labels_matplotlib_does_not_draw():
+    """Locators may place ticks beyond the view limits; their label objects exist but are never drawn."""
+    fig, (top, bot) = style.new_figure(style.HALF, nrows=2, sharex=True)
+    for ax in (top, bot):
+        ax.plot([0, 80], [0, 1])
+        ax.set_xlim(0, 80)
+        ax.set_ylim(0, 1)
+    bot.set_xlabel("p [GeV/c]")
+    assert style.layout_problems(fig) == []
+
+
 def test_helpers():
     assert style.num(-1.234, 1) == "−1.2" and style.num(None) == "–" and style.num(float("nan")) == "–"
     assert style.d_label(0, 20) == "D < 20 mm" and style.d_label(500, None) == "D ≥ 500 mm"
@@ -89,6 +116,7 @@ def test_terms_table(tmp_path):
     paths = style.terms_table([["60 layers", "45.1 ± 1.2", "3.1 ± 0.4"], ["hw#1 (13 ch)", "48.0 ± 1.3", "0 (held)"]],
                               ["series", "a (%·√GeV)", "b (%)"], tmp_path, "f1_terms", title="a/√E ⊕ b")
     assert all(p.is_file() and p.stat().st_size > 0 for p in paths)
+    assert style.LAYOUT_REPORT["f1_terms"] == []
 
 
 def test_numbers_files(tmp_path):

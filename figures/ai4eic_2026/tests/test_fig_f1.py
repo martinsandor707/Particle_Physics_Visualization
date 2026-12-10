@@ -24,6 +24,8 @@ def test_files(synth_aggregates, tmp_path, name):
             assert f"{stem}.{ext}" in names
     assert all(p.exists() and p.stat().st_size > 0 for p in paths)
     assert any(i.key.startswith("sigma68.") for i in nb.items)
+    for stem in (f"f1_{name}", f"f1_{name}_vs_literature", f"f1_{name}_fit_terms"):
+        assert style.LAYOUT_REPORT[stem] == [], stem
 
 
 @pytest.mark.parametrize("builder", ("build_main", "build_vs_literature"))

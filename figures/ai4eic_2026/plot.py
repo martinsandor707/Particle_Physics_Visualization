@@ -72,6 +72,7 @@ def main(argv=None) -> int:
     a.out.mkdir(parents=True, exist_ok=True)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
                         handlers=[logging.StreamHandler(), logging.FileHandler(a.out / "plot.log", mode="w")])
+    logging.getLogger("fontTools").setLevel(logging.WARNING)   # the PDF backend's font subsetting, one line per table
     names = a.species or aggregates.available(a.agg)
     if not names:
         LOG.error("no aggregates under %s (run extract.py first)", a.agg)
