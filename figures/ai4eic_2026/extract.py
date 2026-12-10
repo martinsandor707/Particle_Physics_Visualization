@@ -185,6 +185,8 @@ def run_species(root: Path, out: Path, species: str, readouts: tuple[str, ...], 
             "limit_pairs": limit_pairs, "chunks": stats.chunks, "batch_rows": batch_rows,
             "d_edges_mm": [v if np.isfinite(v) else None for v in schema.D_EDGES_MM],
             "depth_quantiles": list(accum_showers.DEPTH_QUANTILES),
+            "oracle": {"n_groups": accum_oracle.N_GROUPS,
+                       "group_rule": "splitmix64(event_number ^ 0x41493445) mod n_groups (jackknife groups)"},
             "attention": {"networks": list(accum_attention.NETWORKS), "p_bin_gev": accum_attention.P_BIN_GEV,
                           "n_examples": n_examples, "seed": seed}}
     (dest / "meta.json").write_text(json.dumps(meta, indent=1))

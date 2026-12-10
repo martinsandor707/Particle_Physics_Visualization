@@ -255,3 +255,20 @@ def test_cross_fit_calibrates_each_fold_by_the_other():
     np.testing.assert_array_equal(ph[fold == 1], cf.f[0].p_hat(e[fold == 1]))
     with pytest.raises(ValueError):
         stats.fit_calibration(e[:10], p[:10])
+
+
+# ---------------------------------------------------------------------------------------------- jackknife --
+
+def test_jackknife_of_a_mean_is_the_standard_error():
+    """For a mean over equal groups the jackknife SE equals the SD of the group means / √G."""
+    groups = RNG.normal(3.0, 1.0, (32, 50))
+    full = groups.mean()
+    loo = np.array([np.delete(groups, g, axis=0).mean() for g in range(32)])
+    est = stats.jackknife(full, loo, n=groups.size)
+    want = groups.mean(axis=1).std(ddof=1) / math.sqrt(32)
+    assert est.se == pytest.approx(want, rel=1e-10)
+    from calosrv.stats.gaussian import t_quantile_975
+    assert est.hi - est.value == pytest.approx(t_quantile_975(31) * want, rel=1e-10)
+    assert "32 groups" in est.method
+    weak = stats.jackknife(full, loo, n=12)
+    assert weak.value == full and weak.lo is None

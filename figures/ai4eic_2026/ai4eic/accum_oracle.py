@@ -13,6 +13,13 @@ Sums are kept per fine separation class (``schema.D_EDGES_MM`` on ``centroid_AB_
 undefined D), so classes can be merged later: W (n_class + 1, 61, 61), upper triangle; the pair count M, pairs
 without a shared tower included at 0; the mean per-layer fraction of E_tot (sum over pairs).
 
+**Groups, for intervals.** η, the per-layer mixing and the seam importance are ratios of sums over pairs, so their
+uncertainty cannot be read from the sums alone. Every sum is therefore also kept per group of pairs:
+``W_groups`` (n_class + 1, G, 61, 61), ``M_groups`` and ``layer_frac_sum_groups``, with G = :data:`N_GROUPS` and a
+pair's group a splitmix64 hash of its event number (independent of the chunking). Pairs are independent, so the
+groups are, and a delete-one-group jackknife over them (``stats.jackknife``) gives any such quantity its standard
+error. ``W`` is the sum of ``W_groups`` over the groups.
+
 Two independent checks of the W sums, per pair, as Tamás's ``oracle.py`` computes them:
 
 - O60_m = Σ_cells min(E_A, E_B) / E_tot, matching each cell's A row to its B row by ``cellID``, not by the
@@ -25,7 +32,21 @@ from __future__ import annotations
 import numpy as np
 
 from . import schema
+from .accum_attention import splitmix64
 from .chunk import PairChunk
+
+#: Groups of pairs kept apart for the jackknife (see the module docstring).
+N_GROUPS = 32
+#: Seed of the group hash.
+GROUP_SEED = 0x41493445
+
+
+def pair_group(event: np.ndarray, n_groups: int = N_GROUPS) -> np.ndarray:
+    """The jackknife group of each pair: splitmix64(event ^ seed) mod n_groups (int64)."""
+    e = np.asarray(event).astype(np.int64).astype(np.uint64)
+    with np.errstate(over="ignore"):
+        h = splitmix64(e ^ np.uint64(GROUP_SEED))
+    return (h % np.uint64(n_groups)).astype(np.int64)
 
 
 def _bc(idx, w, m):
@@ -49,17 +70,19 @@ def interval_minima(pa: np.ndarray, pb: np.ndarray) -> np.ndarray:
 
 
 class OracleAccumulator:
-    def __init__(self, n_layers: int = schema.N_LAYERS, d_edges=schema.D_EDGES_MM, block: int = 2000):
+    def __init__(self, n_layers: int = schema.N_LAYERS, d_edges=schema.D_EDGES_MM, block: int = 2000,
+                 n_groups: int = N_GROUPS):
         self.L = int(n_layers)
         self.d_edges = tuple(float(v) for v in d_edges)
         self.n_class = len(self.d_edges) - 1
         k = self.n_class + 1
+        self.G = int(n_groups)
         self.block = int(block)
-        self.W = np.zeros((k, self.L + 1, self.L + 1))
-        self.M = np.zeros(k, np.int64)
+        self.Wg = np.zeros((k * self.G, self.L + 1, self.L + 1))
+        self.Mg = np.zeros(k * self.G, np.int64)
         self.o60_sum = np.zeros(k)
         self.o1_sum = np.zeros(k)
-        self.layer_frac_sum = np.zeros((k, self.L))
+        self.layer_frac_g = np.zeros((k * self.G, self.L))
         self.shared_pairs = np.zeros(k, np.int64)
         self.shared_towers = 0
         self._pairs: list[dict[str, np.ndarray]] = []
@@ -85,6 +108,7 @@ class OracleAccumulator:
         d = ch.pair_value("centroid_AB_distance")
         cls = self._class(d)
         self.checks["pairs_without_d"] += int(np.count_nonzero(cls == self.n_class))
+        cg = cls * self.G + pair_group(ch.pair_value("event_number"), self.G)
 
         # towers of each pair
         nt = ch.lattice.n_towers
@@ -111,7 +135,7 @@ class OracleAccumulator:
 
         # mean per-layer fraction of E_tot
         lf = _bc(pid * L + ch.layer, E, P * L).reshape(P, L) * inv_tot[:, None]
-        np.add.at(self.layer_frac_sum, cls, lf)
+        np.add.at(self.layer_frac_g, cg, lf)
 
         # W from the shared towers' profiles
         g = int(shared.sum())
@@ -122,17 +146,18 @@ class OracleAccumulator:
             pa = _bc(gi * L + lay, np.where(bs, 0.0, es), g * L).reshape(g, L)
             pb = _bc(gi * L + lay, np.where(bs, es, 0.0), g * L).reshape(g, L)
             gp = gpair[shared]
-            w, gc = inv_tot[gp], cls[gp]
-            k = self.n_class + 1
+            w, gc = inv_tot[gp], cg[gp]
             for b0 in range(0, g, self.block):
                 b1 = min(g, b0 + self.block)
-                m = interval_minima(pa[b0:b1], pb[b0:b1]).reshape(b1 - b0, -1)
-                wm = np.zeros((k, b1 - b0))
-                wm[gc[b0:b1], np.arange(b1 - b0)] = w[b0:b1]
-                self.W += (wm @ m).reshape(k, L + 1, L + 1)
+                m = interval_minima(pa[b0:b1], pb[b0:b1]).reshape(b1 - b0, -1) * w[b0:b1, None]
+                # Sum the towers of each (class, group) cell: sorted, then one reduceat (sparse, not a one-hot matmul).
+                order = np.argsort(gc[b0:b1], kind="stable")
+                keys = gc[b0:b1][order]
+                uniq, start = np.unique(keys, return_index=True)
+                self.Wg[uniq] += np.add.reduceat(m[order], start, axis=0).reshape(uniq.size, L + 1, L + 1)
             self.shared_towers += g
 
-        self.M += np.bincount(cls, minlength=self.n_class + 1)
+        self.Mg += np.bincount(cg, minlength=self.Mg.size)[:self.Mg.size]
         self.o60_sum += _bc(cls, o60, self.n_class + 1)
         self.o1_sum += _bc(cls, o1, self.n_class + 1)
         self.shared_pairs += np.bincount(cls[n_shared > 0], minlength=self.n_class + 1)
@@ -141,8 +166,11 @@ class OracleAccumulator:
 
     def finish(self) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray], dict]:
         """(oracle arrays, per-pair arrays, checks)."""
-        W = np.triu(self.W, k=1)
-        L = self.L
+        k, G, L = self.n_class + 1, self.G, self.L
+        Wg = np.triu(self.Wg, k=1).reshape(k, G, L + 1, L + 1)
+        W = Wg.sum(axis=1)
+        M = self.Mg.reshape(k, G)
+        lfg = self.layer_frac_g.reshape(k, G, L)
         o60_w = np.array([np.trace(W[c], offset=1) for c in range(W.shape[0])])
         o1_w = W[:, 0, L].copy()
 
@@ -154,10 +182,12 @@ class OracleAccumulator:
         checks["max_rel_o60_direct_minus_w"] = rel(o60_w, self.o60_sum)
         checks["max_rel_o1_direct_minus_w"] = rel(o1_w, self.o1_sum)
         checks["shared_towers"] = int(self.shared_towers)
-        arrays = {"W": W, "M": self.M.copy(), "o60_direct_sum": self.o60_sum.copy(),
+        arrays = {"W": W, "M": M.sum(axis=1), "o60_direct_sum": self.o60_sum.copy(),
                   "o1_direct_sum": self.o1_sum.copy(), "o60_from_w": o60_w, "o1_from_w": o1_w,
-                  "layer_frac_sum": self.layer_frac_sum.copy(), "pairs_with_shared_tower": self.shared_pairs.copy(),
-                  "d_edges_mm": np.asarray(self.d_edges)}
+                  "layer_frac_sum": lfg.sum(axis=1), "pairs_with_shared_tower": self.shared_pairs.copy(),
+                  "d_edges_mm": np.asarray(self.d_edges),
+                  "W_groups": Wg, "M_groups": M.copy(), "layer_frac_sum_groups": lfg.copy(),
+                  "n_groups": np.array(G)}
         pairs = {k: np.concatenate([p[k] for p in self._pairs]) for k in self._pairs[0]} if self._pairs else {}
         return arrays, pairs, checks
 

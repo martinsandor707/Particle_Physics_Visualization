@@ -418,3 +418,18 @@ def test_a_refused_sample_is_recorded_and_the_aggregates_stand(tables, tmp_path)
     assert "showers.max_abs_angle_true_minus_theta_rad" in info["checks_failed"]
     assert not (out / SPECIES / "dashboard_sample.parquet").exists()
     assert (out / SPECIES / "showers.npz").is_file()
+
+
+def test_oracle_groups_sum_to_the_totals_and_follow_the_event_hash(baseline):
+    """The jackknife groups: W is the sum of W_groups, and each pair sits in the group its event number hashes to."""
+    _, a = baseline
+    o, pairs = a["oracle"], a["pairs"]
+    G = accum_oracle.N_GROUPS
+    assert int(o["n_groups"]) == G and o["W_groups"].shape[1] == G
+    np.testing.assert_array_equal(o["W_groups"].sum(axis=1), o["W"])
+    np.testing.assert_array_equal(o["M_groups"].sum(axis=1), o["M"])
+    n_class = o["W"].shape[0] - 1
+    cls = np.where(pairs["d_class"] < 0, n_class, pairs["d_class"]).astype(np.int64)
+    want = np.bincount(cls * G + accum_oracle.pair_group(pairs["event"]), minlength=(n_class + 1) * G)
+    np.testing.assert_array_equal(o["M_groups"].ravel(), want)
+    assert o["W_groups"][o["M_groups"] == 0].sum() == 0.0

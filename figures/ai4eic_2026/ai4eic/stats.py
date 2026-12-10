@@ -47,6 +47,7 @@ import numpy as np
 
 from calosrv.stats import resolution_fit as rfit
 from calosrv.stats import robust_width
+from calosrv.stats.gaussian import t_quantile_975
 
 # ------------------------------------------------------------------------------------------------ constants --
 
@@ -388,6 +389,27 @@ def cluster_means(series: Sequence[np.ndarray], cluster: np.ndarray, bins: np.nd
                 reps[s, b, done:done + r] = np.where(tot > 0, (w @ vals[s][rows]) / tot, np.nan)
         done += r
     return point, reps, n
+
+
+def jackknife(full: float | None, leave_one_out, n: int, method: str = "") -> Estimate:
+    """θ̂ with its delete-one-group jackknife: SE = √((G − 1)/G · Σ(θ₍g₎ − θ̄)²), 95% θ̂ ± t₀.₉₇₅,G−1 · SE.
+
+    ``leave_one_out`` holds θ recomputed with each group of pairs left out in turn (``accum_oracle`` keeps G = 32
+    groups); a group holding no pair of the selection gives θ̂ itself and still counts, as the jackknife over a fixed
+    partition requires. Non-finite values are dropped. ``n`` (the pairs) gates as everywhere: a value from 2, an
+    interval from 20.
+    """
+    loo = finite(leave_one_out)
+    g = int(loo.size)
+    text = method or (f"delete-one-group jackknife over {g} groups of pairs, Student-t 95% interval "
+                      f"(ν = {g - 1})")
+    if full is None or not np.isfinite(full) or n < MIN_REPORT_N:
+        return Estimate(None, n=int(n), method=text)
+    if g < 2 or n < MIN_N:
+        return Estimate(float(full), n=int(n), method=text)
+    se = math.sqrt((g - 1) / g * float(((loo - loo.mean()) ** 2).sum()))
+    half = t_quantile_975(g - 1) * se
+    return Estimate(float(full), float(full) - half, float(full) + half, se, int(n), text)
 
 
 def ratio_estimate(num_point: float, num_reps: np.ndarray, den_point: float, den_reps: np.ndarray, n: int,
