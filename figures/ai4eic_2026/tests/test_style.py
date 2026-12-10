@@ -10,6 +10,7 @@ import pytest
 pytest.importorskip("matplotlib")
 
 from ai4eic import colour, numbers, stats, style  # noqa: E402
+from matplotlib.lines import Line2D  # noqa: E402
 
 
 def test_de2000_matches_the_published_reference_pairs():
@@ -99,6 +100,20 @@ def test_layout_check_ignores_tick_labels_matplotlib_does_not_draw():
         ax.set_xlim(0, 80)
         ax.set_ylim(0, 1)
     bot.set_xlabel("p [GeV/c]")
+    assert style.layout_problems(fig) == []
+
+
+def test_layout_check_ignores_undrawn_ticks_on_a_log_axis():
+    """A log axis up to 10¹⁰ keeps a 10⁻² label object below its view; it is not drawn, so a legend under the axes
+    never overlaps it (the check once took a tolerance relative to the largest value, 10, and counted it)."""
+    fig, ax = style.new_figure(style.FULL)
+    ax.step(np.linspace(0.3, 1.0, 50), np.logspace(0, 9.5, 50))
+    ax.set_yscale("log")
+    ax.set_ylim(0.6, 1.0e10)
+    ax.set_xlabel("η of the partition")
+    style.legend_below(fig, [Line2D([], [], color=style.INK)], ["partitions per η bin (1,024 equal bins in O)"])
+    texts = [t.get_text() for t, kind in style._drawn_texts(fig) if kind == "tick"]
+    assert not any("10^{-2}" in t for t in texts)
     assert style.layout_problems(fig) == []
 
 

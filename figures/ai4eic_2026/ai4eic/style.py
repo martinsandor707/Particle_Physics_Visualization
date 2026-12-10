@@ -32,6 +32,7 @@ from pathlib import Path
 from typing import Iterable, Sequence
 
 import matplotlib
+import numpy as np
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
@@ -297,11 +298,19 @@ def _drawn_texts(fig) -> list[tuple[matplotlib.text.Text, str]]:
         add(ax.xaxis.label, "x label")
         add(ax.yaxis.label, "y label")
         for axis in (ax.xaxis, ax.yaxis):
-            lo, hi = sorted(axis.get_view_interval())
-            eps = 1e-9 * max(abs(lo), abs(hi), 1.0)
+            # Compared in the axis' own scale (log10 on a log axis), with a tolerance relative to the span: one
+            # relative to the largest value let a log axis reaching 10¹⁰ count a 10⁻² tick as drawn.
+            to_scale = axis.get_transform().transform
+            with np.errstate(divide="ignore", invalid="ignore"):
+                lo, hi = sorted(np.asarray(to_scale(np.asarray(axis.get_view_interval(), float))).ravel())
+            eps = 1e-9 * max(hi - lo, np.finfo(float).tiny)
             for tick in axis.get_major_ticks()[:len(axis.get_majorticklocs())]:
                 loc = tick.get_loc()
-                if loc is None or not (lo - eps <= loc <= hi + eps):
+                if loc is None:
+                    continue
+                with np.errstate(divide="ignore", invalid="ignore"):
+                    s = float(np.asarray(to_scale(np.asarray([loc], float))).ravel()[0])
+                if not (np.isfinite(s) and lo - eps <= s <= hi + eps):
                     continue
                 add(tick.label1, "tick")
                 add(tick.label2, "tick")
