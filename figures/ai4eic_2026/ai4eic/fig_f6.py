@@ -241,8 +241,6 @@ def build(ctx: Context):
     fig._f6_iso_label = f"isolated single {symbol} (energy sum)"
     style.suptitle(fig, f"{name.capitalize()} energy resolution with a second particle in the detector: "
                         "traditional vs AI-summing")
-    sub = fig.text(0.01, 0.0, "Segmented visible-energy sum, single-" + f"{name} calibration, no ML energy "
-                   "regression", ha="left", va="top", fontsize=style.LEGEND_PT, color=style.INK2)
     record = {"species": name, "panels": [], "series_order": list(keys)}
     peak_top, peak_ratio = 0.0, 1.0
     for c, (_key, lo, hi) in enumerate(PANELS):
@@ -288,8 +286,10 @@ def build(ctx: Context):
                             va="top", fontsize=style.TICK_PT, color=style.INK, zorder=6, linespacing=1.25,
                             bbox={"facecolor": style.FACE, "edgecolor": "none", "pad": 3.0})
         boxes.append(t)
+    _legend(fig)
+    # The subtitle fixes the layout's rect, so it comes after every other artist and before the headroom check.
+    style.subtitle(fig, f"Segmented visible-energy sum, single-{name} calibration, no ML energy regression")
     # Headroom: raise the shared top until no drawable point (marker or whisker) sits under any box.
-    fig.get_layout_engine().set(rect=(0, 0, 1, 1))
     raised = 0
     while True:
         axes[0, 0].set_ylim(0, top_y)
@@ -307,23 +307,7 @@ def build(ctx: Context):
                 over = [float(x) for x, h in zip(s["x"], s["hi"]) if h > ylim * (1 + 1e-9)]
                 record["panels"][c]["clipped"]["top" if part == "series" else "ratio"] += style.mark_clipped(
                     ax, over, ylim, _style(k).colour)
-    _legend(fig)
-    _place_subtitle(fig, sub)
     return fig, record
-
-
-def _place_subtitle(fig, sub) -> None:
-    """Reserve a line under the suptitle for the subtitle (constrained layout reserves only the suptitle)."""
-    fig.canvas.draw()
-    r = fig.canvas.get_renderer()
-    sup = fig._suptitle.get_window_extent(r)
-    h = sub.get_window_extent(r).height
-    fh = fig.bbox.height
-    gap = 0.4 * h
-    sub.set_y((sup.y0 - gap) / fh)
-    fig.get_layout_engine().set(rect=(0, 0, 1, (sup.y0 - gap - h * 1.25) / fh))
-    fig.canvas.draw()
-    fig.canvas.draw()
 
 
 # ------------------------------------------------------------------------------------------------------ table --
