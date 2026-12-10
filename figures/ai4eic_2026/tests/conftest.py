@@ -39,3 +39,20 @@ def synth_aggregates(tmp_path_factory) -> Path:
                             oracle_block=500, sample_pairs=0)
     shutil.rmtree(tables, ignore_errors=True)
     return out
+
+
+@pytest.fixture(autouse=True)
+def _close_figures():
+    """The figures a test opened are closed after it: pyplot keeps them, and warns past 20.
+
+    A figure a module-scoped fixture built is set up before this fixture starts, so it stays open for the module's
+    other tests. matplotlib is looked up, never imported, so a run without it (the browser test in the repository's
+    .venv) works.
+    """
+    plt = sys.modules.get("matplotlib.pyplot")
+    before = set(plt.get_fignums()) if plt is not None else set()
+    yield
+    plt = sys.modules.get("matplotlib.pyplot")
+    if plt is not None:
+        for num in set(plt.get_fignums()) - before:
+            plt.close(num)

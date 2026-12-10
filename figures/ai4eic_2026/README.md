@@ -93,6 +93,16 @@ uv run figures/ai4eic_2026/plot.py --agg aggregates/ --out out/ \
   - `out/plot.log` and `out/written.json` (every file written, every failure).
 - **Exit code.** 0 when every figure was drawn, 1 when one failed (the others and the numbers are still written),
   2 when the aggregates cannot be read.
+- **The files per figure**, in `out/<figure>/`. A matplotlib stem is written as `.pdf`, `.svg` and a 300-dpi `.png`.
+
+  | Figure | Stems |
+  |---|---|
+  | F1 | `f1_<species>` (ratio to the energy sum), `f1_<species>_vs_literature` (ratio to the literature curve), `f1_<species>_fit_terms` |
+  | F3 | `f3_<species>_d0-20`, `_d20-50`, `_d500-1000`: the dashboard's SVG, its PNG at 3.125× and the card's payload (`.payload.json`) |
+  | F4 | `f4_<species>` (the landscape), `f4_<species>_by_d` (η against the separation classes) |
+  | F5 | `f5_<species>` (per separation class), `f5_<species>_layouts` (slide 14's layout chart) |
+  | F6 | `f6_<species>`, `f6_<species>_fit_terms` |
+  | F7 | `f7_<species>`, and `f7_grid` (every species, 3 × 3) when more than one species is drawn |
 
 ### 3. On the laptop: slide 11's D-frame cards (F2)
 
@@ -172,7 +182,9 @@ uv run figures/ai4eic_2026/plot.py --agg aggregates/ --out out/ \
   forms are computed from the per-pair sums:
   - the mean over pairs of ΣE|s − t|/ΣE, with a Student-t interval over pairs;
   - the ratio of the sums over all pairs.
-  - **Which form is quoted.** The one that matches Tamás's table to 10⁻⁴; the other stays in the JSON.
+  - **Which form a slide quotes.** Both are reported, and `numbers.md` gives each one's difference from Tamás's
+    table. A slide quotes the form that matches the table to 10⁻⁴. If neither does, neither is quoted until Martin
+    decides.
   - **About the manifest's check.** The packer's `checks.mae_w60_from_rows_max` is not an MAE. It is the largest
     difference between MAE_w60 recomputed from the rows and the packer's final scoring, required ≤ 10⁻⁶. It
     confirms that the scoring used the per-pair mean form.
@@ -235,11 +247,29 @@ fits.
   - The closest pairs are also told apart by marker or dash.
 - **Sizes** suit a 16:9 slide: 12.5 × 4.6 in full width, 6.2 × 4.6 in half width; F6 12.5 × 6.2 in; F7 12.5 × 4.2 in
   per species, and its 3 × 3 version 12.5 × 8 in. PNGs are 300 dpi.
-- **Minus signs** are U+2212.
+- **Minus signs** are U+2212, and a value that rounds to zero is printed without a sign.
+- **A subtitle** (`style.subtitle`) sits under the title in secondary ink, at the legend's size. F6 uses it to say
+  what its curves are.
+- **The layout check.** Every matplotlib figure is checked as it is saved (`style.save`). After two draws, every
+  text, tick label and legend is tested against every other for overlap, and against the canvas for leaving it.
+  - **It is run at the resolutions the files are laid out at:** 72 dpi, as matplotlib lays out a PDF or an SVG,
+    and 300 dpi for the PNG. Each problem names the resolutions it was found at.
+  - A problem is logged as a warning in `plot.log` and kept in `style.LAYOUT_REPORT`.
+  - The figure tests hold every figure to none.
+- **The ticks are fixed before a figure is saved** (`style.freeze_ticks`). matplotlib chooses how many ticks to
+  draw from an axis' length, and constrained layout sets the length from the tick labels. Near a threshold the two
+  alternate from one draw to the next.
+  - On F1's top panel the ticks went from 2 apart, with the label '12' at the axis end, to 2.5 apart, with the
+    wider '10.0'. Each file was laid out for one set of ticks and drawn with the other, so in the PNG a y label ran
+    off the canvas.
+  - With fixed ticks the layout settles. F6 fixes its ticks before each measurement of its headroom loop, so the
+    loop measures the layout its files have.
 - **Slides 11 and 12 take the dashboard's own look.**
   - F3 is drawn by the dashboard's per-bin card builder, `calosrv/static/js/panels/perf_bins.js`, under its print
-    theme (`dashboard_look/perf_bins.mjs`). The only change is the 60-layer series' colour, from the dashboard's
-    purple to the deck's blue, made in the SVG.
+    theme (`dashboard_look/perf_bins.mjs`). Three things differ from the card:
+    - the x ticks are every 10 GeV/c, where the card's rule gives 2 GeV over 0–80;
+    - the x axis is named "Incident momentum p [GeV/c]", where the card writes GeV;
+    - the 60-layer series is recoloured in the SVG, from the dashboard's purple to the deck's blue.
   - F2 is the dashboard itself.
 
 **The plot engine is an exception to the repository's CLAUDE.md.** Its list of approved Python engines (Plotly,
@@ -251,12 +281,38 @@ slide shows the dashboard.
 
 These are recorded on purpose:
 
-- **F3 changes the card's intervals.** The card's i.i.d. intervals are replaced by the pair-cluster bootstrap,
-  since pooling A and B puts both showers of a pair in one series. A bin with N_pairs < 20 gets no interval and
-  is drawn faded, as the card draws any point without one.
+- **F3 changes the card's intervals and its range.**
+  - The card's i.i.d. intervals are replaced by the pair-cluster bootstrap, since pooling A and B puts both
+    showers of a pair in one series. A bin with N_pairs < 20 gets no interval and is drawn faded, as the card draws
+    any point without one.
+  - The three classes share one y range, set by the points with N_pairs ≥ 20 across them. A weaker point beyond it
+    is clipped by the card's own caret and counted.
+  - The card's MAE and bias are left out of the payload, because their intervals would be the i.i.d. ones.
+- **F4 is full width, and its lines are not Okabe–Ito.**
+  - It is 12.5 in wide, against Tamás's 7.5 × 3.6 in: the labels of close lines need a lane of their own above the
+    histogram.
+  - The named partitions' colours are chosen for ≥ 3:1 on the face and on the landscape's fill, and ≥ 12 CIEDE2000
+    between every pair under normal vision, deuteranopia and protanopia (`oracle_view.colour_report`). hw#1 keeps
+    the deck's readout orange, and the dash pattern is a second cue.
+- **F5 clips wide intervals.** A row's range is set by each point's upper 95% end where its interval is well
+  measured (half-width at most the value), else by the point alone. A wider interval is clipped at the axis, marked
+  and counted, so one ill-measured layer never sets the scale.
+- **F6 makes room for its boxes.** Each top panel's "+x% vs single" box sits in its upper right corner. The shared
+  top is raised until no marker or whisker sits under any box, so the range is somewhat taller than its points need.
 - **F7 prints no N per bin** on the plot: there is no room. Each bin's N, and N_pairs for position, is in
   `numbers.json`.
 - **Fit terms** are in a companion table rather than on the plot (above).
+
+## Open questions for the real data
+
+The synthetic previews cannot settle these. Each is to be read on the real sample.
+
+- **F3's 0–5 GeV/c bin.** On synthetic pairs it sets the shared y range, at about 25% against under 5% elsewhere.
+  If it does on real pairs too, the panels could start at 5 GeV/c, as every other figure does.
+- **F5's shared row ranges.** One noisy class can squash a row's other classes.
+- **F4's label lane.** On synthetic pairs it is nine rows tall.
+- **F6's electron ratio axis** reaches 8 on synthetic pairs.
+- **MAE_w60's quoted form** (above).
 
 ## The numbers (`numbers.json`, `numbers.md`)
 

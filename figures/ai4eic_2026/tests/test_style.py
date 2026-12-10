@@ -89,7 +89,10 @@ def test_layout_check_finds_overlaps_and_clipped_text_and_save_reports_them(tmp_
     assert any("'first label' overlaps text 'second label'" in m for m in found)
     assert any("figure text 'beyond the edge' leaves the canvas" in m for m in found)
     style.save(fig, tmp_path, "crowded")
-    assert style.LAYOUT_REPORT["crowded"] == found
+    report = style.LAYOUT_REPORT["crowded"]
+    # save checks the layouts the files have, a PDF's and an SVG's at 72 dpi and the PNG's at 300.
+    assert sorted(m.rsplit(" (at ", 1)[0] for m in report) == sorted(found)
+    assert all(m.endswith(" (at 72 and 300 dpi)") for m in report)
 
 
 def test_layout_check_ignores_tick_labels_matplotlib_does_not_draw():
@@ -132,6 +135,50 @@ def test_subtitle_sits_under_the_title_without_a_second_reservation():
     panel_top = max(ax.title.get_window_extent(r).y1 for ax in axes)
     assert sup.y0 >= sb.y1 - 1.0 and sb.y0 > panel_top
     assert sb.y0 - panel_top < 2.5 * sb.height
+
+
+def test_freeze_ticks_fixes_every_automatic_locator_at_the_ticks_it_drew():
+    """A linear and a log locator that follow the axis length become fixed at the ticks drawn; a locator already
+    fixed is left alone, and the layout no longer moves between draws."""
+    import matplotlib.ticker as mticker
+    fig, (lin, log) = style.new_figure(style.HALF, nrows=2)
+    lin.set_xlim(0, 80)
+    lin.set_xticks([0, 40, 80])
+    lin.set_ylim(0, 12)
+    log.set_yscale("log")
+    log.set_ylim(1, 1e6)
+    fig.canvas.draw()
+    before = [list(ax.get_xticks()) + list(ax.get_yticks()) for ax in fig.axes]
+    replaced = style.freeze_ticks(fig)
+    assert len(replaced) == 3                    # lin's y, log's x and y; lin's x was already fixed
+    for ax in fig.axes:
+        for axis in (ax.xaxis, ax.yaxis):
+            assert isinstance(axis.get_major_locator(), mticker.FixedLocator)
+    assert [list(ax.get_xticks()) + list(ax.get_yticks()) for ax in fig.axes] == before
+    where = [ax.get_position().bounds for ax in fig.axes]
+    fig.canvas.draw()
+    assert [ax.get_position().bounds for ax in fig.axes] == where
+    assert style.freeze_ticks(fig) == []
+    style.thaw_ticks(replaced)
+    assert [type(a.get_major_locator()) for a, _ in replaced] == [type(old) for _, old in replaced]
+    lin.set_ylim(0, 1)                           # a thawed axis takes ticks of its own range again
+    fig.canvas.draw()
+    assert max(lin.get_yticks()) <= 1.0 + 1e-12
+
+
+def test_save_checks_the_layout_at_each_resolution_and_restores_the_figure_dpi(tmp_path):
+    """Each problem names the resolutions it was found at, save reports exactly those, and the figure keeps its dpi."""
+    fig, ax = style.new_figure(style.HALF)
+    ax.plot([0, 1], [0, 1])
+    original = fig.dpi
+    found = style.layout_problems_at(fig, (72, 300))
+    assert found == [] and fig.dpi == original
+    fig.text(0.999, 0.5, "x", ha="left")      # its box starts 0.1% inside the right edge
+    found = style.layout_problems_at(fig, (72, 300))
+    assert found == ["figure text 'x' leaves the canvas (at 72 and 300 dpi)"]
+    assert fig.dpi == original
+    style.save(fig, tmp_path, "edge")
+    assert style.LAYOUT_REPORT["edge"] == found
 
 
 def test_layout_check_sees_the_figure_title():

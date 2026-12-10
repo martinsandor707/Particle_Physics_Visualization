@@ -37,6 +37,7 @@ import numpy as np
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 import matplotlib.text  # noqa: E402,F401
+import matplotlib.ticker  # noqa: E402
 from matplotlib.lines import Line2D  # noqa: E402
 from matplotlib.patches import Patch  # noqa: E402
 
@@ -283,8 +284,12 @@ LOG = logging.getLogger("ai4eic.style")
 #: Each is also logged as a warning, so a run on real data names any figure whose labels collide.
 LAYOUT_REPORT: dict[str, list[str]] = {}
 
-#: Two texts overlap when their boxes share more than this many display pixels in both directions.
-OVERLAP_TOLERANCE_PX = 1.0
+#: Two texts overlap when their boxes share more than this many points in both directions (1 px at 100 dpi).
+OVERLAP_TOLERANCE_PT = 0.72
+
+#: The resolutions the saved files are laid out at: matplotlib lays a PDF or an SVG out at 72 dpi and the PNG at
+#: :data:`DPI`. :func:`save` checks the layout at each.
+CHECK_DPIS = (72, DPI)
 
 
 def _drawn_texts(fig) -> list[tuple[matplotlib.text.Text, str]]:
@@ -356,7 +361,7 @@ def layout_problems(fig) -> list[str]:
     r = fig.canvas.get_renderer()
     boxes = [(t, kind, t.get_window_extent(r)) for t, kind in _drawn_texts(fig)]
     canvas = fig.bbox
-    tol = OVERLAP_TOLERANCE_PX
+    tol = OVERLAP_TOLERANCE_PT * fig.dpi / 72.0
     out = []
     for t, kind, b in boxes:
         if b.x0 < canvas.x0 - tol or b.y0 < canvas.y0 - tol or b.x1 > canvas.x1 + tol or b.y1 > canvas.y1 + tol:
@@ -370,12 +375,60 @@ def layout_problems(fig) -> list[str]:
     return out
 
 
+def layout_problems_at(fig, dpis: Sequence[float] = CHECK_DPIS) -> list[str]:
+    """:func:`layout_problems` at each resolution in ``dpis``, each message naming the ones it was found at.
+
+    The figure's own dpi is restored. A check at the screen's 100 dpi alone judged a layout none of the files has.
+    """
+    original = fig.dpi
+    found: dict[str, list[float]] = {}
+    try:
+        for dpi in dpis:
+            fig.set_dpi(dpi)
+            for msg in layout_problems(fig):
+                found.setdefault(msg, []).append(dpi)
+    finally:
+        fig.set_dpi(original)
+    return [f"{msg} (at {' and '.join(f'{d:g}' for d in ds)} dpi)" for msg, ds in found.items()]
+
+
+def freeze_ticks(fig) -> list[tuple]:
+    """Fix every axis whose tick count follows its length at the ticks it draws now; what it replaced.
+
+    matplotlib's automatic locators choose how many ticks to draw from the axis length, and constrained layout sets
+    the length from the tick labels. Near a threshold the two alternate from one draw to the next. On F1's top panel
+    the ticks went from 2 apart, with the label '12' at the axis end, to 2.5 apart, with the wider '10.0', so each
+    saved file was laid out for one set and drawn with the other: a label ran off the canvas in the PNG only. Fixed
+    ticks let the layout settle. Call it once every artist is in place; :func:`save` does. A figure that measures its
+    own layout while it is built (F6's headroom) freezes before measuring and gives the result to :func:`thaw_ticks`
+    before it changes a range.
+    """
+    fig.canvas.draw()
+    replaced = []
+    for ax in fig.axes:
+        for axis in (ax.xaxis, ax.yaxis):
+            locator = axis.get_major_locator()
+            if isinstance(locator, (matplotlib.ticker.MaxNLocator, matplotlib.ticker.LogLocator)):
+                axis.set_major_locator(matplotlib.ticker.FixedLocator(axis.get_majorticklocs()))
+                replaced.append((axis, locator))
+    fig.canvas.draw()
+    return replaced
+
+
+def thaw_ticks(replaced: Sequence[tuple]) -> None:
+    """Give back the locators :func:`freeze_ticks` replaced, so a changed range gets ticks of its own."""
+    for axis, locator in replaced:
+        axis.set_major_locator(locator)
+
+
 def save(fig, out_dir: Path | str, stem: str) -> list[Path]:
     """Write ``stem`` as PDF, SVG and a 300-dpi PNG; the files carry no date, so a rerun is byte-stable.
 
-    The layout is checked first (:func:`layout_problems`): problems are logged and kept in :data:`LAYOUT_REPORT`.
+    The ticks are fixed first (:func:`freeze_ticks`), then the layout is checked at the resolutions the files are
+    laid out at (:func:`layout_problems_at`): problems are logged and kept in :data:`LAYOUT_REPORT`.
     """
-    problems = layout_problems(fig)
+    freeze_ticks(fig)
+    problems = layout_problems_at(fig)
     LAYOUT_REPORT[stem] = problems
     for msg in problems:
         LOG.warning("%s: %s", stem, msg)

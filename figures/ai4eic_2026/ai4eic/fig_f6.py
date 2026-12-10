@@ -289,11 +289,14 @@ def build(ctx: Context):
     _legend(fig)
     # The subtitle fixes the layout's rect, so it comes after every other artist and before the headroom check.
     style.subtitle(fig, f"Segmented visible-energy sum, single-{name} calibration, no ML energy regression")
-    # Headroom: raise the shared top until no drawable point (marker or whisker) sits under any box.
-    raised = 0
+    # Headroom: raise the shared top until no drawable point (marker or whisker) sits under any box. The ticks are
+    # frozen before each measurement, so it measures the layout the saved files have (style.freeze_ticks).
+    raised, frozen = 0, []
     while True:
+        style.thaw_ticks(frozen)
         axes[0, 0].set_ylim(0, top_y)
         axes[1, 0].set_ylim(0, bot_y)
+        frozen = style.freeze_ticks(fig)
         hits = [h for c in range(3) for h in box_hits(axes[0, c], boxes[c], record["panels"][c])]
         if not hits or raised >= 12:
             break
