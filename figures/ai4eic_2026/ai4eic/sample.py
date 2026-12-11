@@ -368,10 +368,9 @@ def write_sample(table_dir, out_path, *, classes=DEFAULT_CLASSES, n_per_class=20
     table_dir, out_path = Path(table_dir), Path(out_path)
     classes = _check_classes(dict(classes))
     man, paths = read_manifest(table_dir)
-    con = duckdb.connect()
+    # The cap is given when the database opens, so it never starts one worker per core first.
+    con = duckdb.connect(config={"threads": int(threads)} if threads else {})
     try:
-        if threads:
-            con.execute(f"SET threads = {int(threads)}")
         if memory_limit:
             con.execute(f"SET memory_limit = {_lit(memory_limit)}")
         if temp_dir:

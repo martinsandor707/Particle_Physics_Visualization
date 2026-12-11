@@ -739,3 +739,32 @@ def test_oracle_groups_sum_to_the_totals_and_follow_the_event_hash(baseline):
     want = np.bincount(cls * G + accum_oracle.pair_group(pairs["event"]), minlength=(n_class + 1) * G)
     np.testing.assert_array_equal(o["M_groups"].ravel(), want)
     assert o["W_groups"][o["M_groups"] == 0].sum() == 0.0
+
+
+def test_threads_caps_duckdbs_default_connection_and_the_runs_own():
+    """``import duckdb`` opens a default connection with one worker per core, and ``--threads`` caps it; the run's
+    own connection then holds no more workers than its cap."""
+    import subprocess
+    import textwrap
+
+    code = textwrap.dedent(f"""
+        import os, sys
+        sys.path.insert(0, {str(ROOT)!r})
+        import duckdb, extract
+        n = lambda: len(os.listdir("/proc/self/task"))
+        before = n()
+        extract._cap_threads(2)
+        capped = n()
+        con = extract._connect(2, None, None)
+        print(before, capped, n(), con.execute("SELECT current_setting('threads')").fetchone()[0])
+    """)
+    import os
+
+    env = {**os.environ, "OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1", "MKL_NUM_THREADS": "1"}  # README
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True,
+                         env=env).stdout.split()
+    before, capped, after, setting = map(int, out)
+    assert setting == 2
+    slack = 4                                   # the main thread, jemalloc's and Arrow's few, on any machine
+    assert capped <= 2 + slack, (before, capped)
+    assert after - capped <= 2, (capped, after)  # the run's connection: at most its own worker, never one per core

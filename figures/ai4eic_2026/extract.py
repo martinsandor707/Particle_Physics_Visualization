@@ -62,12 +62,25 @@ FLOAT32_SLOT_KEYS = ("c_split_x", "c_split_y", "c_split_z")
 
 # ---------------------------------------------------------------------------------------------------- run --
 
+def _cap_threads(threads: int) -> None:
+    """Hold the process to ``threads``: Arrow's CPU pool and DuckDB's default connection.
+
+    ``import duckdb`` opens DuckDB's default connection with one worker per core: 223 idle threads on a 224-core
+    server. Nothing here queries it, but capping it keeps the process's thread count to what ``--threads`` says.
+    """
+    import duckdb
+    import pyarrow
+
+    pyarrow.set_cpu_count(int(threads))
+    default = duckdb.default_connection
+    (default() if callable(default) else default).execute(f"SET threads = {int(threads)}")
+
+
 def _connect(threads, memory_limit, temp_dir):
     import duckdb
 
-    con = duckdb.connect()
-    if threads:
-        con.execute(f"SET threads = {int(threads)}")
+    # The cap is given when the database opens, so it never starts one worker per core first.
+    con = duckdb.connect(config={"threads": int(threads)} if threads else {})
     if memory_limit:
         con.execute("SET memory_limit = ?", [str(memory_limit)])
     if temp_dir:
@@ -360,9 +373,7 @@ def main(argv=None) -> int:
     LOG.setLevel(logging.INFO)
     try:
         if a.threads:
-            import pyarrow
-
-            pyarrow.set_cpu_count(a.threads)
+            _cap_threads(a.threads)
         prov = provenance_base(argv)
         prov["settings"] = _settings(a, readouts)
         prov["finished"] = None

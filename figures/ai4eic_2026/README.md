@@ -43,7 +43,9 @@ It needs this repository's `figures/ai4eic_2026/` and `calosrv/` (for the `calos
   came from (`git_commit_from`).
 - **Threads.** `--threads` sets Arrow's decoding pool, which the three streams share, and DuckDB's, which runs
   before and after them. Set `OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS` and `MKL_NUM_THREADS` to 1 as well, so that
-  numpy adds no pool of its own.
+  numpy adds no pool of its own. `import duckdb` opens DuckDB's default connection with one worker per core (223
+  idle threads on a 224-core server); nothing queries it, and `--threads` caps it too. The run's own connections
+  take the cap when they open.
 
 ```bash
 # first, a small real sample: check the run time, the alignment and the checks, and look at the figures
