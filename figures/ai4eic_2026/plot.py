@@ -5,7 +5,7 @@
 """Draw the AI4EIC 2026 figures and the slides' headline numbers from extract.py's aggregates. Runs anywhere.
 
     uv run figures/ai4eic_2026/plot.py --agg aggregates/ --out out/ \
-        [--species proton pion electron] [--figures f1 f3 f4 f5 f6 f7] [--f3-metric median_rel]
+        [--species proton pion electron] [--figures f1 f3 f4 f5 f6 f7 f8] [--f3-metric median_rel] [--f8-bin 40]
 
 Reads ``--agg`` (extract.py's output: ``<species>/{showers,pairs,oracle,attention}.npz``, ``meta.json``,
 ``provenance.json``) and writes:
@@ -15,7 +15,9 @@ Reads ``--agg`` (extract.py's output: ``<species>/{showers,pairs,oracle,attentio
 - ``out/plot.log``.
 
 Slide 11's D-frame pictures (F2) are drawn by the dashboard itself, from the sample extract.py wrote:
-``dashboard_look/render_dframe.py`` (README). F8 is not drawn yet.
+``dashboard_look/render_dframe.py`` (README). F8 draws one example shower of the ``--f8-bin`` 10-GeV/c bin (40–50 by
+default; the nearest bin with an example when it has none) in its truth and attention versions, each as an X–Z and a
+Y–Z projection, and the enrichment of the attention in the bands over every shower.
 
 Exit code 0 when every requested figure was drawn, 1 when one failed (the others and the numbers are still
 written), 2 when the aggregates cannot be read.
@@ -40,7 +42,8 @@ from ai4eic import aggregates, numbers, schema  # noqa: E402
 LOG = logging.getLogger("ai4eic.plot")
 
 #: Figure id -> its module in ai4eic/ (each has make(sp, out_dir, nb); F7 also make_grid(species, out_dir, nb)).
-FIGURES = {"f1": "fig_f1", "f3": "fig_f3", "f4": "fig_f4", "f5": "fig_f5", "f6": "fig_f6", "f7": "fig_f7"}
+FIGURES = {"f1": "fig_f1", "f3": "fig_f3", "f4": "fig_f4", "f5": "fig_f5", "f6": "fig_f6", "f7": "fig_f7",
+           "f8": "fig_f8"}
 
 
 def _header(agg: Path, species: list[aggregates.Species]) -> str:
@@ -49,7 +52,8 @@ def _header(agg: Path, species: list[aggregates.Species]) -> str:
     if prov:
         lines.append(f"extract.py at commit {prov.get('git_commit') or '?'}"
                      f"{' (uncommitted changes)' if prov.get('git_dirty') else ''}, "
-                     f"run {prov.get('started', '?')} to {prov.get('finished', '?')}.")
+                     f"run {prov.get('started') or '?'} to "
+                     f"{prov.get('finished') or 'unfinished (the species below completed)'}.")
     for sp in species:
         info = prov.get("species", {}).get(sp.name, {}) if prov else {}
         failed = info.get("checks_failed")
@@ -77,6 +81,8 @@ def main(argv=None) -> int:
     ap.add_argument("--figures", nargs="+", default=list(FIGURES), choices=list(FIGURES))
     ap.add_argument("--f3-metric", default="median_rel", choices=("median_rel", "rmse"),
                     help="slide 12's quantity: the card's Median rel. (default) or RMSE")
+    ap.add_argument("--f8-bin", type=float, default=40.0,
+                    help="F8's example shower comes from the 10-GeV/c bin holding this momentum (GeV/c)")
     a = ap.parse_args(argv)
 
     a.out.mkdir(parents=True, exist_ok=True)
@@ -107,7 +113,7 @@ def main(argv=None) -> int:
         for sp in species:
             t0 = time.monotonic()
             try:
-                kw = {"metric": a.f3_metric} if fig == "f3" else {}
+                kw = {"metric": a.f3_metric} if fig == "f3" else {"bin_gev": a.f8_bin} if fig == "f8" else {}
                 paths = mod.make(sp, out, nb, **kw)
                 written.setdefault(fig, []).extend(str(p) for p in paths)
                 LOG.info("%s %s: %d files in %.1f s", fig, sp.name, len(paths), time.monotonic() - t0)

@@ -38,8 +38,7 @@ from __future__ import annotations
 import numpy as np
 
 from . import schema
-from .accum_attention import splitmix64
-from .aggregates import key_bits
+from .hashing import key_bits, splitmix64
 from .chunk import PairChunk
 
 #: Groups of pairs kept apart for the jackknife (see the module docstring).

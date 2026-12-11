@@ -16,7 +16,7 @@ D-frame sample checks, and never change it.
 | F5 | new (14) | which layers matter for two nearby showers, per separation class | `plot.py`, matplotlib |
 | F6 | 15 | two pions: ePIC 7 against hw#1 against 60 layers, ratio to the isolated pion | `plot.py`, matplotlib |
 | F7 | new | energy, position and angle resolution against p, per species and as a 3 × 3 | `plot.py`, matplotlib |
-| F8 | new | "good energy highlights the middle, good position the end" | **not drawn yet: its design is open** |
+| F8 | new | where along depth the energy and the networks' attention lie: the middle for energy, the end for position; a truth and an attention version, each as X–Z and Y–Z | `plot.py`, matplotlib |
 
 The headline numbers of slides 6, 9, 11, 13, 14 and 15 are written to `numbers.json` and `numbers.md`, each with
 its definition, N and 95% interval.
@@ -32,8 +32,18 @@ v3 tables (118.7 GB) --extract.py--> aggregates/ (MBs) --plot.py--> out/ (figure
 
 ### 1. On the data server: `extract.py`
 
-It needs a checkout of this repository (for the `calosrv` imports) and [uv](https://docs.astral.sh/uv/). The
-script declares its own dependencies (numpy, pyarrow, duckdb).
+It needs this repository's `figures/ai4eic_2026/` and `calosrv/` (for the `calosrv` imports) and
+[uv](https://docs.astral.sh/uv/). The script declares its own dependencies (numpy, pyarrow, duckdb).
+
+- **Without uv,** a virtual environment serves: `python -m venv <env>`, then
+  `<env>/bin/pip install -r figures/ai4eic_2026/requirements-server.txt` (the versions the tests ran with), and
+  `<env>/bin/python figures/ai4eic_2026/extract.py …` in place of `uv run …`.
+- **Without a checkout,** a `git archive` of a commit holding just those two folders serves (about 2.6 MB). Set
+  `AI4EIC_GIT_COMMIT` to that commit when running it, so that `provenance.json` names it; it says where the commit
+  came from (`git_commit_from`).
+- **Threads.** `--threads` sets Arrow's decoding pool, which the three streams share, and DuckDB's, which runs
+  before and after them. Set `OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS` and `MKL_NUM_THREADS` to 1 as well, so that
+  numpy adds no pool of its own.
 
 ```bash
 # first, a small real sample: check the run time, the alignment and the checks, and look at the figures
@@ -41,15 +51,24 @@ uv run figures/ai4eic_2026/extract.py --root /path/to/dashboard_v3 --out aggrega
 
 # then the full run
 uv run figures/ai4eic_2026/extract.py --root /path/to/dashboard_v3 --out aggregates/ \
-    [--threads 16] [--memory-limit 32GB] [--temp-dir /scratch/duckdb] [--batch-rows 2000000]
+    [--threads 16] [--memory-limit 32GB] [--temp-dir /scratch/duckdb] [--batch-rows 2000000] [--examples 8]
 ```
 
-- **Input.** `--root` holds the nine folders `v3_<species>_<readout>/`, for the species proton, pion and electron
-  and the readouts `60`, `hw1` and `epic7`. Each folder holds `part-NNNNN.parquet` and `_manifest.json`.
-  - The manifest is the only list of parts; nothing globs the folder.
+- **Input.** `--root` holds the nine tables of the species proton, pion and electron and the readouts `60`, `hw1`
+  and `epic7`, each in one of two forms:
+  - a folder `v3_<species>_<readout>/` holding `part-NNNNN.parquet` and `_manifest.json`. The manifest is the only
+    list of parts; nothing globs the folder;
+  - a single file `v3_<species>_<readout>.parquet`, the parts joined into one (as a byte-for-byte concatenation of
+    the parts' row groups writes it). Its manifest is taken from the file's own footer: the rows, the row groups and
+    the event range from the `event_number` statistics; the readout's channel widths are the schema's. The file's
+    key-value metadata go to `provenance.json`. With `--verify-sha256` its hash is computed and recorded, since
+    there is no manifest hash to check it against.
+  - Where both forms exist, the folder is read.
   - The tables are only read.
 - **How.** Per species, the three readouts are streamed together, row for row, in whole pairs.
-  - Before the pass, the three manifests must agree on rows, events and event range.
+  - Before the pass, the three manifests must agree on rows, events and event range, each compared among the
+    tables that know it: a single file's events, and its range where its row groups carry no statistics, are known
+    only after the stream, which compares every row.
   - Every batch checks that event, origin and cell agree across the readouts, and stops with an error if they do
     not.
   - hw#1 and ePIC 7 supply only their network columns.
@@ -57,7 +76,11 @@ uv run figures/ai4eic_2026/extract.py --root /path/to/dashboard_v3 --out aggrega
   - `<species>/{showers,pairs,oracle,attention}.npz` and `<species>/meta.json`;
   - `<species>/dashboard_sample.parquet`, slide 11's sample: up to 2,000 pairs per separation class
     (`--sample-pairs`);
-  - `provenance.json`: every manifest, the script's commit and versions, run times and every check's result;
+  - `provenance.json`: every manifest, the script's commit and versions, the settings, run times and every
+    check's result. It is written after every species, so a run that stops leaves the completed species
+    described (`"finished": null`); `--resume` then keeps them and runs the rest, but only for the same commit,
+    with a clean tree, and the same settings (root, readouts, `--limit-pairs`, `--sample-pairs`, `--examples`,
+    `--seed`, `--oracle-block`). Anything else is refused;
   - `extract.log`.
 - **Checks.** Each check is reported in `provenance.json` and the log. A failed check does not stop the run; it
   is named at the end.
@@ -80,7 +103,7 @@ Copy `aggregates/` back (a few hundred MB at most, most of it the dashboard samp
 
 ```bash
 uv run figures/ai4eic_2026/plot.py --agg aggregates/ --out out/ \
-    [--species proton pion electron] [--figures f1 f3 f4 f5 f6 f7] [--f3-metric median_rel|rmse]
+    [--species proton pion electron] [--figures f1 f3 f4 f5 f6 f7 f8] [--f3-metric median_rel|rmse] [--f8-bin 40]
 ```
 
 - **Needs:** uv, and for F3 Node (`node` on the path; ECharts is vendored at
@@ -103,6 +126,7 @@ uv run figures/ai4eic_2026/plot.py --agg aggregates/ --out out/ \
   | F5 | `f5_<species>` (per separation class), `f5_<species>_layouts` (slide 14's layout chart) |
   | F6 | `f6_<species>`, `f6_<species>_fit_terms` |
   | F7 | `f7_<species>`, and `f7_grid` (every species, 3 × 3) when more than one species is drawn |
+  | F8 | `f8_truth_xz_<species>`, `f8_truth_yz_<species>` (truth only), `f8_attention_xz_<species>`, `f8_attention_yz_<species>` (attention), `f8_bands_<species>` (every shower) |
 
 ### 3. On the laptop: slide 11's D-frame cards (F2)
 
@@ -454,6 +478,11 @@ These are recorded on purpose:
   which any of them is undefined is undefined, and counts against the 2.5% rule.
 - **F7 prints no N per bin** on the plot: there is no room. Each bin's N, and N_pairs for position, is in
   `numbers.json`.
+- **F8 may cut its maps' transverse window.** The window is the dashboard's per-axis event window. A map is held to
+  a transverse span of at most 0.55 of its Z span, so the figure stays under about 7 in and fits a 16:9 slide. The Z
+  axis grows to the detector's depth first; only a window still wider is cut, to ±0.55 × Z span / 2, snapped inward
+  to 20 mm and centred on the shower's energy-weighted median. The subtitle says so and gives the share of the
+  energy beyond the window; `numbers.md` gives the dashboard's own window beside it.
 - **Fit terms** are in a companion table rather than on the plot (above).
 
 ## Open questions for the real data
@@ -477,6 +506,7 @@ The synthetic previews cannot settle these. Each is to be read on the real sampl
 | 13 | η of every named partition, with its jackknife interval |
 | 14 | MAE_w60 for 60 / hw#1 / ePIC 7 |
 | 15 | the "+x% vs single π" values per readout and separation class |
+| F8 | per 10-GeV/c bin, each network's enrichment in the middle and the end, with the mean attention and energy shares; the depth at which half the energy is reached; the same enrichments pooled over 0–70 GeV/c for every readout and network; the example shower's own shares and its maps' windows |
 
 - **Numbers the v3 tables cannot give** are listed as unavailable, with the reason. Today's slide 11 "was 21.4%"
   and "−34%" compare with the old 3-D network, which v3 does not hold.
@@ -529,11 +559,60 @@ uv run --no-project --with numpy,duckdb==1.5.5,pyarrow,matplotlib,pytest,pymupdf
   elsewhere.
 - **The repository's own suite never runs these tests:** they sit outside its `testpaths`.
 
-## F8: open
+## F8: the middle and the end
 
-F8 is still open: "good energy highlights the middle of the shower, good position the end". Here "good" means
-the simulated-truth baseline, drawn in the absolute frame only.
+Issue #6 asks for a figure in which "good energy highlights the middle of the shower, good position the end".
+"Good" is the baseline, the simulated truth in the tables; the middle and the end are read along depth Z
+(Martin, 2026-12-11). Everything is in the absolute frame, the only frame whose depth every shower shares.
 
-- **Waiting on a definition.** It is drawn last, once Martin settles what "highlight" means.
-- **The data are already collected.** `extract.py` collects F8's per-layer energy and attention sums and the
-  example showers now (`attention.npz`), so its design can change without a second server run.
+- **The bands** are whole layers, by each layer's energy midpoint m = (E before it + half its own E) / E of the
+  shower (`accum_attention.band_masks`):
+  - **the middle**, m in [0.25, 0.75]: the central half of the energy, for energy;
+  - **the end**, m > 0.75: the last quarter, for position. "Edge" is read as the far end along Z;
+  - the front, m < 0.25, is collected too but not drawn.
+
+  Whole layers hold near 50% and 25%, not exactly, so every figure prints the share its band holds. For a summed
+  readout the bands are whole channels. A band can hold no layer: the end of a shower whose last layer holds half
+  its energy or more. Such a band is not drawn, and its profile's title says so.
+- **Two versions, each in two projections.** Martin will choose between them later. Each version is drawn as an
+  X–Z and a Y–Z projection, as the dashboard's depth panels are, with Z = z − 3649 mm horizontal and 1:1.
+  - **Truth** (`f8_truth_*`): one shower's true energy, with the middle marked in (a) and the end in (b); under each
+    map, its energy share per layer, with the band's share filled in gold.
+  - **Attention** (`f8_attention_*`): the same shower's Shap-CAM map from the 60-layer energy network (a) and angle
+    network (b), with the truth's bands; under each map, the shower's per-layer shares of the energy, of Shap-CAM
+    φ⁺ and φ⁻ (each a share of Σ|φ|) and of Grad-CAM. A map that is zero on every cell (Grad-CAM, rectified, can
+    be) has no shares: its curves are not drawn and the title says "none (zero map)", never 0%.
+  - "Position" is the angle network's attention: the angle network infers the shower's direction, which its far
+    end pins with the longest lever arm. The segmentation network, the other candidate, is collected too and its
+    enrichments are in `numbers.md`.
+- **The shower** is one of the bin's seeded random examples (`extract.py --examples`, 8 per 10-GeV/c bin): the one
+  whose energy profile is closest to the bin's mean profile, by the L1 distance between per-layer shares. It is a
+  typical shower of the bin rather than a chosen one. The bin is the one holding `plot.py --f8-bin` (40 GeV/c
+  by default); if that bin has no example, the nearest bin that has one is used.
+- **The maps** follow the dashboard's single-event rules:
+  - each cell's value is spread over its footprint (48.27 mm in x, 48.6 mm in y) onto 10-mm bins by area overlap,
+    one bin per layer along Z;
+  - the window is the dashboard's per-axis event window, cut only to fit a slide (Deviations, above);
+  - the Z axis runs from 0 to one pitch past the shower's last layer, and is long enough for the window at that
+    shape;
+  - nothing below 10⁻³ of a map's peak |value| is drawn;
+  - the energy uses the light screen's ramp (`palette.js` `viridis_light` through its t^1.85 transfer, fading in
+    over 0.8 decade);
+  - Shap-CAM uses the light PuOr arms, orange negative and purple positive, each map relative to its own peak
+    |φ|. Summed over the other transverse axis, opposite signs in one bin partly cancel; the profiles below keep
+    φ⁺ and φ⁻ apart.
+  - The tests hold both ramps to `palette.js` entry by entry.
+- **Every shower** (`f8_bands_*`): per 10-GeV/c bin, each network's enrichment in the band,
+  ⟨attention share in the band⟩ ÷ ⟨energy share of the same layers⟩, both over the bin's showers, each shower
+  once.
+  - 1 means the attention follows the energy.
+  - The 95% interval is the delete-one-group jackknife over 32 groups of showers, Student-t with 31 degrees of
+    freedom.
+  - A value is drawn from N = 20 showers, and only with its interval. Where one group holds all of a band's
+    energy, the jackknife is undefined; such a value is not drawn, and the subtitle counts it apart from those
+    with N < 20.
+  - A shower whose attention map is zero on every cell has no attention shares, so it is left out of that
+    measure's enrichment (its energy share too).
+  - The bins sit at 1/⟨1/√p⟩², and the 70–80 GeV/c training-range edge is shaded.
+  - Measures: Shap-CAM |φ| (filled, solid) and Grad-CAM (open, dotted); energy network ink circles, angle network
+    magenta squares; 60-layer readout. hw#1 and ePIC 7 are in `numbers.md`.

@@ -1,17 +1,19 @@
 # /// script
-# dependencies = ["duckdb==1.5.5", "numpy"]
+# dependencies = ["duckdb==1.5.5", "numpy", "pyarrow"]
 # ///
 """Slide 11's dashboard sample: a seeded subset of the v3 pairs per separation class, in calosrv's v2 hit layout.
 
-Runs on the data server, beside the v3 tables; DuckDB and numpy only (no pyarrow), streaming, so a table of
-~800 M rows is never held in memory.
+Runs on the data server, beside the v3 tables, streaming, so a table of ~800 M rows is never held in memory. The rows
+are read by DuckDB and numpy only; pyarrow reads nothing but a single file's footer (below).
 
     python figures/ai4eic_2026/ai4eic/sample.py --table …/v3_proton_60 --out proton_sample.parquet \\
         [--n-per-class 2000] [--seed 42] [--class far:900:1100 --class close:0:80]
 
 **Input.** One v3 dataset folder (the 60-layer table). Its parts are exactly the manifest's ``parts[].file``, in
-manifest order; the folder is never globbed. The manifest's ``schema`` and ``columns`` must be the v3 layout
-(``schema.COLUMNS``, with ``schema.arrow_type`` types), and so must the parts' own Parquet types.
+manifest order; the folder is never globbed. Or the table's single Parquet file, ``v3_<species>_<readout>.parquet``
+(the parts joined, no manifest), whose footer stands in for the manifest (``source.read_single_file``). The
+manifest's ``schema`` and ``columns`` must be the v3 layout (``schema.COLUMNS``, with ``schema.arrow_type`` types),
+and so must the parts' own Parquet types.
 
 **Classes.** Half-open bins [lo, hi) of D = ``centroid_AB_distance`` (mm, the absolute-frame 3-D centroid distance,
 the dashboard's D), which is constant within an event. Pass 1 reads only ``event_number`` and
@@ -132,8 +134,14 @@ def _scan(paths) -> str:
 # ------------------------------------------------------------------------------------------------ manifest --
 
 def read_manifest(table_dir: Path) -> tuple[dict, list[Path]]:
-    """The manifest and its parts' paths, in manifest order. Raises ``ValueError`` on a layout that is not v3."""
+    """The manifest and its parts' paths, in manifest order. Raises ``ValueError`` on a layout that is not v3.
+
+    ``table_dir`` may also be a table's single Parquet file, ``v3_<species>_<readout>.parquet`` (the parts joined, no
+    manifest): its footer stands in for the manifest (``source.read_single_file``).
+    """
     table_dir = Path(table_dir)
+    if table_dir.is_file():
+        return _single_file_manifest(table_dir)
     man_path = table_dir / schema.MANIFEST_NAME
     if not man_path.is_file():
         raise ValueError(f"{table_dir} has no {schema.MANIFEST_NAME}")
@@ -164,6 +172,23 @@ def read_manifest(table_dir: Path) -> tuple[dict, list[Path]]:
             raise ValueError(f"{man_path} lists {name}, which is not in {table_dir}")
         paths.append(path)
     return man, paths
+
+
+def _single_file_manifest(path: Path) -> tuple[dict, list[Path]]:
+    from ai4eic import source
+
+    stem = path.name[: -len(".parquet")] if path.name.endswith(".parquet") else path.stem
+    words = stem.split("_")
+    if len(words) != 3 or words[0] != "v3" or words[1] not in schema.SPECIES or words[2] not in schema.READOUTS:
+        raise ValueError(f"{path.name}: not a v3 table's file name (v3_<species>_<readout>.parquet)")
+    try:
+        t = source.read_single_file(path, words[1], words[2])
+    except source.SourceError as exc:
+        raise ValueError(str(exc)) from None
+    man = dict(t.manifest)
+    man["parts"] = [{"file": p.file, "rows": p.rows, "event_min": p.event_min, "event_max": p.event_max}
+                    for p in t.parts]
+    return man, [path]
 
 
 def _check_classes(classes: dict[str, tuple[float, float]]) -> dict[str, tuple[float, float]]:

@@ -15,7 +15,7 @@ The tables are only read. Per species, the readouts' tables are streamed togethe
 - ``<species>/showers.npz``: one entry per shower slot (pair, A or B), in event order;
 - ``<species>/pairs.npz``: one entry per pair;
 - ``<species>/oracle.npz``: the overlap oracle's W sums per separation class;
-- ``<species>/attention.npz``: F8's per-channel attention sums and example showers;
+- ``<species>/attention.npz``: F8's bands, profiles and attention shares per shower group, and example showers;
 - ``<species>/meta.json``: the lattice, the readouts' channel depths, the stream's counts;
 - ``<species>/dashboard_sample.parquet``: slide 11's sample for the dashboard (``ai4eic/sample.py``);
 - ``provenance.json``: the manifests, the script's commit and versions, run times and every check's result;
@@ -29,6 +29,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 import platform
 import subprocess
 import sys
@@ -123,7 +124,9 @@ def run_species(root: Path, out: Path, species: str, readouts: tuple[str, ...], 
             source.verify_sha256(t)
     source.check_species(tables)
     ref = tables[chunk.REFERENCE]
-    LOG.info("%s: %d rows, %d pairs, readouts %s", species, ref.rows, ref.events, ", ".join(readouts))
+    LOG.info("%s: %d rows, %s pairs, readouts %s%s", species, ref.rows,
+             "?" if ref.events is None else f"{ref.events:d}", ", ".join(readouts),
+             " (single Parquet files, no manifests: widths from the readout names)" if ref.single_file else "")
 
     con = _connect(threads, memory_limit, temp_dir)
     try:
@@ -190,8 +193,12 @@ def run_species(root: Path, out: Path, species: str, readouts: tuple[str, ...], 
             "depth_quantiles": list(accum_showers.DEPTH_QUANTILES),
             "oracle": {"n_groups": accum_oracle.N_GROUPS,
                        "group_rule": "splitmix64(event_number ^ 0x41493445) mod n_groups (jackknife groups)"},
-            "attention": {"networks": list(accum_attention.NETWORKS), "p_bin_gev": accum_attention.P_BIN_GEV,
-                          "n_examples": n_examples, "seed": seed}}
+            "attention": {"networks": list(accum_attention.NETWORKS), "measures": list(accum_attention.MEASURES),
+                          "bands": list(accum_attention.BANDS), "band_edges": list(accum_attention.BAND_EDGES),
+                          "depth_quantiles": list(accum_attention.DEPTH_QUANTILES),
+                          "p_bin_gev": accum_attention.P_BIN_GEV, "n_groups": accum_attention.N_GROUPS,
+                          "n_examples": n_examples, "seed": seed, "rules": accum_attention.RULES},
+            "layout": "single_file" if ref.single_file else "folder"}
     (dest / "meta.json").write_text(json.dumps(meta, indent=1))
     LOG.info("%s: %d pairs in %.1f s (stream %.1f s); %d checks failed", species, stats.pairs,
              time.monotonic() - t0, t_done - t_stream, len(failed))
@@ -225,6 +232,11 @@ def _write_sample(ref: source.Table, path: Path, n_per_class: int, seed: int, th
     return info
 
 
+#: Set by a run from a ``git archive`` of the repository (no ``.git`` to ask): the commit it was made from. It wins over
+#: git, which would otherwise search the folders above the archive for some other repository.
+ARCHIVE_COMMIT_ENV = "AI4EIC_GIT_COMMIT"
+
+
 def _git(*args) -> str | None:
     try:
         r = subprocess.run(["git", "-C", str(HERE), *args], capture_output=True, text=True, timeout=20)
@@ -237,9 +249,15 @@ def provenance_base(argv) -> dict:
     import duckdb
     import pyarrow
 
-    status = _git("status", "--porcelain", "--", ".")
-    return {"script": "figures/ai4eic_2026/extract.py", "argv": list(argv), "git_commit": _git("rev-parse", "HEAD"),
-            "git_dirty": bool(status) if status is not None else None,
+    archived = os.environ.get(ARCHIVE_COMMIT_ENV)
+    if archived:        # the code is a git archive of that commit, with no repository: clean by construction
+        commit, dirty, origin = archived, False, f"{ARCHIVE_COMMIT_ENV} (the code is a git archive of this commit)"
+    else:
+        status = _git("status", "--porcelain", "--", ".")
+        commit, dirty, origin = (_git("rev-parse", "HEAD"), bool(status) if status is not None else None,
+                                 "git rev-parse HEAD")
+    return {"script": "figures/ai4eic_2026/extract.py", "argv": list(argv), "git_commit": commit,
+            "git_dirty": dirty, "git_commit_from": origin,
             "versions": {"python": platform.python_version(), "numpy": np.__version__,
                          "pyarrow": pyarrow.__version__, "duckdb": duckdb.__version__},
             "started": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
@@ -249,7 +267,8 @@ def provenance_base(argv) -> dict:
 
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--root", required=True, type=Path, help="folder holding the v3_<species>_<readout> folders")
+    ap.add_argument("--root", required=True, type=Path,
+                    help="folder holding the v3_<species>_<readout> dataset folders or single .parquet files")
     ap.add_argument("--out", required=True, type=Path, help="folder the aggregates are written to")
     ap.add_argument("--species", nargs="+", default=list(schema.SPECIES), choices=schema.SPECIES)
     ap.add_argument("--readouts", nargs="+", default=list(schema.READOUTS), choices=list(schema.READOUTS))
@@ -260,11 +279,69 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--limit-pairs", type=int, default=None, help="stop after the first N pairs of each species")
     ap.add_argument("--sample-pairs", type=int, default=2000,
                     help="pairs per separation class in slide 11's dashboard sample (0: none)")
-    ap.add_argument("--examples", type=int, default=3, help="example showers per 10-GeV/c bin (F8)")
+    ap.add_argument("--examples", type=int, default=8, help="example showers per 10-GeV/c bin (F8)")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--oracle-block", type=int, default=2000, help="shared towers per oracle block")
-    ap.add_argument("--verify-sha256", action="store_true", help="check every part's SHA-256 (reads every byte)")
+    ap.add_argument("--verify-sha256", action="store_true",
+                    help="check every part's SHA-256 (reads every byte); a single file's is recorded")
+    ap.add_argument("--resume", action="store_true",
+                    help="keep the species an earlier run into --out completed (same commit, clean, same settings) "
+                         "and run the rest")
     return ap
+
+
+#: The arguments that change the aggregates; a resumed run must share them with the run it continues.
+#: (``--batch-rows`` does not change them: the tests hold the results to it, bit for bit.)
+def _settings(a, readouts) -> dict:
+    return {"root": str(Path(a.root).resolve()), "readouts": list(readouts), "limit_pairs": a.limit_pairs,
+            "sample_pairs": a.sample_pairs, "examples": a.examples, "seed": a.seed, "oracle_block": a.oracle_block}
+
+
+SPECIES_FILES = ("meta.json", "showers.npz", "pairs.npz", "oracle.npz", "attention.npz")
+
+
+def _write_provenance(out: Path, prov: dict) -> None:
+    tmp = out / "provenance.json.partial"
+    tmp.write_text(json.dumps(prov, indent=1, default=_json_default))
+    tmp.replace(out / "provenance.json")
+
+
+def _resumable(out: Path, prov: dict) -> dict:
+    """The species an earlier run into ``out`` completed, if it ran the same commit, clean, with the same settings.
+
+    The provenance is written after every species, so it lists exactly the species whose files are complete; one
+    that was running when the run stopped is not listed and runs again. Anything else that differs refuses.
+    """
+    path = out / "provenance.json"
+    if not path.is_file():
+        LOG.info("--resume: no provenance.json in %s; every species runs", out)
+        return {}
+    try:
+        old = json.loads(path.read_text())
+        old["species"].items()
+    except (ValueError, OSError, KeyError, AttributeError, TypeError) as exc:
+        raise source.SourceError(f"--resume refused: {path} cannot be read as this script writes it ({exc!r})") from None
+    why = []
+    if not prov["git_commit"] or old.get("git_commit") != prov["git_commit"]:
+        why.append(f"commit {old.get('git_commit')} against {prov['git_commit']}")
+    if prov["git_dirty"] is not False or old.get("git_dirty") is not False:
+        why.append("uncommitted changes, or a tree whose state is unknown")
+    if old.get("settings") != prov["settings"]:
+        why.append(f"settings {old.get('settings')} against {prov['settings']}")
+    if why:
+        raise source.SourceError(f"--resume refused: the earlier run in {out} differs ({'; '.join(why)}); use another "
+                                 "--out, or run without --resume")
+    kept = {}
+    for sp, info in old["species"].items():
+        files = list(SPECIES_FILES)
+        if isinstance(info.get("sample"), dict) and "refused" not in info["sample"]:
+            files.append("dashboard_sample.parquet")        # written by the earlier run, so it must still be there
+        missing = [f for f in files if not (out / sp / f).is_file()]
+        if missing:
+            LOG.warning("--resume: %s runs again, its %s are missing", sp, ", ".join(missing))
+            continue
+        kept[sp] = {**info, "resumed_from": info.get("resumed_from", old.get("started"))}
+    return kept
 
 
 def main(argv=None) -> int:
@@ -287,14 +364,21 @@ def main(argv=None) -> int:
 
             pyarrow.set_cpu_count(a.threads)
         prov = provenance_base(argv)
-        prov["species"] = {}
+        prov["settings"] = _settings(a, readouts)
+        prov["finished"] = None
+        kept = _resumable(a.out, prov) if a.resume else {}
+        prov["species"] = dict(kept)            # every species the earlier run completed stays described
         for sp in a.species:
+            if sp in kept:
+                LOG.info("%s: kept from the run of %s (--resume)", sp, kept[sp]["resumed_from"])
+                continue
             prov["species"][sp] = run_species(
                 a.root, a.out, sp, readouts, batch_rows=a.batch_rows, limit_pairs=a.limit_pairs,
                 threads=a.threads, memory_limit=a.memory_limit, temp_dir=a.temp_dir, verify=a.verify_sha256,
                 n_examples=a.examples, seed=a.seed, oracle_block=a.oracle_block, sample_pairs=a.sample_pairs)
+            _write_provenance(a.out, prov)      # after every species: a stop loses only the species in hand
         prov["finished"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
-        (a.out / "provenance.json").write_text(json.dumps(prov, indent=1, default=_json_default))
+        _write_provenance(a.out, prov)
         for sp, info in prov["species"].items():
             failed = info["checks_failed"]
             LOG.info("%s: %s", sp, "every check passed" if not failed else

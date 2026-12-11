@@ -720,3 +720,13 @@ When working with calorimeter simulation datasets in this repository:
     - No dark ground. Where a figure shows contrast against the screen card, the card becomes a white framed panel and the labels say the numbers are measured against it.
     - Ink from `export/tokens.js` `PRINT_INK`, every text colour at 4.5:1 or more on white.
     - Drawn for the 160 mm LaTeX text width and included at 100%, so no type is below 9 pt (`MIN_PT`).
+
+---
+
+## 6. Remote Work on the H200 Server
+
+* **Read the guidelines first.** Before doing anything on the H200 (connecting, copying, installing, running or stopping a job), read `~/.claude/h200/H200_GUIDELINES.md` and follow it. It lives outside this repository; the private connection details are in `~/.claude/h200/H200_ACCESS.md`.
+* **This repository is public.** Never put anything into it that reveals how to reach the H200: no host address, port, account name or private-key path, in code, scripts, configuration, documentation, plans, notebooks, test fixtures, commit messages, pull requests or issues, nor in a git-ignored file that could later be committed by mistake.
+  - Where a file must describe the connection, it uses placeholders (`<user>@<h200>`, `<ssh options>`, `<area>`) and points to `~/.claude/h200/H200_ACCESS.md` (private, not in the repository).
+  - A helper that holds the ssh command lives outside the repository.
+  - Before every commit that touches H200 work, scan the staged diff for the connection details (`H200_ACCESS.md` gives the search pattern).

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import shutil
@@ -358,6 +359,18 @@ def test_interval_minima_small_case():
     assert m[0, 2] == 1.0 and m[1, 3] == 2.0 and m[0, 3] == 3.0
 
 
+def unique_slots(sh: dict, readouts=READOUTS) -> np.ndarray:
+    """F1's single showers (``aggregates.dedup``) that F8 counts: the first slot of each, with hits, p in range and
+    a positive deposit."""
+    vals = [sh["e_vis"]]
+    for r in readouts:
+        vals += [sh[f"p_hat__{r}"], sh[f"theta_hat__{r}"]]
+    singles = aggregates.dedup(aggregates.key_bits(sh["p"], sh["theta"], sh["phi"]), vals)
+    idx = singles.index
+    ok = (sh["n_cells"][idx] > 0) & (schema.p_bin(sh["p"][idx], 10.0) >= 0) & (sh["e_vis"][idx] > 0)
+    return idx[ok]
+
+
 def test_attention_counts_each_token_once(tables, baseline):
     _, agg = baseline
     a, sh = agg["attention"], agg["showers"]
@@ -368,30 +381,36 @@ def test_attention_counts_each_token_once(tables, baseline):
     tw = lat.tower_of(t60["x"].to_numpy(), t60["y"].to_numpy())
     ev = t60["event_number"].to_numpy()
     is_b = pc.equal(t60["particle_origin"], "B").to_numpy(zero_copy_only=False)
+    # only each shower's first slot counts (F1's singles)
+    u = unique_slots(sh)
+    keep = np.isin(ev.astype(np.int64) * 2 + is_b, sh["event"][u].astype(np.int64) * 2 + u % 2)
+    assert 0 < keep.sum() < keep.size, "the synthetic pairs must repeat some showers for this test to bite"
     chan = lattice.channel_of_layer(schema.READOUTS["hw1"])[k]
     p = np.where(is_b, t60["incoming_momentum_B"].to_numpy(), t60["incoming_momentum_A"].to_numpy())
     b = schema.p_bin(p, 10.0)
-    tokens = np.unique(np.stack([ev, is_b, tw, chan, b]), axis=1)
+    tokens = np.unique(np.stack([ev, is_b, tw, chan, b])[:, keep], axis=1)
     n_tok = np.zeros((8, 13))
     np.add.at(n_tok, (tokens[4], tokens[3]), 1)
     np.testing.assert_array_equal(a["energy__n_tokens__hw1"], n_tok)
     sc = rows["energy_absolute_shapcam"].to_numpy()
     key = np.stack([ev, is_b, tw, chan])
     _, first = np.unique(key, axis=1, return_index=True)
+    first = first[keep[first]]
     exp = np.zeros((8, 13))
     np.add.at(exp, (b[first], chan[first]), np.abs(sc[first].astype(np.float64)))
     np.testing.assert_allclose(a["energy__abs_shap__hw1"], exp, rtol=1e-12)
     np.testing.assert_allclose(a["energy__pos_shap__hw1"] - a["energy__neg_shap__hw1"],
                                _signed(b, chan, sc, first), rtol=1e-9, atol=1e-9)
-    assert a["energy_layer"].sum() == pytest.approx(sh["e_vis"].sum(), rel=1e-12)
-    assert a["n_showers"].sum() == np.count_nonzero(sh["n_cells"] > 0)
-    # examples: at most two per bin, each with its own rows
+    assert a["energy_layer"].sum() == pytest.approx(sh["e_vis"][u].sum(), rel=1e-12)
+    np.testing.assert_array_equal(a["n_showers"], np.bincount(schema.p_bin(sh["p"][u], 10.0), minlength=8))
+    # examples: at most two per bin, each with its own rows, each a counted shower
     assert a["ex_event"].size <= 2 * 8
     for i in range(a["ex_event"].size):
         m = a["ex_index"] == i
         sel = (ev == a["ex_event"][i]) & (is_b == bool(a["ex_origin"][i]))
         assert m.sum() == sel.sum()
         np.testing.assert_array_equal(a["ex_row_energy"][m], t60["energy"].to_numpy()[sel])
+        assert np.any((sh["event"][u] == a["ex_event"][i]) & (u % 2 == a["ex_origin"][i]))
 
 
 def _signed(b, chan, sc, first):
@@ -405,6 +424,244 @@ def test_examples_do_not_depend_on_the_chunk_size(tables, tmp_path):
     _, a2 = run(tables, tmp_path / "b", batch_rows=10**9, examples=3)
     for k in ("ex_event", "ex_origin", "ex_index", "ex_row_energy"):
         np.testing.assert_array_equal(a1["attention"][k], a2["attention"][k])
+
+
+# ----------------------------------------------------------------------------------------- F8's bands --
+
+def test_band_masks_follow_the_energy_midpoints():
+    from ai4eic import accum_attention as aa
+
+    e = np.array([[0.0, 1.0, 1.0, 1.0, 1.0, 0.0], [0.0] * 6, [4.0, 0.0, 0.0, 0.0, 0.0, 0.0]])
+    m = aa.band_masks(e)
+    # midpoints 0, .125, .375, .625, .875, 1.0: front, front, middle, middle, end, end
+    np.testing.assert_array_equal(m[0].argmax(axis=1), [0, 0, 1, 1, 2, 2])
+    assert not m[1].any()
+    # one populated channel holds the midpoint 0.5: the middle; the empty channels after it (midpoint 1) the end
+    np.testing.assert_array_equal(m[2].argmax(axis=1), [1, 2, 2, 2, 2, 2])
+    assert np.all(m[[0, 2]].sum(axis=2) == 1)
+
+
+def test_depth_quantiles_interpolate_inside_the_layer():
+    from ai4eic import accum_attention as aa
+
+    e = np.array([[1.0, 1.0, 1.0, 1.0], [0.0, 2.0, 0.0, 0.0], [0.0] * 4])
+    z = aa.depth_quantiles(e, np.array([0.0, 10.0, 20.0, 30.0]), 10.0, qs=(0.1, 0.25, 0.5, 0.9))
+    np.testing.assert_allclose(z[0], [4.0, 10.0, 20.0, 36.0])
+    np.testing.assert_allclose(z[1], [11.0, 12.5, 15.0, 19.0])
+    assert np.all(np.isnan(z[2]))
+
+
+def _shower_rows(t60, net, ev, origin):
+    m = (t60["event_number"].to_numpy() == ev) & \
+        (pc.equal(t60["particle_origin"], "B").to_numpy(zero_copy_only=False) == bool(origin))
+    return m
+
+
+def test_attention_groups_match_a_brute_force_per_shower(tables, baseline):
+    """Every per-(bin, group) sum of F8, recomputed shower by shower from the rows."""
+    from ai4eic import accum_attention as aa
+
+    _, agg = baseline
+    a, sh = agg["attention"], agg["showers"]
+    t60 = read_rows(tables / schema.table_dir_name(SPECIES, "60"))
+    nets = {r: read_rows(tables / schema.table_dir_name(SPECIES, r)) for r in READOUTS}
+    lat = lattice.from_parts([p.path for p in source.read_table(tables, SPECIES, "60").parts])
+    k_all = lat.layer_of_z(t60["z"].to_numpy())
+    tw_all = lat.tower_of(t60["x"].to_numpy(), t60["y"].to_numpy())
+    front = lat.layer_z - schema.SHIFT_Z_MM - 0.5 * schema.LAYER_PITCH_MM
+    G = accum_oracle.N_GROUPS
+    want = {"g_n": np.zeros((8, G)), "g_e_layer": np.zeros((8, G, 60)), "g_zq_sum": np.zeros((8, G, 5)),
+            "g_e_band__hw1": np.zeros((8, G, 3)), "g_a_band__energy__abs_shap__hw1": np.zeros((8, G, 3)),
+            "g_e_band_def__energy__abs_shap__hw1": np.zeros((8, G, 3)),
+            "g_a_prof__angle__grad__60": np.zeros((8, G, 60)), "g_a_n__angle__neg_shap__epic7": np.zeros((8, G)),
+            "g_a_band__angle__neg_shap__epic7": np.zeros((8, G, 3))}
+    for s in unique_slots(sh):
+        ev, origin = int(sh["event"][s]), int(s % 2)
+        m = _shower_rows(t60, None, ev, origin)
+        k, tw, e = k_all[m], tw_all[m], t60["energy"].to_numpy()[m]
+        b = int(schema.p_bin(np.array([sh["p"][s]]), 10.0)[0])
+        g = int(accum_oracle.shower_group(aggregates.key_bits([sh["p"][s]], [sh["theta"][s]], [sh["phi"][s]]))[0])
+        e60 = np.bincount(k, weights=e, minlength=60)
+        tot = e60.sum()
+        want["g_n"][b, g] += 1
+        want["g_e_layer"][b, g] += e60 / tot
+        want["g_zq_sum"][b, g] += aa.depth_quantiles(e60[None], front, schema.LAYER_PITCH_MM)[0]
+
+        def bands_of(e_r):
+            cum = np.cumsum(e_r)
+            mid = (cum - e_r / 2) / e_r.sum()
+            return np.where(mid < 0.25, 0, np.where(mid > 0.75, 2, 1))
+
+        def token_sums(r, col, f):
+            chan = lattice.channel_of_layer(schema.READOUTS[r])[k]
+            vals = nets[r][col].to_numpy()[m].astype(np.float64)
+            _, first = np.unique(np.stack([tw, chan]), axis=1, return_index=True)
+            return np.bincount(chan[first], weights=f(vals[first]), minlength=len(schema.READOUTS[r]))
+
+        e_hw = np.bincount(lattice.channel_of_layer(schema.READOUTS["hw1"])[k], weights=e, minlength=13)
+        band_hw = bands_of(e_hw)
+        e_band_hw = np.bincount(band_hw, weights=e_hw, minlength=3) / tot
+        want["g_e_band__hw1"][b, g] += e_band_hw
+        A = token_sums("hw1", "energy_absolute_shapcam", np.abs)
+        if A.sum() > 0:
+            want["g_a_band__energy__abs_shap__hw1"][b, g] += np.bincount(band_hw, weights=A / A.sum(), minlength=3)
+            want["g_e_band_def__energy__abs_shap__hw1"][b, g] += e_band_hw
+        A = token_sums("60", "angle_absolute_gradcam", lambda v: v)
+        if A.sum() > 0:
+            want["g_a_prof__angle__grad__60"][b, g] += A / A.sum()
+        e_ep = np.bincount(lattice.channel_of_layer(schema.READOUTS["epic7"])[k], weights=e, minlength=7)
+        A = token_sums("epic7", "angle_absolute_shapcam", lambda v: np.maximum(-v, 0.0))
+        if A.sum() > 0:
+            want["g_a_n__angle__neg_shap__epic7"][b, g] += 1
+            want["g_a_band__angle__neg_shap__epic7"][b, g] += np.bincount(bands_of(e_ep), weights=A / A.sum(),
+                                                                          minlength=3)
+    for key, w in want.items():
+        np.testing.assert_allclose(a[key], w, rtol=1e-9, atol=1e-12, err_msg=key)
+    assert want["g_a_band__energy__abs_shap__hw1"].sum() > 0 and want["g_n"].sum() == a["n_showers"].sum()
+    # every shower's shares sum to one
+    np.testing.assert_allclose(a["g_e_layer"].sum(axis=2), a["g_n"], rtol=1e-12)
+    np.testing.assert_allclose(a["g_e_band__60"].sum(axis=2), a["g_n"], rtol=1e-12)
+
+
+def test_attention_skips_the_repeats_of_a_shower(baseline):
+    info, agg = baseline
+    ck = info["checks"]
+    a, sh = agg["attention"], agg["showers"]
+    u = unique_slots(sh)
+    assert ck["attention.unique_showers"]["value"] == u.size == a["n_showers"].sum()
+    valid = (sh["n_cells"] > 0) & (schema.p_bin(sh["p"], 10.0) >= 0) & (sh["e_vis"] > 0)
+    assert ck["attention.slots_repeating_a_shower"]["value"] == int(valid.sum()) - u.size > 0
+
+
+# ------------------------------------------------------------------------------- a table in one file --
+
+def single_file_root(tables: Path, dst: Path, *, swap=None) -> Path:
+    """The synthetic tables as single Parquet files (row groups of 3000 rows); ``swap`` = (name, source readout)."""
+    dst.mkdir(parents=True, exist_ok=True)
+    for r in READOUTS:
+        src = swap[1] if swap and swap[0] == r else r
+        t = read_rows(tables / schema.table_dir_name(SPECIES, src))
+        pq.write_table(t, dst / (schema.table_dir_name(SPECIES, r) + ".parquet"), compression="zstd",
+                       row_group_size=3000)
+    return dst
+
+
+def test_a_table_in_one_parquet_file_gives_the_same_aggregates(tables, baseline, tmp_path):
+    root = single_file_root(tables, tmp_path / "single")
+    info, agg = run(root, tmp_path / "agg")
+    _, base = baseline
+    for name in ("showers", "pairs", "oracle", "attention"):
+        assert_same(agg[name], base[name], label=name)
+    t = info["tables"]["60"]
+    assert t["layout"] == "single_file" and t["events"] is None and t["rows"] == baseline[0]["rows"]
+    f = root / (schema.table_dir_name(SPECIES, "60") + ".parquet")
+    assert t["parts"][0]["sha256_computed"] == hashlib.sha256(f.read_bytes()).hexdigest()
+    ev = read_rows(tables / schema.table_dir_name(SPECIES, "60"))["event_number"].to_numpy()
+    assert t["event_range"] == [int(ev.min()), int(ev.max())]
+    assert info["checks_failed"] == []
+
+
+def test_a_single_file_folder_is_preferred_and_a_missing_table_is_named(tables, tmp_path):
+    root = single_file_root(tables, tmp_path / "both")
+    shutil.copytree(tables / schema.table_dir_name(SPECIES, "60"), root / schema.table_dir_name(SPECIES, "60"))
+    assert not source.read_table(root, SPECIES, "60").single_file
+    assert source.read_table(root, SPECIES, "hw1").single_file
+    with pytest.raises(source.SourceError, match="no single file"):
+        source.read_table(root, "pion", "60")
+
+
+def test_a_single_file_under_the_wrong_readout_fails_the_token_check(tables, tmp_path):
+    root = single_file_root(tables, tmp_path / "swapped", swap=("epic7", "hw1"))
+    info, _ = run(root, tmp_path / "agg")
+    bad = [k for k in info["checks_failed"] if k.startswith("attention.max_token_spread.") and "epic7" in k]
+    assert bad, info["checks_failed"]
+
+
+def test_a_run_from_an_archive_names_its_commit(monkeypatch):
+    monkeypatch.setenv(extract.ARCHIVE_COMMIT_ENV, "0123abcd")
+    prov = extract.provenance_base([])
+    assert (prov["git_commit"], prov["git_dirty"]) == ("0123abcd", False)
+    assert prov["git_commit_from"].startswith(extract.ARCHIVE_COMMIT_ENV)
+    monkeypatch.delenv(extract.ARCHIVE_COMMIT_ENV)
+    assert extract.provenance_base([])["git_commit_from"] == "git rev-parse HEAD"
+
+
+def test_resume_keeps_the_species_an_earlier_run_completed(tables, tmp_path, monkeypatch):
+    monkeypatch.setenv(extract.ARCHIVE_COMMIT_ENV, "0123abcd")
+    out = tmp_path / "agg"
+    sp_dir = out / SPECIES
+    args = ["--root", str(tables), "--out", str(out), "--species", SPECIES, "--threads", "2", "--examples", "2",
+            "--sample-pairs", "4"]
+    assert extract.main(args) == 0
+    first = json.loads((out / "provenance.json").read_text())
+    assert first["finished"] and list(first["species"]) == [SPECIES]
+    assert (sp_dir / "dashboard_sample.parquet").is_file()
+    stamp = lambda: (sp_dir / "attention.npz").stat().st_mtime_ns  # noqa: E731
+    t0 = stamp()
+    assert extract.main(args + ["--resume"]) == 0
+    second = json.loads((out / "provenance.json").read_text())
+    assert second["species"][SPECIES]["resumed_from"] == first["started"] and second["finished"]
+    assert stamp() == t0                                                       # kept, not run again
+
+    # refusals, each before anything is written
+    assert extract.main(args + ["--resume", "--seed", "7"]) == 1               # other settings
+    monkeypatch.setenv(extract.ARCHIVE_COMMIT_ENV, "fedcba98")
+    assert extract.main(args + ["--resume"]) == 1                              # another commit
+    monkeypatch.delenv(extract.ARCHIVE_COMMIT_ENV)
+    monkeypatch.setattr(extract, "_git", lambda *a: " M x.py" if a[0] == "status" else "0123abcd")
+    assert extract.main(args + ["--resume"]) == 1                              # the same commit, uncommitted changes
+    assert json.loads((out / "provenance.json").read_text()) == second and stamp() == t0
+    monkeypatch.undo()
+
+    # a species whose files are incomplete runs again: a lost sample, or a lost array
+    monkeypatch.setenv(extract.ARCHIVE_COMMIT_ENV, "0123abcd")
+    for lost in ("dashboard_sample.parquet", "oracle.npz"):
+        (sp_dir / lost).unlink()
+        assert extract.main(args + ["--resume"]) == 0
+        assert (sp_dir / lost).is_file() and stamp() != t0
+        assert "resumed_from" not in json.loads((out / "provenance.json").read_text())["species"][SPECIES]
+        t0 = stamp()
+
+    (out / "provenance.json").write_text("{not json")
+    assert extract.main(args + ["--resume"]) == 1                              # unreadable: refused
+    (out / "provenance.json").unlink()
+    assert extract.main(args + ["--resume"]) == 0 and stamp() != t0            # nothing to keep: runs
+
+
+def test_the_readouts_are_compared_on_what_each_table_knows(tables):
+    t = {r: source.read_table(tables, SPECIES, r) for r in READOUTS}
+    single = dataclasses.replace(t["60"], manifest={**t["60"].manifest, "layout": source.SINGLE_FILE, "events": None})
+    assert single.events is None
+    source.check_species({"60": single, "hw1": t["hw1"], "epic7": t["epic7"]})
+    off = dataclasses.replace(t["epic7"], manifest={**t["epic7"].manifest, "events": t["epic7"].events + 1})
+    with pytest.raises(source.MisalignedReadouts, match="events"):
+        source.check_species({"60": single, "hw1": t["hw1"], "epic7": off})
+
+
+def test_a_single_file_without_statistics_and_one_with_a_text_event_number(tables, tmp_path):
+    rows = read_rows(tables / schema.table_dir_name(SPECIES, "60"))
+    f = tmp_path / (schema.table_dir_name(SPECIES, "60") + ".parquet")
+    pq.write_table(rows, f, row_group_size=3000, write_statistics=False)
+    single = source.read_single_file(f, SPECIES, "60")
+    assert single.event_range is None and single.rows == rows.num_rows
+    source.check_species({"60": single, **{r: source.read_table(tables, SPECIES, r) for r in ("hw1", "epic7")}})
+    i = rows.schema.get_field_index("event_number")
+    pq.write_table(rows.set_column(i, "event_number", pc.cast(rows["event_number"], pa.string())), f)
+    with pytest.raises(source.SourceError, match="not an integer"):
+        source.read_single_file(f, SPECIES, "60")
+
+
+def test_the_dashboard_sample_reads_a_single_file(tables, tmp_path):
+    from ai4eic import sample as smp
+
+    root = single_file_root(tables, tmp_path / "single")
+    a = smp.write_sample(root / (schema.table_dir_name(SPECIES, "60") + ".parquet"), tmp_path / "a.parquet",
+                         n_per_class=4, seed=42, threads=2)
+    b = smp.write_sample(tables / schema.table_dir_name(SPECIES, "60"), tmp_path / "b.parquet", n_per_class=4,
+                         seed=42, threads=2)
+    assert a["classes"] == b["classes"]
+    ta, tb = pq.read_table(tmp_path / "a.parquet"), pq.read_table(tmp_path / "b.parquet")
+    assert ta.equals(tb)
 
 
 # ------------------------------------------------------------------------------------- slide 11's sample --

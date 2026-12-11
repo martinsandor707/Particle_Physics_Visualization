@@ -1,8 +1,19 @@
-"""Reading the v3 dataset folders: manifests, schema checks, and the readouts' lockstep stream of whole pairs.
+"""Reading the v3 tables: manifests, schema checks, and the readouts' lockstep stream of whole pairs.
 
 A table is one dataset folder, ``v3_<species>_<readout>/``. Its manifest is the only list of its parts (a folder is
-never globbed: a stale part can sit beside the listed ones). The three readouts of a species hold the same rows in the
-same order and differ only in their network columns, so they are streamed together, row for row:
+never globbed: a stale part can sit beside the listed ones). A table may also be one Parquet file,
+``v3_<species>_<readout>.parquet``: the folder's parts joined byte for byte into one file (column chunks, row groups
+and statistics as written; only the footer rebuilt), with no manifest. Then (:func:`read_single_file`):
+
+- the columns and their types are checked against the v3 layout from the file's own footer;
+- the readout and its widths come from the file name and :data:`schema.READOUTS`, with nothing to check them against
+  but the data: a token must carry one value (``accum_attention``'s ``max_token_spread``, 0 expected);
+- the row count comes from the footer, the event range from the row groups' ``event_number`` statistics, and the
+  number of events is not known before the stream (the lockstep checks below hold row for row either way);
+- ``--verify-sha256`` records the file's SHA-256, with nothing to verify it against.
+
+A folder is used when both exist. The three readouts of a species hold the same rows in the same order and differ
+only in their network columns, so they are streamed together, row for row:
 
 - each table is read as one ordered stream: its parts in manifest order, each part's row groups in file order
   (``pyarrow.parquet.ParquetFile.iter_batches``, ordered by construction; only the requested columns are read);
@@ -45,8 +56,8 @@ class Part:
     file: str
     path: Path
     rows: int
-    event_min: int
-    event_max: int
+    event_min: int | None       # None: a single file whose row groups carry no statistics
+    event_max: int | None
     sha256: str | None
     bytes: int | None
 
@@ -62,34 +73,60 @@ class Table:
     parts: tuple[Part, ...]
     widths: tuple[int, ...]
 
+    #: SHA-256 digests computed by :func:`verify_sha256` where there was none to verify against (single files).
+    computed_sha256: dict = field(default_factory=dict, compare=False)
+
+    @property
+    def single_file(self) -> bool:
+        return self.manifest.get("layout") == SINGLE_FILE
+
     @property
     def rows(self) -> int:
         return int(self.manifest["rows"])
 
     @property
-    def events(self) -> int:
-        return int(self.manifest["events"])
+    def events(self) -> int | None:
+        """The number of events (pairs); None for a single file, where it is known only after the stream."""
+        e = self.manifest.get("events")
+        return None if e is None else int(e)
 
     @property
-    def event_range(self) -> tuple[int, int]:
+    def event_range(self) -> tuple[int, int] | None:
+        """The first and last event number; None when a single file's row groups carry no statistics."""
+        if any(p.event_min is None or p.event_max is None for p in self.parts):
+            return None
         return min(p.event_min for p in self.parts), max(p.event_max for p in self.parts)
 
     def provenance(self) -> dict:
         m = self.manifest
-        return {"path": str(self.path), "tool": m.get("tool"), "created": m.get("created"),
-                "synthetic": bool(m.get("synthetic", False)), "rows": self.rows, "events": self.events,
-                "event_range": list(self.event_range), "widths": list(self.widths),
+        er = self.event_range
+        return {"path": str(self.path), "layout": m.get("layout", "folder"), "tool": m.get("tool"),
+                "created": m.get("created"), "synthetic": bool(m.get("synthetic", False)), "rows": self.rows,
+                "events": self.events, "event_range": None if er is None else list(er), "widths": list(self.widths),
+                "widths_from": m.get("widths_from", "manifest"),
                 "parts": [{"file": p.file, "rows": p.rows, "event_min": p.event_min, "event_max": p.event_max,
-                           "bytes": p.bytes, "sha256": p.sha256} for p in self.parts],
-                "manifest_checks": m.get("checks", {})}
+                           "bytes": p.bytes, "sha256": p.sha256,
+                           "sha256_computed": self.computed_sha256.get(p.file)} for p in self.parts],
+                "manifest_checks": m.get("checks", {}),
+                "file_metadata": m.get("file_metadata", {})}
+
+
+#: ``Table.manifest["layout"]`` of a table read from one Parquet file.
+SINGLE_FILE = "single_file"
 
 
 def read_table(root: Path | str, species: str, readout: str) -> Table:
-    """The table ``<root>/v3_<species>_<readout>``: its manifest read and checked against the v3 layout."""
+    """The table ``<root>/v3_<species>_<readout>``: a dataset folder's manifest read and checked against the v3
+    layout, or, where there is no folder, the single file ``v3_<species>_<readout>.parquet`` (:func:`read_single_file`).
+    """
     path = Path(root) / schema.table_dir_name(species, readout)
+    single = Path(root) / (schema.table_dir_name(species, readout) + ".parquet")
+    if not path.is_dir() and single.is_file():
+        return read_single_file(single, species, readout)
     mpath = path / schema.MANIFEST_NAME
     if not mpath.is_file():
-        raise SourceError(f"{path}: no {schema.MANIFEST_NAME}")
+        raise SourceError(f"{path}: no {schema.MANIFEST_NAME}" + ("" if path.is_dir() else
+                                                                  f" (and no single file {single.name})"))
     try:
         m = json.loads(mpath.read_text())
     except json.JSONDecodeError as exc:
@@ -132,6 +169,56 @@ def read_table(root: Path | str, species: str, readout: str) -> Table:
     return Table(species=species, readout=readout, path=path, manifest=m, parts=tuple(parts), widths=widths)
 
 
+def _text(v: bytes, limit: int = 4000) -> str:
+    t = v.decode("utf-8", errors="replace")
+    return t if len(t) <= limit else t[:limit] + f"… ({len(t)} characters)"
+
+
+def read_single_file(path: Path | str, species: str, readout: str) -> Table:
+    """A table held in one Parquet file (the parts joined, no manifest): its footer checked against the v3 layout."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    path = Path(path)
+    if readout not in schema.READOUTS:
+        raise SourceError(f"{path.name}: unknown readout {readout!r}")
+    try:
+        pf = pq.ParquetFile(path)
+    except Exception as exc:  # noqa: BLE001  (pyarrow raises several types for a file it cannot read)
+        raise SourceError(f"{path}: not a readable Parquet file ({type(exc).__name__}: {exc})") from None
+    md = pf.metadata
+    names = list(pf.schema_arrow.names)
+    if names != list(schema.COLUMNS):
+        missing = sorted(set(schema.COLUMNS) - set(names))
+        extra = sorted(set(names) - set(schema.COLUMNS))
+        raise SourceError(f"{path.name}: columns differ from the v3 layout (missing {missing}, extra {extra}, "
+                          f"or another order)")
+    col = names.index("event_number")
+    if not pa.types.is_integer(pf.schema_arrow.field("event_number").type):
+        raise SourceError(f"{path.name}: event_number is {pf.schema_arrow.field('event_number').type}, not an integer")
+    emin = emax = None
+    for i in range(md.num_row_groups):
+        st = md.row_group(i).column(col).statistics
+        if st is None or not st.has_min_max:
+            emin = emax = None
+            break
+        emin = int(st.min) if emin is None else min(emin, int(st.min))
+        emax = int(st.max) if emax is None else max(emax, int(st.max))
+    kv = {k.decode("utf-8", errors="replace"): _text(v) for k, v in (md.metadata or {}).items()
+          if k != b"ARROW:schema"}
+    manifest = {"layout": SINGLE_FILE, "schema": schema.SCHEMA_NAME, "schema_version": schema.SCHEMA_VERSION,
+                "columns": list(schema.COLUMNS), "readout": {"name": readout,
+                                                            "layers_per_channel": list(schema.READOUTS[readout])},
+                "widths_from": "file name (schema.READOUTS); checked by the tokens' spread",
+                "rows": int(md.num_rows), "events": None, "row_groups": int(md.num_row_groups),
+                "tool": f"single Parquet file, no manifest (created_by {md.created_by!r})", "created": None,
+                "file_metadata": kv}
+    part = Part(file=path.name, path=path, rows=int(md.num_rows), event_min=emin, event_max=emax, sha256=None,
+                bytes=path.stat().st_size)
+    return Table(species=species, readout=readout, path=path, manifest=manifest, parts=(part,),
+                 widths=tuple(schema.READOUTS[readout]))
+
+
 def check_files(table: Table) -> None:
     """Every part's Parquet footer: the row count the manifest gives and the v3 columns with their types."""
     import pyarrow.parquet as pq
@@ -154,29 +241,36 @@ def check_files(table: Table) -> None:
 
 
 def verify_sha256(table: Table) -> None:
-    """Every part's SHA-256 against the manifest (reads every byte: opt-in)."""
+    """Every part's SHA-256 against the manifest (reads every byte: opt-in); a single file's is recorded."""
     import hashlib
 
     for p in table.parts:
-        if not p.sha256:
+        if not p.sha256 and not table.single_file:
             raise SourceError(f"{table.path.name}/{p.file}: the manifest gives no sha256")
         h = hashlib.sha256()
         with open(p.path, "rb") as fh:
             for block in iter(lambda: fh.read(1 << 24), b""):
                 h.update(block)
-        if h.hexdigest() != p.sha256:
+        if table.single_file:
+            table.computed_sha256[p.file] = h.hexdigest()
+        elif h.hexdigest() != p.sha256:
             raise SourceError(f"{table.path.name}/{p.file}: sha256 differs from the manifest")
 
 
 def check_species(tables: dict[str, Table]) -> None:
-    """The readouts of one species must describe the same rows: rows, events and event range agree."""
-    ref_name = next(iter(tables))
-    ref = tables[ref_name]
-    for r, t in tables.items():
-        for what, a, b in (("rows", t.rows, ref.rows), ("events", t.events, ref.events),
-                           ("event range", t.event_range, ref.event_range)):
-            if a != b:
-                raise MisalignedReadouts(f"{t.path.name} and {ref.path.name} differ in {what}: {a} != {b}")
+    """The readouts of one species must describe the same rows: rows, events and event range agree.
+
+    Each is compared among the tables that know it: a single file's events, and its range where its row groups carry
+    no statistics, are known only after the stream (which compares every row's keys), so it sits those out while the
+    others are still held to one another.
+    """
+    for what in ("rows", "events", "event_range"):
+        known = [(t, getattr(t, what)) for t in tables.values() if getattr(t, what) is not None]
+        for t, v in known[1:]:
+            ref, want = known[0]
+            if v != want:
+                raise MisalignedReadouts(f"{t.path.name} and {ref.path.name} differ in "
+                                         f"{what.replace('_', ' ')}: {v} != {want}")
 
 
 # ------------------------------------------------------------------------------------------------- streams --

@@ -24,17 +24,10 @@ from pathlib import Path
 import numpy as np
 
 from . import schema
-from .accum_attention import splitmix64
+from .hashing import bits32, key_bits, splitmix64  # noqa: F401  (key_bits re-exported)
 
 
-def _bits32(a) -> np.ndarray:
-    """float32 bit patterns, −0.0 read as +0.0."""
-    return (np.asarray(a, dtype=np.float32) + np.float32(0.0)).view(np.uint32)
-
-
-def key_bits(p, theta, phi) -> np.ndarray:
-    """(n, 3) uint32: the float32 bits of a shower's incident p, θ and φ, its identity in the test set."""
-    return np.column_stack([_bits32(p), _bits32(theta), _bits32(phi)])
+_bits32 = bits32
 
 
 def fold_of(bits: np.ndarray) -> np.ndarray:
