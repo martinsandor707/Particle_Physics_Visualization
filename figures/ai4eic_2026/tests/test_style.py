@@ -195,6 +195,9 @@ def test_helpers():
     assert style.d_label(0, None) == "any D" and style.d_label(0, float("inf")) == "any D"
     assert style.num(-0.04, 1) == "0.0" and style.num(-0.06, 1) == "−0.1" and style.num(-0.0) == "0.00"
     assert style.nice_top(0.37) == 0.4 and style.nice_top(11.0) == 12.0 and style.nice_top(0.0) == 1.0
+    # a ratio panel always holds its y = 1 rule inside: 1.2 when nothing reaches above 1
+    assert style.ratio_top(0.75) == 1.2 and style.ratio_top(1.0) == 1.2 and style.ratio_top(0.0) == 1.2
+    assert style.ratio_top(1.36) == 1.5 and style.ratio_top(2.1) == 2.5
     assert style.dodge(0, 3) == -0.6 and style.dodge(1, 3) == 0.0 and style.dodge(2, 4) == pytest.approx(0.3)
     lit = style.LITERATURE["pi"]
     assert lit.sigma_over_e(np.array([1.0]))[0] == pytest.approx(np.hypot(0.272, 0.010))

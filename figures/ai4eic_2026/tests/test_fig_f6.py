@@ -46,6 +46,7 @@ def test_text_and_ranges(built):
     bots = [axes[1, c].get_ylim() for c in range(3)]
     assert len(set(tops)) == 1 and len(set(bots)) == 1
     assert tops[0][0] == 0 and bots[0][0] == 0
+    assert bots[0][1] > 1.0                     # the ratio panels' y = 1 rule lies inside them (style.ratio_top)
     for p in rec["panels"]:
         for part, lim in (("series", tops[0][1]), ("ratio", bots[0][1])):
             for s in p[part].values():

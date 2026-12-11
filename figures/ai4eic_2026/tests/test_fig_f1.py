@@ -37,6 +37,7 @@ def test_text_and_ranges(pion, builder):
     assert rec["top_ylim"][1] >= top - 1e-9
     bt = max((s["hi"].max() for s in rec["ratio"].values() if s["hi"].size), default=0)
     assert rec["bottom_ylim"][1] >= bt - 1e-9
+    assert rec["bottom_ylim"][1] > 1.0                      # the y = 1 rule lies inside the panel, not on its frame
     for part in (rec["series"], rec["ratio"]):
         for k, s in part.items():
             assert len(s["drawn"]) == s["x"].size

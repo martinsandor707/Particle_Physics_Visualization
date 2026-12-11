@@ -29,8 +29,12 @@ from . import aggregates, numbers, singles, stats, style
 SLIDE_ANGLE = "9"
 SLIDE = "F7"
 RANGES = ((0.0, 80.0), (5.0, 80.0), (5.0, 70.0))
-#: The deck's slide-9 polar-angle σ68 at 60 layers, mrad.
-ANGLE_REFERENCE = {"proton": 1.02, "pion": 0.86, "electron": 0.31}
+#: Polar-angle σ68 (mrad) over 0–80 GeV/c per readout, from Tamás's v3 test table (final_test.md), on his 300,000
+#: test showers per species; the draft's slide 9 rounds the 60-layer column to 1.02 / 0.86 / 0.31.
+ANGLE_REFERENCE = {"proton": {"60": 1.021, "hw1": 1.197, "epic7": 1.338},
+                   "pion": {"60": 0.861, "hw1": 1.025, "epic7": 1.163},
+                   "electron": {"60": 0.306, "hw1": 0.331, "epic7": 0.398}}
+ANGLE_REFERENCE_SOURCE = "Tamás's v3 test table (final_test.md), his 300,000 test showers"
 QUANTITIES = ("energy", "position", "angle")
 SCALE = {"energy": 100.0, "position": 1.0, "angle": 1.0}
 #: The position panel's fixed separation band (mm), and the seed positions of the cluster bootstraps.
@@ -274,10 +278,10 @@ def add_numbers(ctx: Context, nb: numbers.Numbers) -> None:
         for lo, hi in RANGES:
             est = singles.over_range(ctx.angle[r], ss.p, lo, hi, singles.SERIES_CODE["angle:" + r])
             extra = {"species": sname, "series": r, "p_range": [lo, hi]}
-            if (lo, hi) == (0.0, 80.0) and r == "60" and sname in ANGLE_REFERENCE:
-                ref = ANGLE_REFERENCE[sname]
-                extra.update(reference=ref, reference_source="draft deck, slide 9",
-                             reference_label="Polar-angle σ68 with 60 layers",
+            ref = ANGLE_REFERENCE.get(sname, {}).get(r) if (lo, hi) == (0.0, 80.0) else None
+            if ref is not None:
+                extra.update(reference=ref, reference_source=ANGLE_REFERENCE_SOURCE,
+                             reference_label=f"Polar-angle σ68, {lab}",
                              difference=None if est.sigma68.value is None else est.sigma68.value - ref)
             nb.add(SLIDE_ANGLE, f"f7.angle.sigma68.{sname}.{r}.{lo:g}-{hi:g}",
                    f"{sname} {lab} polar-angle σ68, {lo:g}–{hi:g} GeV/c", est.sigma68, unit=" mrad",

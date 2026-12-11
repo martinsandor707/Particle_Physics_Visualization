@@ -239,6 +239,7 @@ def test_split_family_against_numpy(proton):
     nb = numbers.Numbers()
     fig_f3.add_numbers(proton, fig_f3.build_cards(proton), nb)
     got = {i.key: i for i in nb.items if i.slide == "11"}
+    s14 = {i.key: i for i in nb.items if i.slide == "14"}
     shared = proton.pairs["n_shared_towers"] > 0
     k = np.arange(proton.n_pairs)
     slot = 2 * k + proton.pairs["smaller"].astype(int)
@@ -263,7 +264,27 @@ def test_split_family_against_numpy(proton):
         b = got[f"mae_w60.proton.{r}.ratio_of_sums"]
         assert b.value == pytest.approx(sae.sum() / et.sum(), rel=1e-12)
         assert b.lo < b.value < b.hi
-    assert {i.key for i in nb.items if i.slide == "14"} == {k for k in got if k.startswith("mae_w60.")}
+        # Tamás's form: shower A (slot 2k) over the pairs with a shared tower, against his table
+        e_a = proton.slots["e_true_share"][2 * k].astype(float)
+        s_a = proton.slots[f"e_split__{r}"][2 * k].astype(float)
+        ok = shared & (e_a > 0)
+        item = got[f"a_split_error.proton.{r}.shared"]
+        assert item.value == pytest.approx(100 * np.median(np.abs(s_a[ok] / e_a[ok] - 1.0)), rel=1e-12)
+        assert item.n == item.n_pairs == int(ok.sum()) and item.unit == "%"
+        assert item.extra["reference"] == fig_f3.A_SHARED_REFERENCE["proton"][r]
+        assert item.extra["difference"] == pytest.approx(item.value - item.extra["reference"], rel=1e-12)
+        # MAE_w60 per overlap class, each against its own column of the table
+        for j, c in enumerate(fig_f3.OVERLAP_CLASSES):
+            m = proton.pairs["overlap"] == c
+            cls = s14[f"mae_w60.proton.{r}.overlap{c}"]
+            assert cls.extra["reference"] == fig_f3.MAE_BY_OVERLAP_REFERENCE["proton"][r][j]
+            if m.sum() >= 2:
+                assert cls.value == pytest.approx(x[m].mean(), rel=1e-12) and cls.n == int(m.sum())
+            else:
+                assert cls.value is None
+    assert len({int(c) for c in proton.pairs["overlap"]} & set(fig_f3.OVERLAP_CLASSES)) >= 3   # the test sees classes
+    assert {i.key for i in nb.items if i.slide == "14" and ".overlap" not in i.key} == \
+        {k for k in got if k.startswith("mae_w60.")}
     # slide 12: the class medians over all p equal numpy's over the pooled showers
     s12 = {i.key: i for i in nb.items if i.slide == "12"}
     for idx, (cls, lo, hi) in enumerate(fig_f3.CLASSES):
@@ -284,7 +305,8 @@ def _tiny_species(e_true: np.ndarray, e_split: np.ndarray, d: np.ndarray, p: np.
     for r in ("60", "hw1", "epic7"):
         slots[f"e_split__{r}"] = e_split
     pairs = {"event": np.arange(n_pairs), "d": d, "smaller": np.asarray(smaller, np.int8),
-             "n_shared_towers": np.asarray(shared), "e_tot": np.asarray(e_tot, float)}
+             "n_shared_towers": np.asarray(shared), "e_tot": np.asarray(e_tot, float),
+             "overlap": np.zeros(n_pairs, np.int16)}
     for r in ("60", "hw1", "epic7"):
         pairs[f"sae__{r}"] = np.asarray(sae, float)
     return aggregates.Species("proton", Path("."), {"readouts": ["60", "hw1", "epic7"]}, slots, pairs, {}, {})
@@ -298,6 +320,7 @@ def test_hand_made_answers():
     sp = _tiny_species(e_true, e_split, d=np.array([10.0, 15.0, 600.0]), p=np.full(6, 12.0), smaller=[0, 0, 1],
                        sae=[1.0, 0.5, 2.0], e_tot=[10.0, 10.0, 4.0], shared=[3, 0, 1])
     assert fig_f3.smaller_split_error(sp, "60") == pytest.approx([0.25, 0.25, 1.0])
+    assert fig_f3.a_split_error(sp, "60") == pytest.approx([0.25, 0.25, 0.2])
     a, b = fig_f3.mae_w60_forms(sp.pairs["sae__60"], sp.pairs["e_tot"])
     assert a.value == pytest.approx((0.1 + 0.05 + 0.5) / 3) and a.lo is None and a.n == 3
     assert b.value == pytest.approx(3.5 / 24) and b.lo is None
@@ -307,6 +330,12 @@ def test_hand_made_answers():
     got = {i.key: i for i in nb.items}
     assert got["smaller_split_error.proton.60.shared"].value == pytest.approx(100 * np.median([0.25, 1.0]))
     assert got["smaller_split_error.proton.60.all"].value == pytest.approx(25.0)
+    # shower A of the two pairs with a shared tower (pairs 0 and 2): |3/4 − 1| and |4/5 − 1|
+    assert got["a_split_error.proton.60.shared"].value == pytest.approx(100 * np.median([0.25, 0.2]))
+    assert got["a_split_error.proton.60.shared"].extra["reference"] == 4.7
+    # every pair is in overlap class 0: its MAE_w60 is the overall one, and the empty classes report nothing
+    assert got["mae_w60.proton.60.overlap0"].value == pytest.approx((0.1 + 0.05 + 0.5) / 3)
+    assert got["mae_w60.proton.60.overlap40"].value is None and got["mae_w60.proton.60.overlap40"].n == 0
     # two pairs in d0-20: the median of their four showers; one pair in d500-1000: below the 2-pair report floor
     assert got["split_median_rel.proton.d0-20.60"].value == pytest.approx(100 * np.median([0.25, 1 / 6, 0.25, 0.0625]))
     assert got["split_median_rel.proton.d0-20.60"].n_pairs == 2
@@ -358,3 +387,12 @@ def test_shared_showers_widen_the_card_intervals():
     (w_shared, f_shared), (w_alone, f_alone) = widths
     assert f_shared > 1.5 and w_shared > 1.5 * w_alone
     assert f_alone >= 1.0
+
+
+def test_reference_tables_cover_every_species_and_readout():
+    """Tamás's references exist for every species and readout, and each per-class row has one value per class."""
+    for sp in schema.SPECIES:
+        for r in ("60", "hw1", "epic7"):
+            assert fig_f3.MAE_REFERENCE[sp][r] > 0 and fig_f3.A_SHARED_REFERENCE[sp][r] > 0
+            row = fig_f3.MAE_BY_OVERLAP_REFERENCE[sp][r]
+            assert len(row) == len(fig_f3.OVERLAP_CLASSES) and all(v > 0 for v in row)

@@ -4,7 +4,7 @@ import copy
 import numpy as np
 import pytest
 
-from ai4eic import aggregates, fig_f1, fig_f7, numbers, singles, stats, style
+from ai4eic import aggregates, fig_f1, fig_f7, numbers, schema, singles, stats, style
 
 SPECIES = ("proton", "pion", "electron")
 
@@ -128,15 +128,24 @@ def test_drawn_bins_drawable(pion):
                 assert e.n_gate >= 20
 
 
+def test_angle_reference_covers_every_species_and_readout():
+    assert set(fig_f7.ANGLE_REFERENCE) == set(schema.SPECIES)
+    for refs in fig_f7.ANGLE_REFERENCE.values():
+        assert set(refs) == set(schema.READOUTS)
+        assert refs["60"] < refs["hw1"] < refs["epic7"]   # his table: every readout loses angle
+
+
 def test_numbers(pion_sp, pion):
     nb = numbers.Numbers()
     fig_f7.add_numbers(pion, nb)
     byk = {i.key: i for i in nb.items}
-    n9 = byk["f7.angle.sigma68.pion.60.0-80"]
-    assert n9.slide == "9" and n9.extra["reference"] == 0.86
-    assert n9.extra["reference_source"] == "draft deck, slide 9"
-    assert n9.extra["difference"] == pytest.approx(n9.value - 0.86)
-    assert "reference" not in byk["f7.angle.sigma68.pion.hw1.0-80"].extra
+    for r, ref in (("60", 0.861), ("hw1", 1.025), ("epic7", 1.163)):
+        n9 = byk[f"f7.angle.sigma68.pion.{r}.0-80"]
+        assert n9.slide == "9" and n9.extra["reference"] == ref
+        assert n9.extra["reference_source"] == fig_f7.ANGLE_REFERENCE_SOURCE
+        assert n9.extra["difference"] == pytest.approx(n9.value - ref)
+        # only the full range carries the table's value: his σ68 is over 0–80 GeV/c
+        assert "reference" not in byk[f"f7.angle.sigma68.pion.{r}.5-80"].extra
     r = byk["f7.position.r68.pion.60.D<100.all-p"]
     assert r.n_pairs is not None and r.n is not None
     assert any(k.startswith("f7.depth.sigma68.pion") for k in byk)

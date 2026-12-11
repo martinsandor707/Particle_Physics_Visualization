@@ -349,7 +349,10 @@ def add_numbers(nb: numbers.Numbers, sp: aggregates.Species, rec: dict) -> None:
             extra.update(issue_widths=list(ov.ISSUE_DP6), matches_issue=tuple(w) == ov.ISSUE_DP6)
         if k in ov.TAMAS_V3_ETA and s in ov.TAMAS_V3_ETA[k]:
             ref = ov.TAMAS_V3_ETA[k][s]
-            extra.update(reference=ref, reference_source="Tamás's v3 oracle table (training pairs; ~0.01 expected)",
+            extra.update(reference=ref,
+                         reference_source="Tamás's v3 oracle table, on his train pairs; these tables are his test "
+                                          "split, whose hadron pairs hold fewer 40%+ overlap pairs (README, "
+                                          "Validation targets)",
                          difference=None if e.value is None else e.value - ref)
         nb.add(SLIDE, f"{s}.eta.{k}.all", f"{s}: η of {st.label}, all pairs", e, n_pairs=rec["n_pairs"],
                n_mixing_pairs=rec["n_mixing"], definition=f"{defn} Widths {ov.widths_text(w)}.", note=note,

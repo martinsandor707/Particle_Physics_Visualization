@@ -290,7 +290,7 @@ def build(ctx: Context):
                 prec["ratio"][k] = rp
         prec["empty"] = not any(s["x"].size for s in prec["series"].values())
         record["panels"].append(prec)
-    top_y, bot_y = style.nice_top(peak_top), style.nice_top(peak_ratio)
+    top_y, bot_y = style.nice_top(peak_top), style.ratio_top(peak_ratio)
     for c, (_key, lo, hi) in enumerate(PANELS):
         top, bot = axes[0, c], axes[1, c]
         for ax in (top, bot):

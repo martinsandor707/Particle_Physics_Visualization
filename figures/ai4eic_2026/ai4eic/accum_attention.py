@@ -42,7 +42,7 @@ import numpy as np
 
 from . import schema
 from .accum_oracle import N_GROUPS, shower_group
-from .chunk import PairChunk
+from .chunk import PairChunk, running_max
 from .hashing import bits32, hash_words, key_bits, splitmix64  # noqa: F401  (splitmix64 re-exported)
 
 NETWORKS = ("energy", "angle", "segmentation")
@@ -239,9 +239,9 @@ class AttentionAccumulator:
                 g = ch.net[r][f"{n}_absolute_gradcam"][o]
                 s = ch.net[r][f"{n}_absolute_shapcam"][o]
                 for mname, v in (("gradcam", g), ("shapcam", s)):
-                    spread = float(np.max(np.abs(v - v[starts][tok]))) if v.size else 0.0
+                    spread = np.max(np.abs(v - v[starts][tok])) if v.size else 0.0
                     key = f"{n}_{mname}__{r}"
-                    self.checks["max_token_spread"][key] = max(self.checks["max_token_spread"][key], spread)
+                    self.checks["max_token_spread"][key] = running_max(self.checks["max_token_spread"][key], spread)
                 gv = g[starts].astype(np.float64)
                 sv = s[starts].astype(np.float64)
                 for meas, v in (("abs_shap", np.abs(sv)), ("pos_shap", np.maximum(sv, 0.0)),

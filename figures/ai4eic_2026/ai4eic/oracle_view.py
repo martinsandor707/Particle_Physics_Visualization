@@ -43,7 +43,8 @@ EPIC8: tuple[int, ...] = (5, 5, 5, 5, 10, 10, 10, 10)
 #: issue #3's "DP <= 6" layout, to compare with :func:`partitions.dp_optimum` (max_width=6) on v3.
 ISSUE_DP6: tuple[int, ...] = (3, 3, 3, 3, 3, 4, 5, 6, 6, 6, 6, 6, 6)
 
-#: Tamás's v3 η (``results/v3/oracle_train.csv``, the training pairs, so about 0.01 of difference is expected).
+#: Tamás's v3 η (``results/v3/oracle_train.csv``), on his train pairs. These tables are his test split, whose hadron
+#: pairs hold fewer 40%+ overlap pairs, so the hadron η here is lower (README, Validation targets).
 TAMAS_V3_ETA: dict[str, dict[str, float]] = {
     "hw1": {"proton": 0.240, "pion": 0.251, "electron": 0.175},
     "epic7": {"proton": 0.476, "pion": 0.484, "electron": 0.443},

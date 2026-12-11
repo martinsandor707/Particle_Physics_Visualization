@@ -17,6 +17,16 @@ import numpy as np
 
 from .lattice import Lattice
 
+
+def running_max(old: float, values) -> float:
+    """The larger of a check's running maximum ``old`` and the largest of ``values``, keeping a NaN from either.
+
+    Python's ``max(0.0, nan)`` is 0.0, so a NaN in a checked quantity would vanish from a running maximum and its
+    check would pass. Kept, a NaN fails the check: ``nan <= tolerance`` is False.
+    """
+    new = float(np.max(values))
+    return float("nan") if np.isnan(old) or np.isnan(new) else max(float(old), new)
+
 #: Columns read from the 60-layer table only: the rows, the pair and shower truth.
 COMMON = ("x", "y", "z", "energy", "overlap",
           "incoming_momentum_A", "incoming_momentum_B", "incoming_theta_A", "incoming_theta_B",

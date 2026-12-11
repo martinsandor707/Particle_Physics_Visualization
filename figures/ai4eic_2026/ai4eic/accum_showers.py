@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from .chunk import PAIR_COLUMNS, SHOWER_COLUMNS, PairChunk
+from .chunk import PAIR_COLUMNS, SHOWER_COLUMNS, PairChunk, running_max
 
 #: Energy quantiles along depth stored per shower (the layer where the cumulative deposit first reaches q).
 DEPTH_QUANTILES = (0.10, 0.25, 0.50, 0.75, 0.90)
@@ -49,7 +49,7 @@ class ShowerAccumulator:
             "max_abs_energy_true_minus_p_gev": 0.0,
             "max_abs_angle_true_minus_theta_rad": 0.0,
             "max_abs_centroid_recomputed_minus_stored_mm": 0.0,
-            "max_rel_true_share_deposit_minus_visible": 0.0,
+            "max_true_share_deposit_minus_visible_over_pair_deposit": 0.0,
             "max_rel_split_sum_minus_total": {r: 0.0 for r in self.readouts},
             "split_deposit_nonpositive": {r: 0 for r in self.readouts},
         }
@@ -97,15 +97,21 @@ class ShowerAccumulator:
         if np.any(has):
             dp = np.abs(p_true[has] - p[has].astype(np.float64))
             dt = np.abs(theta_true[has] - theta[has].astype(np.float64))
-            ck["max_abs_energy_true_minus_p_gev"] = max(ck["max_abs_energy_true_minus_p_gev"], float(dp.max()))
-            ck["max_abs_angle_true_minus_theta_rad"] = max(ck["max_abs_angle_true_minus_theta_rad"],
-                                                           float(dt.max()))
-            dc = max(float(np.max(np.abs(c_true[i][has] - c_stored[i][has].astype(np.float64)))) for i in range(3))
-            ck["max_abs_centroid_recomputed_minus_stored_mm"] = max(
+            ck["max_abs_energy_true_minus_p_gev"] = running_max(ck["max_abs_energy_true_minus_p_gev"], dp)
+            ck["max_abs_angle_true_minus_theta_rad"] = running_max(ck["max_abs_angle_true_minus_theta_rad"], dt)
+            dc = [np.max(np.abs(c_true[i][has] - c_stored[i][has].astype(np.float64))) for i in range(3)]
+            ck["max_abs_centroid_recomputed_minus_stored_mm"] = running_max(
                 ck["max_abs_centroid_recomputed_minus_stored_mm"], dc)
-            rel = np.abs(e_true_share[has] - e_vis[has]) / e_vis[has]
-            ck["max_rel_true_share_deposit_minus_visible"] = max(ck["max_rel_true_share_deposit_minus_visible"],
-                                                                 float(rel.max()))
+            # Against the pair's deposit, never the shower's own: t is the cell's A share stored as float32, so a
+            # shower's Σ E·t carries up to one float32 step of the pair's deposit, which a near-empty shower beside a
+            # large partner cannot absorb (v3 tables: 1.1e-4 of a 0.44 keV shower's own deposit, 0.08 step of its
+            # pair's; at most 0.50 step over every shower).
+            e_pair = np.repeat(e_tot, 2)
+            ok = has & (e_pair > 0)
+            if np.any(ok):
+                rel = np.abs(e_true_share[ok] - e_vis[ok]) / e_pair[ok]
+                key = "max_true_share_deposit_minus_visible_over_pair_deposit"
+                ck[key] = running_max(ck[key], rel)
 
         ev = ch.pair_value("event_number")
         slots = {
@@ -147,8 +153,7 @@ class ShowerAccumulator:
             ok = e_tot > 0
             if np.any(ok):
                 rel = np.abs(dep_a[ok] + dep_b[ok] - e_tot[ok]) / e_tot[ok]
-                ck["max_rel_split_sum_minus_total"][r] = max(ck["max_rel_split_sum_minus_total"][r],
-                                                             float(rel.max()))
+                ck["max_rel_split_sum_minus_total"][r] = running_max(ck["max_rel_split_sum_minus_total"][r], rel)
             slots[f"p_hat__{r}"] = ch.slot_value(net["energy_absolute_pred"].astype(np.float64))
             slots[f"theta_hat__{r}"] = ch.slot_value(net["angle_absolute_pred"].astype(np.float64))
             slots[f"e_split__{r}"] = split

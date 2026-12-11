@@ -41,6 +41,33 @@ from . import schema
 KEY_COLUMNS = ("event_number", "particle_origin", "cellID")
 
 
+def positive_int(text: str) -> int:
+    """argparse type of ``--threads``: an integer of at least 1 (0 would read as "no cap", a negative as a crash)."""
+    import argparse
+
+    try:
+        n = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not an integer: {text!r}") from None
+    if n < 1:
+        raise argparse.ArgumentTypeError(f"must be at least 1, got {n}")
+    return n
+
+
+def cap_threads(threads: int) -> None:
+    """Hold the process to ``threads``: Arrow's CPU pool and DuckDB's default connection.
+
+    ``import duckdb`` opens DuckDB's default connection with one worker per core: 223 idle threads on a 224-core
+    server. Nothing here queries it, but capping it keeps the process's thread count to what ``--threads`` says.
+    """
+    import duckdb
+    import pyarrow
+
+    pyarrow.set_cpu_count(int(threads))
+    default = duckdb.default_connection
+    (default() if callable(default) else default).execute(f"SET threads = {int(threads)}")
+
+
 class SourceError(RuntimeError):
     """A table that cannot be read as the v3 layout describes it."""
 

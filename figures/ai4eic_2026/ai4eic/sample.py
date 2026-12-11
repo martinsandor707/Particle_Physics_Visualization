@@ -72,7 +72,7 @@ import numpy as np
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from ai4eic import schema  # noqa: E402  (also puts the repository root, and with it calosrv, on sys.path)
+from ai4eic import schema, source  # noqa: E402  (also puts the repository root, and calosrv, on sys.path)
 from calosrv.db.ddl import HIT_COLUMNS_V2  # noqa: E402
 from calosrv.ingest.lattice_fit import MAX_AXIS_CELLS  # noqa: E402
 from calosrv.ingest.verify import (  # noqa: E402
@@ -491,11 +491,14 @@ def main(argv=None) -> int:
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--class", dest="classes", type=_parse_class, action="append",
                     help="name:lo:hi, a half-open D bin in mm (repeatable; default far:900:1100 close:0:80)")
-    ap.add_argument("--threads", type=int, default=None)
+    ap.add_argument("--threads", type=source.positive_int, default=None,
+                    help="DuckDB and Arrow threads, at least 1 (default: all cores)")
     ap.add_argument("--memory-limit", default=None, help="DuckDB memory_limit, e.g. 16GB")
     ap.add_argument("--temp-dir", default=None, help="DuckDB spill directory")
     a = ap.parse_args(argv)
     classes = dict(a.classes) if a.classes else DEFAULT_CLASSES
+    if a.threads:
+        source.cap_threads(a.threads)               # the default connection too, as extract.py does
     try:
         summary = write_sample(a.table, a.out, classes=classes, n_per_class=a.n_per_class, seed=a.seed,
                                threads=a.threads, memory_limit=a.memory_limit, temp_dir=a.temp_dir)

@@ -237,7 +237,7 @@ def build_main(ctx: Context):
         if hi.size:
             peak = max(peak, float(hi.max()))
         record["ratio"][k] = {"x": x, "y": y, "lo": lo, "hi": hi, "drawn": drawn, "not_drawn": skipped}
-    bot_y = style.nice_top(max(peak, 1.0))
+    bot_y = style.ratio_top(peak)
     _finish_axes(top, bot, TOP_LABEL, "Ratio to\nenergy sum", top_y, bot_y)
     record.update(top_ylim=top.get_ylim(), bottom_ylim=bot.get_ylim(),
                   clipped_curves=mark_curves(top, _curves(record), top_y))
@@ -260,7 +260,7 @@ def build_vs_literature(ctx: Context):
         if hi.size:
             peak = max(peak, float(hi.max()))
         record["ratio"][k] = {"x": x, "y": y, "lo": lo, "hi": hi, "drawn": drawn, "not_drawn": skipped}
-    bot_y = style.nice_top(max(peak, 1.0))
+    bot_y = style.ratio_top(peak)
     _finish_axes(top, bot, TOP_LABEL, f"Ratio to\n{lit.label} curve", top_y, bot_y)
     record.update(top_ylim=top.get_ylim(), bottom_ylim=bot.get_ylim(),
                   clipped_curves=mark_curves(top, _curves(record), top_y))

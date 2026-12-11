@@ -49,7 +49,9 @@ TOLERANCES = {
     "showers.max_abs_energy_true_minus_p_gev": 1e-5,       # calosrv ingest/verify.py MOMENTUM_TOLERANCE_GEV
     "showers.max_abs_angle_true_minus_theta_rad": 2e-6,    # calosrv ingest/verify.py THETA_TOLERANCE_RAD
     "showers.max_abs_centroid_recomputed_minus_stored_mm": 0.05,
-    "showers.max_rel_true_share_deposit_minus_visible": 1e-5,
+    # t is the cell's A share stored as float32: one float32 step (2^-24) of the pair's deposit at most, measured
+    # 0.50 step on the full v3 tables (2026-12-11). Four steps leave room for the rounding of the energies.
+    "showers.max_true_share_deposit_minus_visible_over_pair_deposit": 4 * 2.0 ** -24,
     "oracle.max_rel_o60_direct_minus_w": 1e-9,
     "oracle.max_rel_o1_direct_minus_w": 1e-9,
 }
@@ -62,18 +64,7 @@ FLOAT32_SLOT_KEYS = ("c_split_x", "c_split_y", "c_split_z")
 
 # ---------------------------------------------------------------------------------------------------- run --
 
-def _cap_threads(threads: int) -> None:
-    """Hold the process to ``threads``: Arrow's CPU pool and DuckDB's default connection.
-
-    ``import duckdb`` opens DuckDB's default connection with one worker per core: 223 idle threads on a 224-core
-    server. Nothing here queries it, but capping it keeps the process's thread count to what ``--threads`` says.
-    """
-    import duckdb
-    import pyarrow
-
-    pyarrow.set_cpu_count(int(threads))
-    default = duckdb.default_connection
-    (default() if callable(default) else default).execute(f"SET threads = {int(threads)}")
+_cap_threads = source.cap_threads              # Arrow's pool and DuckDB's default connection (ai4eic/source.py)
 
 
 def _connect(threads, memory_limit, temp_dir):
@@ -285,7 +276,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--out", required=True, type=Path, help="folder the aggregates are written to")
     ap.add_argument("--species", nargs="+", default=list(schema.SPECIES), choices=schema.SPECIES)
     ap.add_argument("--readouts", nargs="+", default=list(schema.READOUTS), choices=list(schema.READOUTS))
-    ap.add_argument("--threads", type=int, default=None, help="DuckDB and Arrow threads (default: all cores)")
+    ap.add_argument("--threads", type=source.positive_int, default=None,
+                    help="DuckDB and Arrow threads, at least 1 (default: all cores)")
     ap.add_argument("--memory-limit", default=None, help="DuckDB memory limit, e.g. 32GB")
     ap.add_argument("--temp-dir", default=None, help="DuckDB spill folder")
     ap.add_argument("--batch-rows", type=int, default=2_000_000, help="rows per chunk (about 1 GB of memory)")

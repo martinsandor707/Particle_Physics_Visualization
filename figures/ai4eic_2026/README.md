@@ -46,13 +46,27 @@ It needs this repository's `figures/ai4eic_2026/` and `calosrv/` (for the `calos
   numpy adds no pool of its own. `import duckdb` opens DuckDB's default connection with one worker per core (223
   idle threads on a 224-core server); nothing queries it, and `--threads` caps it too. The run's own connections
   take the cap when they open.
+- **Huge pages.** Run with `NUMPY_MADVISE_HUGEPAGE=0`. By default numpy asks the kernel for transparent huge pages
+  for every large array, and a kernel whose THP defrag setting is `madvise` then compacts memory synchronously
+  whenever no free huge page is at hand. On a shared server whose memory is mostly page cache, that made a run
+  spend 87% of its CPU time in the kernel and stream six times slower (2026-12-11). The setting changes how memory
+  is mapped, never a result.
+  - **It does not reach Arrow's allocator.** pyarrow's memory pool keeps its own 1 GiB arenas, which ask for huge
+    pages too. With numpy's switch off, the same run's kernel time fell from 87% to about half of its CPU time,
+    and compaction stalls on the server fell from about 190 a second to 0–20.
+  - **Memory follows the file.** While it streams one Parquet file, the run's memory grows with the bytes it has
+    read: 50 GB at 93% of the proton tables, 66 B per row against the three files' 67.7 B per row on disk (56 GB),
+    42 GB of it in Arrow's arenas. A table in one file therefore needs about its size on disk in memory. A dataset
+    folder opens each part as a file of its own, which should release it part by part; that is not measured on the
+    server.
 
 ```bash
 # first, a small real sample: check the run time, the alignment and the checks, and look at the figures
-uv run figures/ai4eic_2026/extract.py --root /path/to/dashboard_v3 --out aggregates_sample/ --limit-pairs 2000
+NUMPY_MADVISE_HUGEPAGE=0 uv run figures/ai4eic_2026/extract.py --root /path/to/dashboard_v3 --out aggregates_sample/ \
+    --limit-pairs 2000
 
 # then the full run
-uv run figures/ai4eic_2026/extract.py --root /path/to/dashboard_v3 --out aggregates/ \
+NUMPY_MADVISE_HUGEPAGE=0 uv run figures/ai4eic_2026/extract.py --root /path/to/dashboard_v3 --out aggregates/ \
     [--threads 16] [--memory-limit 32GB] [--temp-dir /scratch/duckdb] [--batch-rows 2000000] [--examples 8]
 ```
 
@@ -89,6 +103,16 @@ uv run figures/ai4eic_2026/extract.py --root /path/to/dashboard_v3 --out aggrega
   - `energy_absolute_true` = p to 10⁻⁵ GeV, and `angle_absolute_true` = θ to 2 × 10⁻⁶ rad (calosrv's own ingest
     tolerances);
   - the stored centroid against one recomputed from the rows;
+  - the deposit the true share t gives each shower, Σ E·t (A) or Σ E·(1 − t) (B) over the pair, against its own
+    Σ E, to four float32 steps (4 × 2⁻²⁴) of the pair's deposit.
+    - **Why the pair's deposit:** t is the cell's A share stored as float32, so a shower's Σ E·t carries up to one
+      float32 step of the pair's deposit. A near-empty shower beside a large partner cannot absorb that.
+    - **Measured** on the full v3 tables (2026-12-11): four showers of 0.1–86 keV, beside partners of 2.4 MeV to
+      2.1 GeV, were off by 5 × 10⁻⁵ to 1.1 × 10⁻⁴ of their own deposit (0.01–4.5 eV). That is under 0.1 step of
+      their pair's, and 0.50 step is the largest over every shower. On the dashboard samples, t is the cell's
+      A share E_A / (E_A + E_B) to within half a float32 step on every shared cell, and exactly 1 or 0 elsewhere.
+    - That run, made before this change, records the check under its old name, relative to the shower's own
+      deposit, as failed;
   - the per-shower network columns constant within each shower;
   - the oracle's direct O60 and O1 against its own sums.
 - **Exit code.** 0 when every species was written, 1 when a table cannot be read as the v3 layout describes it.
@@ -97,7 +121,11 @@ uv run figures/ai4eic_2026/extract.py --root /path/to/dashboard_v3 --out aggrega
   - Extrapolated to the real tables (1.72 × 10⁹ rows over the three species): about 40 minutes at that rate.
   - **This is an extrapolation.** Real pairs hold more rows and more shared towers than the synthetic ones; the
     `--limit-pairs 2000` run measures it.
-  - Memory follows `--batch-rows`: lower it if the server is short of memory.
+  - **Measured on the server** (2026-12-11, the nine v3 tables as single files, `--threads 14`,
+    `NUMPY_MADVISE_HUGEPAGE=0`): 1.72 × 10⁹ rows in 2 h 10 min. Proton took 80 min (826 M rows; 2.4 × 10⁵ rows/s
+    for the first 450 M, then 0.8–1.9 × 10⁵), pion 42 min (728 M rows) and electron 8.5 min (161 M rows).
+  - Memory follows `--batch-rows`, and with a table in one file also the file's size (above): lower `--batch-rows`
+    if the server is short of memory.
 
 Copy `aggregates/` back (a few hundred MB at most, most of it the dashboard samples).
 
@@ -287,9 +315,9 @@ uv run figures/ai4eic_2026/deck/build_deck.py --figures out/ --agg aggregates/ \
   - the ratio of the sums over all pairs.
   - Both take the two-way bootstrap over pairs and showers ("Pairs share showers", below), from one set of
     resamples: the ratio form is the ratio of each resample's sums.
-  - **Which form a slide quotes.** Both are reported, and `numbers.md` gives each one's difference from Tamás's
-    table. A slide quotes the form that matches the table to 10⁻⁴. If neither does, neither is quoted until Martin
-    decides.
+  - **Which form a slide quotes: the mean over pairs.** It matches Tamás's table to its four printed decimals for
+    every species and readout, and per overlap class (full run, 2026-12-11; Validation targets). Both forms are
+    reported, and `numbers.md` gives each one's difference from his table.
   - **About the manifest's check.** The packer's `checks.mae_w60_from_rows_max` is not an MAE. It is the largest
     difference between MAE_w60 recomputed from the rows and the packer's final scoring, required ≤ 10⁻⁶. It
     confirms that the scoring used the per-pair mean form.
@@ -493,10 +521,18 @@ The synthetic previews cannot settle these. Each is to be read on the real sampl
 
 - **F3's 0–5 GeV/c bin.** On synthetic pairs it sets the shared y range, at about 25% against under 5% elsewhere.
   If it does on real pairs too, the panels could start at 5 GeV/c, as every other figure does.
+  - **Read on the full run** (2026-12-11): it does not. Proton D 0–20 mm holds 19–20% at 0–5 GeV/c against 25%
+    at 5–10, and the shared top, 40%, is set by D 20–50 mm's 5–10 GeV/c bin (33%, its whisker to 35%). The bin
+    stays.
 - **F5's shared row ranges.** One noisy class can squash a row's other classes.
+  - **Read on the full run:** none does. The noisiest class, D ≥ 500 mm, stays within the range the others set.
 - **F4's label lane.** On synthetic pairs it is nine rows tall.
+  - **Read on the full run:** nine rows on real pairs too, every label legible.
 - **F6's electron ratio axis** reaches 8 on synthetic pairs.
+  - **Read on the full run:** it tops at 1.5 on real pairs. The largest electron ratio, D 100–200 mm at 5–10 GeV/c,
+    is about 1.17.
 - **MAE_w60's quoted form** (above).
+  - **Read on the full run:** the mean over pairs, which matches Tamás's table (Validation targets).
 
 ## The numbers (`numbers.json`, `numbers.md`)
 
@@ -504,22 +540,52 @@ The synthetic previews cannot settle these. Each is to be read on the real sampl
 |---|---|
 | 6 | σ68 of the energy sum and of each network, and the gain, over 0–80, 5–80 and 5–70 GeV/c |
 | 9 | polar-angle σ68 per readout |
-| 11 | the "4.3%" family: median \|Ê/E − 1\| of the smaller shower over shared-tower pairs, and over all pairs; MAE_w60 per readout |
+| 11 | the "4.3%" family: median \|Ê_A/E_A − 1\| of shower A over shared-tower pairs (the metric of the draft's "4.3%"), and of the smaller shower over shared-tower pairs and over all pairs; MAE_w60 per readout |
 | 13 | η of every named partition, with its jackknife interval |
-| 14 | MAE_w60 for 60 / hw#1 / ePIC 7 |
+| 14 | MAE_w60 for 60 / hw#1 / ePIC 7, overall and per overlap class (0 / 10 / 20 / 30 / 40+%) |
 | 15 | the "+x% vs single π" values per readout and separation class |
 | F8 | per 10-GeV/c bin, each network's enrichment in the middle and the end, with the mean attention and energy shares; the depth at which half the energy is reached; the same enrichments pooled over 0–70 GeV/c for every readout and network; the example shower's own shares and its maps' windows |
 
-- **Numbers the v3 tables cannot give** are listed as unavailable, with the reason. Today's slide 11 "was 21.4%"
-  and "−34%" compare with the old 3-D network, which v3 does not hold.
+- **Numbers the v3 tables cannot give** are listed as unavailable, with the reason. The draft slide 11's
+  "4.3%", "was 21.4%" and "−34%" come from Tamás's final comparison of 2026-12-02 (proton, hw#1, the 15,000
+  test pairs of the earlier balanced set): the x-y network's shower energy error on shared-tower events, the
+  retrained old architecture's, and the change in MAE_w60 between the two. v3 holds no old architecture, so
+  only the first has a v3 counterpart, shower A's error (5.0% in his v3 table, Validation targets).
 - `numbers.md` opens with the aggregates' provenance: extract.py's commit, the run's dates, the pairs per species
   and any check that failed.
 
 ## Validation targets
 
-Tamás's v3 results, on 300,000 test showers. The single-shower figures should match them to within their
-intervals. The pairs may not sample p as the full test set does, so the comparison is made bin by bin as well as
-overall.
+Tamás's v3 results: `lib/readout/results/v3/final_test.md` and the v3 part of his `lib/readout/README.md`. His
+single-shower numbers are on his 300,000 test showers per species. His pair numbers are on his test pairs, which
+these tables are: their pair counts, 265,090 / 269,508 / 303,888, are his test pairs'. Every value below was measured
+on the full run of 2026-12-11.
+
+### MAE_w60 (slides 11 and 14)
+
+- **His table** (60 layers / hw#1 / ePIC 7): proton 0.1232 / 0.1288 / 0.1364, pion 0.1091 / 0.1137 / 0.1280,
+  electron 0.0434 / 0.0462 / 0.0559.
+- **Measured, the mean over pairs:** all nine values, to their four printed decimals. A slide quotes this form. The
+  ratio of sums is 0.003 to 0.009 lower (proton 0.1204 / 0.1250 / 0.1322, pion 0.1062 / 0.1098 / 0.1237, electron
+  0.0356 / 0.0378 / 0.0471), and it stays in the JSON.
+- **By overlap class** (0 / 10 / 20 / 30 / 40+%, `mae_w60.<species>.<readout>.overlap<c>`): all 45 values match his
+  per-class columns to their printed decimals.
+- **No A/B flip is needed.** He scores each pair in the better of its two A/B labellings. The tables' shares, scored
+  as stored, reproduce his numbers.
+
+### Shower A's energy on shared-tower pairs (slide 11)
+
+- **His table** ("median abs rel E_A, shared tower"; 60 layers / hw#1 / ePIC 7): proton 4.7 / 5.0 / 5.4%, pion
+  4.4 / 4.6 / 5.6%, electron 1.1 / 1.0 / 1.3%.
+- **Measured** (`a_split_error.<species>.<readout>.shared`, on 209,500 / 210,502 / 243,806 shared-tower pairs):
+  proton 4.70 / 5.04 / 5.45%, pion 4.41 / 4.64 / 5.55%, electron 1.10 / 1.02 / 1.29%. All nine round to his values.
+- **It is the metric of the draft's "4.3%"** (The numbers, above). Its v3 value for slide 11 is 5.0% (proton,
+  hw#1).
+- **The smaller shower** loses more. Its median error over the same pairs is 6.9 / 7.2 / 7.8% (proton), 6.7 / 6.9 /
+  8.2% (pion) and 1.7 / 1.5 / 2.0% (electron). Over all pairs it is 4.1 / 4.3 / 4.6%, 3.8 / 3.9 / 4.5% and
+  1.0 / 0.8 / 1.0%.
+
+### Momentum σ68 (slide 6)
 
 | σ68(p̂/p − 1) | energy sum | 60 layers | hw#1 | ePIC 7 |
 |---|---|---|---|---|
@@ -527,9 +593,51 @@ overall.
 | pion | 19.05% | 8.10% | 8.71% | 8.92% |
 | electron | 7.90% | 4.41% | 4.84% | 5.36% |
 
-- **η.** hw#1 0.240 / 0.251 / 0.175 and ePIC 7 0.476 / 0.484 / 0.443 (proton / pion / electron). His values are
-  from the training pairs, so a difference of about 0.01 is expected.
-- **MAE_w60, proton.** 0.1232 / 0.1288 / 0.1364 (60 / hw#1 / ePIC 7), on the same test pairs.
+- **Measured** on the distinct showers the pairs hold: 296,689 (proton), 298,103 (pion) and 299,452 (electron).
+
+  | σ68(p̂/p − 1) | energy sum | 60 layers | hw#1 | ePIC 7 |
+  |---|---|---|---|---|
+  | proton | 19.15% | 7.63% | 8.30% | 8.55% |
+  | pion | 18.90% | 8.04% | 8.65% | 8.86% |
+  | electron | 7.90% | 4.40% | 4.83% | 5.35% |
+
+- **The electrons agree** within their 95% intervals. The hadrons run low: the networks by 0.05–0.06 points (2.2 to
+  2.6 SE), the energy sum by 0.15 (pion, 1.8 SE) and 0.24 (proton, 3.0 SE) points.
+- **Why: the showers no pair holds.** The pairs hold 98.9% (proton), 99.4% (pion) and 99.8% (electron) of his test
+  showers. His set holds 3,750 showers in every 1-GeV/c bin. The pairs hold as few as 3,411 (proton, 1–2 GeV/c), so
+  the missing showers sit mostly at low p, where the resolution is worst. Put back at the tails, half on each side,
+  they would raise the 60-layer σ68 to 7.81% (proton), 8.16% (pion) and 4.42% (electron), each at or above his
+  value: they can carry the whole gap.
+- **By his p ranges** (0–10 / 10–40 / 40–80 GeV/c), 60 layers: proton 13.01 / 8.14 / 6.61% (his 13.01 / 8.18 /
+  6.63%), pion 16.98 / 8.35 / 7.01% (17.15 / 8.38 / 7.04%), electron 10.34 / 4.87 / 3.34% (10.45 / 4.87 / 3.34%).
+  Every range agrees within its 95% interval. The largest differences, −0.17 (pion) and −0.11 (electron) points,
+  are at 0–10 GeV/c, where the missing showers are.
+
+### Polar angle (slide 9)
+
+- **His table** (σ68(θ̂ − θ); 60 layers / hw#1 / ePIC 7): proton 1.021 / 1.197 / 1.338 mrad, pion 0.861 / 1.025 /
+  1.163 mrad, electron 0.306 / 0.331 / 0.398 mrad. The draft's slide 9 rounds the 60-layer column to 1.02 / 0.86 /
+  0.31.
+- **Measured:** proton 1.016 / 1.191 / 1.331 mrad, pion 0.859 / 1.022 / 1.160 mrad, electron 0.305 / 0.330 /
+  0.397 mrad. Pions and electrons agree within their 95% intervals. Protons run about 0.5% low (2.3 to 2.5 SE), as
+  their momentum σ68 does, and for the same reason.
+
+### η (slide 13)
+
+- **His table:** hw#1 0.240 / 0.251 / 0.175 and ePIC 7 0.476 / 0.484 / 0.443 (proton / pion / electron), on his
+  train pairs (his `lib/readout/README.md`: "Oracle η (train pairs)"), where every other number here is on his
+  test split.
+- **Measured here** (full run, 2026-12-11): hw#1 0.234 / 0.243 / 0.173 and ePIC 7 0.449 / 0.453 / 0.441. The
+  electrons agree. The hadrons are lower, ePIC 7 by 0.027 and 0.031.
+- **Why: the overlap mix.** The hadron test split is short of 40%+ overlap pairs: 8.0% (proton) and 4.9% (pion),
+  against 19.7% (electron). Those pairs share few showers, so the event split left fewer of them in val and test
+  (a known limitation of issue #5's pair generation). They carry the most O1 − O60 per pair and the highest η: ePIC 7
+  0.50–0.65 below D = 80 mm, against 0.45 overall.
+- **The size of the effect.** Reweighted so that 24% of the pairs are 40%+, the test split gives hw#1 0.238 /
+  0.250 and ePIC 7 0.465 / 0.476. That covers most of hw#1's gap and about two thirds of ePIC 7's. The 24% is
+  what his train pairs would hold if the class kept its full 400,000 pairs, an assumption. The reweighting keeps
+  η fixed within each D class, so it misses any difference between overlap classes at one D.
+- **On the slides,** η is the test split's, and F4's numbers name the difference from his table.
 
 ## Tests
 
@@ -618,3 +726,12 @@ Issue #6 asks for a figure in which "good energy highlights the middle of the sh
   - The bins sit at 1/⟨1/√p⟩², and the 70–80 GeV/c training-range edge is shaded.
   - Measures: Shap-CAM |φ| (filled, solid) and Grad-CAM (open, dotted); energy network ink circles, angle network
     magenta squares; 60-layer readout. hw#1 and ePIC 7 are in `numbers.md`.
+- **Measured** (full run, 2026-12-11): the enrichment pooled over 0–70 GeV/c, Shap-CAM |φ| of the 60-layer
+  networks, proton / pion / electron. Every interval is narrower than ±0.003.
+  - **The energy network does not favour the middle:** 0.66 / 0.74 / 1.01. For hadrons it puts less of its
+    attention there than the energy holds.
+  - **The angle network favours the end:** 1.10 / 1.08 / 1.89, strongly for electrons.
+  - **The end is not the angle network's alone.** The energy network's end is 0.94 / 1.11 / 0.76, and its
+    Grad-CAM's 1.35 / 1.31 / 1.07.
+  - **So the hadron networks' weight lies at the front.** A middle below 1 with an end near 1 leaves the front
+    above its energy share, as Tamás's v3 profiles found (layers 0–5).

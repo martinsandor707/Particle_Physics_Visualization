@@ -74,8 +74,28 @@ METHOD = "two_way_bootstrap"
 MIN_PAIRS = stats.MIN_N
 EDGES = stats.P_EDGES_FROM_0
 N_BINS = len(EDGES) - 1
-#: Tamás's MAE_w60 on the proton test pairs.
-MAE_REFERENCE = {"proton": {"60": 0.1232, "hw1": 0.1288, "epic7": 0.1364}}
+#: Tamás's v3 test table (``lib/readout/results/v3/final_test.md``, "Segmentation (test pairs of the 2M sets)"): these
+#: tables are those test pairs. Every value is printed to 4 decimals (MAE_w60) or 0.1% (the shower energy error).
+REFERENCE_SOURCE = "Tamás's v3 test table (final_test.md), the same test pairs"
+#: MAE_w60 over all pairs.
+MAE_REFERENCE = {"proton": {"60": 0.1232, "hw1": 0.1288, "epic7": 0.1364},
+                 "pion": {"60": 0.1091, "hw1": 0.1137, "epic7": 0.1280},
+                 "electron": {"60": 0.0434, "hw1": 0.0462, "epic7": 0.0559}}
+#: The pairs' overlap classes (the ``overlap`` column, %; 40 holds every pair from 40% up).
+OVERLAP_CLASSES: tuple[int, ...] = (0, 10, 20, 30, 40)
+#: MAE_w60 per overlap class, in the order of OVERLAP_CLASSES.
+MAE_BY_OVERLAP_REFERENCE = {
+    "proton": {"60": (0.0034, 0.0308, 0.1892, 0.2392, 0.2155), "hw1": (0.0040, 0.0345, 0.1969, 0.2481, 0.2246),
+               "epic7": (0.0039, 0.0365, 0.2049, 0.2643, 0.2451)},
+    "pion": {"60": (0.0032, 0.0282, 0.1732, 0.2157, 0.1944), "hw1": (0.0035, 0.0295, 0.1785, 0.2250, 0.2100),
+             "epic7": (0.0038, 0.0348, 0.2002, 0.2526, 0.2370)},
+    "electron": {"60": (0.0033, 0.0103, 0.0342, 0.0622, 0.1088), "hw1": (0.0010, 0.0085, 0.0345, 0.0666, 0.1225),
+                 "epic7": (0.0014, 0.0094, 0.0395, 0.0823, 0.1495)},
+}
+#: "median abs rel E_A, shared tower" (%): the median |Ê_A/E_A − 1| of shower A over the pairs with a shared tower.
+A_SHARED_REFERENCE = {"proton": {"60": 4.7, "hw1": 5.0, "epic7": 5.4},
+                      "pion": {"60": 4.4, "hw1": 4.6, "epic7": 5.6},
+                      "electron": {"60": 1.1, "hw1": 1.0, "epic7": 1.3}}
 REL_TOL = 1e-12
 
 INTERVAL_TEXT = typographic(
@@ -506,7 +526,15 @@ def mae_w60_forms(sae: np.ndarray, e_tot: np.ndarray, showers: np.ndarray | None
 def smaller_split_error(sp: aggregates.Species, readout: str) -> np.ndarray:
     """Per pair, |Ê/E − 1| of the shower with the smaller true deposit (slot 2k + smaller[k]); NaN where E ≤ 0."""
     k = np.arange(sp.n_pairs, dtype=np.int64)
-    slot = 2 * k + np.asarray(sp.pairs["smaller"], dtype=np.int64)
+    return _slot_split_error(sp, readout, 2 * k + np.asarray(sp.pairs["smaller"], dtype=np.int64))
+
+
+def a_split_error(sp: aggregates.Species, readout: str) -> np.ndarray:
+    """Per pair, |Ê_A/E_A − 1| of shower A (slot 2k), Tamás's "shower energy error"; NaN where E_A ≤ 0."""
+    return _slot_split_error(sp, readout, 2 * np.arange(sp.n_pairs, dtype=np.int64))
+
+
+def _slot_split_error(sp: aggregates.Species, readout: str, slot: np.ndarray) -> np.ndarray:
     e = sp.slot("e_true_share")[slot]
     s = sp.slot("e_split", readout)[slot]
     out = np.full(e.shape, np.nan)
@@ -574,6 +602,31 @@ def add_numbers(sp: aggregates.Species, cards: Sequence[ClassCard], nb: numbers.
                                             f"two-way bootstrap over pairs and showers, seeds (42, 11, {code}) and "
                                             f"(42, 11, {code}, 99).",
                    species=sname, readout=r, subset=tag)
+        # Tamás's own form of it, shower A instead of the smaller one: the check of the split deposits
+        idx = np.flatnonzero(shared)
+        cq = stats.cluster_quantiles([a_split_error(sp, r)[idx]], cluster=idx, bins=np.zeros(idx.size, np.int64),
+                                     n_bins=1, probs=(0.5,), replicates=stats.CLUSTER_REPLICATES,
+                                     seed=(42, 11, code, 1), showers=sp.pair_dyads(idx))
+        est = cq.quantile(0, 0, 0.5)
+        ref = A_SHARED_REFERENCE.get(sname, {}).get(r)
+        extra_a: dict[str, Any] = {"species": sname, "readout": r, "subset": "shared"}
+        if ref is not None:
+            diff = None if est.value is None else 100.0 * est.value - ref
+            extra_a.update(reference=ref, reference_source=REFERENCE_SOURCE, difference=diff)
+        nb.add(SLIDE_SPLIT, f"a_split_error.{sname}.{r}.shared",
+               f"{sname} {schema.READOUT_LABELS[r]} median |Ê_A/E_A − 1| of shower A, pairs with a shared tower",
+               est, unit="%", scale=100.0, n_pairs=est.n,
+               definition=(f"per pair, shower A; |Ê_A/E_A − 1| with Ê_A = Σ E·s its split deposit by the "
+                           f"{schema.READOUT_LABELS[r]} segmentation network and E_A = Σ E·t its true deposit, pairs "
+                           "with E_A ≤ 0 left out; median over the pairs with at least one shared tower. Tamás's "
+                           "\"median abs rel E_A, shared tower\" of his v3 test table, and the metric of the "
+                           "draft slide 11's \"4.3%\", which is his final comparison of 2026-12-02 (proton, hw#1, "
+                           "the 15,000 test pairs of the earlier balanced set; \"was 21.4%\" there is the retrained "
+                           "old architecture's). Interval: the two-way bootstrap over pairs and showers, seeds "
+                           f"(42, 11, {code}, 1) and (42, 11, {code}, 1, 99)."),
+               note=("Tamás's value is printed to 0.1%, so a difference below 0.05 points is not resolved."
+                     if ref is not None else ""),
+               **extra_a)
 
     # slides 11 and 14: MAE_w60
     e_tot = np.asarray(sp.pairs["e_tot"], dtype=np.float64)
@@ -595,12 +648,12 @@ def add_numbers(sp: aggregates.Species, cards: Sequence[ClassCard], nb: numbers.
         ref = MAE_REFERENCE.get(sname, {}).get(r)
         if ref is not None:
             extra["reference"] = ref
-            extra["reference_source"] = "Tamás, proton test pairs"
+            extra["reference_source"] = REFERENCE_SOURCE
 
         def note_for(est: stats.Estimate) -> str:
             if ref is None or est.value is None or not np.isfinite(est.value):
                 return typographic(which)
-            return typographic(f"Tamás's table (proton test pairs): {ref:.4f}; this form differs by "
+            return typographic(f"Tamás's table ({sname} test pairs): {ref:.4f}; this form differs by "
                                f"{est.value - ref:+.4f}. {which}")
 
         for slide in (SLIDE_SPLIT, SLIDE_MAE):
@@ -609,6 +662,24 @@ def add_numbers(sp: aggregates.Species, cards: Sequence[ClassCard], nb: numbers.
             nb.add(slide, f"mae_w60.{sname}.{r}.ratio_of_sums",
                    f"{sname} {schema.READOUT_LABELS[r]} MAE_w60, ratio of sums", form_b, n_pairs=form_b.n,
                    definition=typographic(defn_b), note=note_for(form_b), **extra)
+    # slide 14: MAE_w60 per overlap class, against Tamás's per-class column (the check of the scoring by class)
+    overlap = np.asarray(sp.pairs["overlap"])
+    for r in readouts:
+        refs = MAE_BY_OVERLAP_REFERENCE.get(sname, {}).get(r)
+        for j, c in enumerate(OVERLAP_CLASSES):
+            idx = np.flatnonzero(overlap == c)
+            form_a, _ = mae_w60_forms(np.asarray(sp.pairs[f"sae__{r}"])[idx], e_tot[idx],
+                                      showers=sp.pair_dyads(idx), seed=(42, 14, singles.SERIES_CODE[r], c))
+            name = f"{c}%+" if c == OVERLAP_CLASSES[-1] else f"{c}%"
+            extra_c: dict[str, Any] = {"species": sname, "readout": r, "overlap_class": c}
+            if refs is not None:
+                extra_c.update(reference=refs[j], reference_source=REFERENCE_SOURCE,
+                               difference=None if form_a.value is None else form_a.value - refs[j])
+            nb.add(SLIDE_MAE, f"mae_w60.{sname}.{r}.overlap{c}",
+                   f"{sname} {schema.READOUT_LABELS[r]} MAE_w60, overlap class {name}", form_a, n_pairs=form_a.n,
+                   definition=typographic(f"As MAE_w60 (the mean over pairs), on the pairs of overlap class {name} "
+                                          "(the tables' overlap column) only; seeds (42, 14, readout code, class)."),
+                   **extra_c)
 
 
 # ------------------------------------------------------------------------------------------------------ make --

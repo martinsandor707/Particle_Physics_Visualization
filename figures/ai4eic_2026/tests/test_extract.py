@@ -265,6 +265,58 @@ def test_s_equal_t_gives_no_split_error(tables, tmp_path):
     assert np.all(pr["sae__hw1"] > 0)
 
 
+def _shared_cells(t: pa.Table):
+    """Row arrays of the 60-layer table and, per cell both showers of a pair hit, its A row and its B row."""
+    ev = t["event_number"].to_numpy()
+    is_b = pc.equal(t["particle_origin"], "B").to_numpy(zero_copy_only=False)
+    cell = t["cellID"].to_numpy()
+    order = np.lexsort((is_b, cell, ev))
+    same = (ev[order][1:] == ev[order][:-1]) & (cell[order][1:] == cell[order][:-1])
+    return ev, is_b, order[:-1][same], order[1:][same]          # A sorts before B within a cell
+
+
+def test_the_true_share_check_takes_the_pairs_deposit_as_its_scale(tables, tmp_path):
+    """t is the cell's A share stored as float32. Beside a large partner, a near-empty shower's own Σ E·t is off by
+    far more than 1e-5 of its deposit (the v3 tables reached 1.1e-4), yet by under a float32 step of its pair's; a t
+    that is really wrong is still caught."""
+    key = "showers.max_true_share_deposit_minus_visible_over_pair_deposit"
+    root = copy_species(tables, tmp_path / "t")
+    d = root / schema.table_dir_name(SPECIES, "60")
+    t = read_rows(d)
+    ev, is_b, ia, ib = _shared_cells(t)
+    e = t["energy"].to_numpy().astype(np.float32)
+    # the pair whose shower B has the most of A's energy in its shared cells: B shrinks to a millionth
+    pairs = np.unique(ev[ia])
+    reach = [e[ia][ev[ia] == p].sum() / e[is_b & (ev == p)].sum() for p in pairs]
+    pick = pairs[int(np.argmax(reach))]
+    e = np.where(is_b & (ev == pick), (e.astype(np.float64) * 1e-6).astype(np.float32), e)
+    seg = t["segmentation_absolute_true"].to_numpy().astype(np.float32)
+    share = (e[ia].astype(np.float64) / (e[ia].astype(np.float64) + e[ib])).astype(np.float32)
+    seg[ia], seg[ib] = share, share
+    t = t.set_column(t.schema.get_field_index("energy"), "energy", pa.array(e, t.schema.field("energy").type))
+    t = t.set_column(t.schema.get_field_index("segmentation_absolute_true"), "segmentation_absolute_true",
+                     pa.array(seg, t.schema.field("segmentation_absolute_true").type))
+    write_table(t, d, d)
+    info, agg = run(root, tmp_path / "agg")
+    sh, pr = agg["showers"], agg["pairs"]
+    b = 2 * int(np.flatnonzero(pr["event"] == pick)[0]) + 1
+    own = abs(sh["e_true_share"][b] - sh["e_vis"][b]) / sh["e_vis"][b]
+    assert own > 1e-5, own                                  # the shower's own deposit is the wrong scale
+    assert info["checks"][key]["ok"] is True and info["checks_failed"] == [], info["checks"][key]
+    assert info["checks"][key]["value"] <= 2.0 ** -24
+
+    # a t off by 1e-3 in the pair's largest shared cell is far beyond rounding
+    other = pairs[pairs != pick][0]
+    big = int(np.argmax(np.where(ev[ia] == other, e[ia] + e[ib], -1.0)))
+    t0 = float(seg[ia[big]])
+    seg[ia[big]] = seg[ib[big]] = np.float32(t0 - 1e-3 if t0 > 0.5 else t0 + 1e-3)
+    t = t.set_column(t.schema.get_field_index("segmentation_absolute_true"), "segmentation_absolute_true",
+                     pa.array(seg, t.schema.field("segmentation_absolute_true").type))
+    write_table(t, d, d)
+    info, _ = run(root, tmp_path / "agg_wrong")
+    assert info["checks"][key]["ok"] is False and key in info["checks_failed"], info["checks"][key]
+
+
 def test_split_centroid_uses_the_channel_depth(tables, baseline):
     """The 13- and 7-channel centroids' depth is a weighted mean of channel centres, the 60-layer one of layer z."""
     _, agg = baseline
@@ -741,6 +793,7 @@ def test_oracle_groups_sum_to_the_totals_and_follow_the_event_hash(baseline):
     assert o["W_groups"][o["M_groups"] == 0].sum() == 0.0
 
 
+@pytest.mark.skipif(not Path("/proc/self/task").is_dir(), reason="counts threads through /proc/self/task (Linux)")
 def test_threads_caps_duckdbs_default_connection_and_the_runs_own():
     """``import duckdb`` opens a default connection with one worker per core, and ``--threads`` caps it; the run's
     own connection then holds no more workers than its cap."""
@@ -768,3 +821,29 @@ def test_threads_caps_duckdbs_default_connection_and_the_runs_own():
     slack = 4                                   # the main thread, jemalloc's and Arrow's few, on any machine
     assert capped <= 2 + slack, (before, capped)
     assert after - capped <= 2, (capped, after)  # the run's connection: at most its own worker, never one per core
+
+
+def test_threads_must_be_positive():
+    """--threads 0 would read as "no cap" and a negative one crash inside Arrow: both are refused by the parser."""
+    from ai4eic import sample, source
+
+    assert source.positive_int("3") == 3
+    assert extract.build_parser().parse_args(["--root", ".", "--out", "o", "--threads", "3"]).threads == 3
+    for bad in ("0", "-2", "x"):
+        with pytest.raises(SystemExit):
+            extract.build_parser().parse_args(["--root", ".", "--out", "o", "--threads", bad])
+        with pytest.raises(SystemExit):
+            sample.main(["--table", ".", "--out", "x.parquet", "--threads", bad])
+
+
+def test_running_max_keeps_a_nan():
+    """A NaN in a checked quantity fails its check instead of vanishing from the running maximum."""
+    import math
+
+    from ai4eic.chunk import running_max
+
+    assert running_max(0.5, [0.1, 0.7]) == 0.7 and running_max(0.5, 0.2) == 0.5
+    assert math.isnan(running_max(0.0, [0.1, float("nan")])) and math.isnan(running_max(float("nan"), [0.1]))
+    judged = extract.judge({"showers": {"max_abs_energy_true_minus_p_gev": float("nan")}, "oracle": {},
+                            "attention": {}})
+    assert judged["showers.max_abs_energy_true_minus_p_gev"]["ok"] is False

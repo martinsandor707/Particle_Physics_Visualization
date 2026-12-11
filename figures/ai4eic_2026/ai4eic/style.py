@@ -271,6 +271,13 @@ def nice_top(peak: float) -> float:
     return peak
 
 
+def ratio_top(peak: float) -> float:
+    """A ratio panel's top: ``nice_top`` of its largest drawn whisker, and always above 1, so the panel's y = 1 rule
+    lies inside it rather than on its frame (1.2 when every whisker ends at or below 1)."""
+    top = nice_top(max(peak, 1.0))
+    return top if top > 1.0 else nice_top(1.0 + 1e-9)
+
+
 def mark_clipped(ax, x: Iterable[float], top: float, colour: str) -> int:
     """A caret at the top edge for each point beyond the range (its true value goes to numbers.json)."""
     xs = list(x)
