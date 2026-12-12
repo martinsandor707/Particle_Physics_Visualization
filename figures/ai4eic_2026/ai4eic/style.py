@@ -7,14 +7,20 @@ with no frame. Type is scaled up from his report sizes for projection: ticks 11 
 
 **Identity.** Every figure draws a readout in one colour and marker:
 
-=========  =====================  =========  ============================================
-readout    colour                 marker     why
-=========  =====================  =========  ============================================
-60 layers  ``#2a78d6`` blue       circle     Tamás's (4.4:1 on white)
-hw#1       ``#d95f02`` orange     square     ColorBrewer Dark2 (3.8:1)
-ePIC 7     ``#1b9e77`` green      diamond    Dark2 (3.4:1)
-energy sum ``#666666`` grey       dashed     Dark2's grey (5.7:1)
-=========  =====================  =========  ============================================
+================  =====================  ============  ==========================================================
+series            colour                 marker        why
+================  =====================  ============  ==========================================================
+60 layers         ``#2a78d6`` blue       circle        Tamás's (4.4:1 on white)
+hw#1              ``#d95f02`` orange     square        ColorBrewer Dark2 (3.8:1)
+ePIC 7            ``#1b9e77`` green      diamond       Dark2 (3.4:1)
+energy sum ÷ SF   ``#3d3d3d`` dark grey  dot, dashed   the sum's physics calibration (10.6:1), :data:`SF_STYLE`
+Tamás's sum       ``#666666`` grey       open circle   Dark2's grey (5.7:1), :data:`SUM_STYLE`
+================  =====================  ============  ==========================================================
+
+The networks' series are labelled with their method, "network, 60 layers" (:func:`network_label`), and both sums say
+"(no ML)" (Novitzky's question of 2026-12-12: which curves are networks). The two greys are 14.2 CIEDE2000 apart, the
+figures' closest pair, and are told apart by the marker's fill as well. A lighter grey for Tamás's sum would sit at the
+green's lightness: ``#8c8c8c`` is 6.8 from it under deuteranopia.
 
 Tamás's grey ``#a3a29b`` (2.5:1) and green ``#1baf7a`` (2.8:1) are below CLAUDE.md's 3:1 and are replaced. The
 literature curves are ink, dotted, with no markers, and labelled at their right end (:func:`draw_literature`): the
@@ -55,6 +61,8 @@ HALF = (6.2, 4.6)
 F6_SIZE = (12.5, 6.2)
 F7_SIZE = (12.5, 4.2)
 F7_GRID_SIZE = (12.5, 8.0)
+#: F1: contained and leaking side by side, for slide 6's left half (its box is nearly square).
+F1_SIZE = (6.2, 6.0)
 DPI = 300
 FORMATS = ("pdf", "svg", "png")
 
@@ -87,7 +95,20 @@ READOUT_STYLE: dict[str, SeriesStyle] = {
     "hw1": SeriesStyle("hw1", "hw#1 (13 ch)", "#d95f02", "s", "-"),
     "epic7": SeriesStyle("epic7", "ePIC 7 ch", "#1b9e77", "D", "-"),
 }
-SUM_STYLE = SeriesStyle("sum", "energy sum", "#666666", None, "--")
+#: Tamás's calibrated energy sum (his ``evis`` rule, cross-fitted): kept beside the physics sum for continuity with
+#: slide 6's right side, drawn as open circles with no fit.
+SUM_STYLE = SeriesStyle("sum", "energy sum, Tamás's calibration (no ML)", "#666666", "o", "none")
+#: The energy sum divided by the sampling fraction (``stats.SamplingFraction``): every figure's no-ML baseline.
+SF_STYLE = SeriesStyle("sf", "energy sum ÷ sampling fraction (no ML)", "#3d3d3d", "o", "--")
+#: F7's classical polar angle (``classical_theta``): the no-ML grey, told from the energy sum by its marker (the two
+#: never share a panel).
+LW_STYLE = SeriesStyle("lw", "log-weighted centroid θ (no ML)", "#3d3d3d", "v", "none")
+NETWORK_PREFIX = "network, "
+
+
+def network_label(readout: str) -> str:
+    """A readout's network series as the deck labels it: "network, 60 layers"."""
+    return NETWORK_PREFIX + READOUT_STYLE[readout].label
 
 
 @dataclass(frozen=True)
@@ -110,6 +131,13 @@ LITERATURE: dict[str, Literature] = {
     "e": Literature("e", "e±", 0.140, 0.004, "σ/E = 14.0/√E ⊕ 0.4"),
 }
 SPECIES_LITERATURE = {"proton": "pi", "pion": "pi", "electron": "e"}
+#: A species with no curve of its own names the curve that stands in for it (Novitzky, 2026-12-12, slide 22).
+LITERATURE_STAND_IN = {"proton": "hadron reference: π±\n(ECCE, no proton curve given)"}
+
+
+def literature_of(species: str) -> Literature:
+    """The literature curve a species' figures are drawn against."""
+    return LITERATURE[SPECIES_LITERATURE[species]]
 LITERATURE_STYLE = SeriesStyle("literature", "literature", INK, None, ":")
 SPECIES_LABEL = {"proton": "proton", "pion": "pion", "electron": "electron"}
 
@@ -117,7 +145,7 @@ SPECIES_LABEL = {"proton": "proton", "pion": "pion", "electron": "electron"}
 def figure_colours(*, with_sum: bool = True, with_literature: bool = True) -> list[str]:
     cs = [s.colour for s in READOUT_STYLE.values()]
     if with_sum:
-        cs.append(SUM_STYLE.colour)
+        cs += [SF_STYLE.colour, SUM_STYLE.colour]
     if with_literature:
         cs.append(LITERATURE_STYLE.colour)
     return cs
@@ -187,11 +215,12 @@ def subtitle(fig, text: str) -> matplotlib.text.Text:
     r = fig.canvas.get_renderer()
     sup = fig._suptitle.get_window_extent(r)
     h = sub.get_window_extent(r).height
+    line = h / (text.count("\n") + 1)          # the gaps scale with one line, whatever the line count
     fh = fig.bbox.height
-    sub.set_y((sup.y0 - 0.35 * h) / fh)
+    sub.set_y((sup.y0 - 0.35 * line) / fh)
     engine = fig.get_layout_engine()
     reserved = fig._suptitle.get_tightbbox(r).height + 2.0 * engine.get()["h_pad"] * fig.dpi
-    axes_top = sup.y0 - 0.35 * h - 1.5 * h
+    axes_top = sup.y0 - 0.35 * line - h - 0.5 * line
     engine.set(rect=(0.0, 0.0, 1.0, min(1.0, (axes_top + reserved) / fh)))
     fig.canvas.draw()
     return sub
@@ -211,8 +240,11 @@ def training_edge_handle() -> Patch:
     return Patch(facecolor=WASH, edgecolor="none", label=TRAINING_EDGE_LABEL)
 
 
-def literature_handle(lit: Literature) -> Line2D:
-    return Line2D([], [], color=INK, linestyle=":", linewidth=1.6, label=f"{lit.label} {lit.equation}")
+def literature_handle(lit: Literature, species: str | None = None) -> Line2D:
+    """The curve's legend entry; a species drawn against another's curve says which one stands in."""
+    stand_in = LITERATURE_STAND_IN.get(species or "")
+    label = f"{lit.label} {lit.equation}" if stand_in is None else f"{stand_in}\n{lit.equation}"
+    return Line2D([], [], color=INK, linestyle=":", linewidth=1.6, label=label)
 
 
 def draw_literature(ax, lit: Literature, e_lo: float, e_hi: float, *, percent: bool = True, label_end: bool = True,
@@ -500,6 +532,11 @@ def check_min_text(fig, min_pt: float = MIN_PT) -> list[str]:
     return small
 
 
+#: The label column's text inset, as a fraction of its width (matplotlib's 0.1, which the short columns keep, gave a
+#: long label a wide margin).
+TABLE_CELL_PAD = 0.03
+
+
 def terms_table(rows: Sequence[Sequence[str]], columns: Sequence[str], out_dir: Path | str, stem: str,
                 title: str | None = None) -> list[Path]:
     """A companion table image of fitted terms, at the figures' type sizes, for a slide to place beside its plot."""
@@ -514,10 +551,23 @@ def terms_table(rows: Sequence[Sequence[str]], columns: Sequence[str], out_dir: 
     tab.auto_set_font_size(False)
     tab.set_fontsize(TICK_PT)
     tab.scale(1.0, 1.45)
-    for (r, _c), cell in tab.get_celld().items():
+    # Every column as wide as its widest cell, the figure widened to hold them (a long series label ran into the
+    # next column at a fixed width).
+    tab.auto_set_column_width(list(range(len(columns))))
+    for (r, c), cell in tab.get_celld().items():
+        if c == 0:
+            cell.PAD = TABLE_CELL_PAD
         cell.set_edgecolor(SPINE)
         cell.get_text().set_color(INK if r else INK2)
         cell.set_facecolor(FACE)
     if title:
         ax.set_title(title, fontsize=LABEL_PT, color=INK, loc="left")
+    for _ in range(4):
+        fig.canvas.draw()
+        r = fig.canvas.get_renderer()
+        need = max(tab.get_window_extent(r).width, ax.title.get_window_extent(r).width if title else 0.0) / fig.dpi
+        have = ax.get_window_extent(r).width / fig.dpi
+        if abs(need - have) <= 0.02:
+            break
+        fig.set_size_inches(fig.get_size_inches()[0] + (need - have) + 0.01, fig.get_size_inches()[1])
     return save(fig, out_dir, stem)

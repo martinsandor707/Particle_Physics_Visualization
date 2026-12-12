@@ -9,25 +9,28 @@ D-frame sample checks, and never change it.
 
 | Figure | Slide | What | Drawn by |
 |---|---|---|---|
-| F1 | 6 (left) | σ/E against p: three networks, the calibrated energy sum, the literature curve, ratio panel | `plot.py`, matplotlib |
+| F1 | 6 (left) | σ/E against p for contained and leaking showers: three networks, the energy sum ÷ sampling fraction (the no-ML baseline), Tamás's calibrated sum, the literature curve, ratio panel | `plot.py`, matplotlib |
 | F2 | 11 | the dashboard's D-frame cards, far and close pairs | `dashboard_look/render_dframe.py`, the dashboard itself |
 | F3 | 12 | split-deposit error per 5-GeV/c bin, three separation panels | `plot.py`, the dashboard's own card builder (Node) |
 | F4 | 13 | the η landscape of all 13-channel partitions, with the named readouts | `plot.py`, matplotlib |
 | F5 | new (14) | which layers matter for two nearby showers, per separation class | `plot.py`, matplotlib |
-| F6 | 15 | two pions: ePIC 7 against hw#1 against 60 layers, ratio to the isolated pion | `plot.py`, matplotlib |
-| F7 | new | energy, position and angle resolution against p, per species and as a 3 × 3 | `plot.py`, matplotlib |
-| F8 | new | where along depth the energy and the networks' attention lie: the middle for energy, the end for position; a truth and an attention version, each as X–Z and Y–Z | `plot.py`, matplotlib |
+| F6 | 15 | two pions, both contained: ePIC 7 against hw#1 against 60 layers, ratio to the isolated pion | `plot.py`, matplotlib |
+| F7 | new | energy (contained showers), position and angle resolution against p, with each no-ML baseline that exists; per species and as a 3 × 3 | `plot.py`, matplotlib |
+| F8 | new | where the networks look, in each shower's Local frame: energy-weighted Grad-CAM and Shap-CAM against hw#1's and ePIC 7's channel boundaries, for a single particle (u–w and u–v) and an A/B pair (u–w) | `plot.py`, matplotlib, from `extract_extra.py`'s hits |
 
 The headline numbers of slides 6, 9, 11, 13, 14 and 15 are written to `numbers.json` and `numbers.md`, each with
 its definition, N and 95% interval.
 
 ## Running
 
-There are two steps. The first runs where the data are, the second anywhere.
+Two passes run where the data are; everything else runs anywhere.
 
 ```
 v3 tables (118.7 GB) --extract.py--> aggregates/ (MBs) --plot.py--> out/ (figures + numbers)
-                                         \--> <species>/dashboard_sample.parquet --render_dframe.py--> out/f2/
+                                       |   \--> <species>/dashboard_sample.parquet --render_dframe.py--> f2/
+                                       \--select_f8.py--> f8_events/
+v3 tables + f8_events/ --extract_extra.py--> <species>/{f8_singles,f8_pairs,theta_lw,face_cells}.parquet,
+                                             copied into aggregates/<species>/ with its f8_events.parquet
 ```
 
 ### 1. On the data server: `extract.py`
@@ -89,7 +92,8 @@ NUMPY_MADVISE_HUGEPAGE=0 uv run figures/ai4eic_2026/extract.py --root /path/to/d
     not.
   - hw#1 and ePIC 7 supply only their network columns.
 - **Output** (`--out`):
-  - `<species>/{showers,pairs,oracle,attention}.npz` and `<species>/meta.json`;
+  - `<species>/{showers,pairs,oracle,attention}.npz` and `<species>/meta.json`. `attention.npz` holds the per-layer
+    shares of the F8 of 2026-12-11, which no figure draws now; its token check (one value per token) still runs;
   - `<species>/dashboard_sample.parquet`, slide 11's sample: up to 2,000 pairs per separation class
     (`--sample-pairs`);
   - `provenance.json`: every manifest, the script's commit and versions, the settings, run times and every
@@ -129,6 +133,48 @@ NUMPY_MADVISE_HUGEPAGE=0 uv run figures/ai4eic_2026/extract.py --root /path/to/d
 
 Copy `aggregates/` back (a few hundred MB at most, most of it the dashboard samples).
 
+### 1b. On the data server, a second pass: `extract_extra.py`
+
+Three things the aggregates do not hold (2026-12-12): F8 needs every hit of the showers it draws, F7's classical
+angle needs every shower's hits, and the containment rule needs the face's cells.
+
+1. **Choose F8's events,** anywhere, from the aggregates alone, by the rules of `ai4eic/f8_select.py` (F8, below):
+
+   ```bash
+   uv run figures/ai4eic_2026/select_f8.py --agg aggregates/ --out f8_events/ [--f8-bin 40]
+   ```
+
+   It writes `f8_events/<species>/f8_events.parquet` (event number; origin A, B or both; single or pair) and
+   `selection_info.json`.
+2. **Extract,** on the data server:
+
+   ```bash
+   uv run figures/ai4eic_2026/extract_extra.py --root /path/to/dashboard_v3 --events f8_events/ --out extra/ \
+       [--threads 14] [--memory-limit 64GB] [--temp-dir /scratch/duckdb]
+   ```
+
+   DuckDB reads the tables, joining the readouts on (event, origin, cell). Per species it writes:
+   - `f8_singles.parquet`: every hit of the chosen single showers, with the energy and angle networks' Grad-CAM
+     and Shap-CAM in every readout;
+   - `f8_pairs.parquet`: every hit of the chosen pairs, both showers, with the true A share and the segmentation
+     network's Grad-CAM, Shap-CAM and A share in every readout;
+   - `theta_lw.parquet`: one row per shower of the whole table, the polar angle of its plain energy-weighted
+     centroid and of its log-weighted centroid for every (w0, N) of a grid (F7's angle baseline);
+   - `face_cells.parquet`: the distinct (x, y) of every hit, the face the containment rule rasterises.
+
+   It also writes `extra_provenance.json` (the events file's SHA-256, the parts read, every output's SHA-256) and
+   `extract_extra.log`.
+3. **Copy back** each species' four files, and its `f8_events.parquet`, into `aggregates/<species>/`.
+   - plot.py chooses F8's events again from the aggregates, and refuses to draw F8 when its choice differs from
+     the file's. That happens when `--f8-bin` is not the bin the events were chosen for.
+
+- **Without these files**, plot.py still draws every figure but F8. F7's angle row draws no classical baseline,
+  and says so. Containment takes the face from the dashboard samples, which give the same 8,752 cells on the v3
+  tables.
+- **Measured on the server** (2026-12-12, `--threads 14`): 2 min 38 s for the three species, proton 74 s, pion
+  66 s, electron 18 s. The script that ran is the committed `extract_extra.py`, byte for byte (its SHA-256 is in
+  `extra_provenance.json`).
+
 ### 2. Anywhere: `plot.py`
 
 ```bash
@@ -150,13 +196,13 @@ uv run figures/ai4eic_2026/plot.py --agg aggregates/ --out out/ \
 
   | Figure | Stems |
   |---|---|
-  | F1 | `f1_<species>` (ratio to the energy sum), `f1_<species>_vs_literature` (ratio to the literature curve), `f1_<species>_fit_terms` |
+  | F1 | `f1_<species>` (two columns, contained and leaking; ratio to the energy sum ÷ sampling fraction), `f1_<species>_vs_literature` (contained; ratio to the literature curve), `f1_<species>_fit_terms` |
   | F3 | `f3_<species>_d0-20`, `_d20-50`, `_d500-1000`: the dashboard's SVG, its PNG at 3.125× and the card's payload (`.payload.json`) |
   | F4 | `f4_<species>` (the landscape), `f4_<species>_by_d` (η against the separation classes) |
   | F5 | `f5_<species>` (per separation class), `f5_<species>_layouts` (slide 14's layout chart) |
   | F6 | `f6_<species>`, `f6_<species>_fit_terms` |
   | F7 | `f7_<species>`, and `f7_grid` (every species, 3 × 3) when more than one species is drawn |
-  | F8 | `f8_truth_xz_<species>`, `f8_truth_yz_<species>` (truth only), `f8_attention_xz_<species>`, `f8_attention_yz_<species>` (attention), `f8_bands_<species>` (every shower) |
+  | F8 | `f8_<species>_single_<net>_xz` and `_xy` (net: `energy`, `angle`; the mean over the selected showers), `f8_<species>_single_<net>_event_xz` and `_event_xy` (one shower), `f8_<species>_pair_xz` (one pair) |
 
 ### 3. On the laptop: slide 11's D-frame cards (F2)
 
@@ -186,14 +232,14 @@ uv run figures/ai4eic_2026/plot.py --agg aggregates/ --out out/ \
 ### 4. The deck
 
 ```bash
-uv run figures/ai4eic_2026/deck/build_deck.py --figures out/ --agg aggregates/ \
-    --out CalorimeterAIDukeNovitzky_v2.pdf --check \
-    [--draft CalorimeterAIDukeNovitzky_draft.pdf] [--f2 out/f2] [--pages review/]
+uv run figures/ai4eic_2026/deck/build_deck.py --figures out/ --f2 f2/ --agg aggregates/ \
+    --out CalorimeterAIDukeNovitzky_v3.pdf --check \
+    [--draft CalorimeterAIDukeNovitzky_draft.pdf] [--pages review/]
 ```
 
 - **What it does.** It rebuilds the talk from its Keynote export (`--draft`, by default
   `CalorimeterAIDukeNovitzky_draft.pdf` at the repository root, 19 slides) with this package's figures in place
-  of the old ones, and adds six slides: 25 pages. The draft is read and never written to.
+  of the old ones, and adds thirteen slides: 32 pages. The draft is read and never written to.
 - **Needs:** uv; `rsvg-convert` to place F3's SVG as vectors (without it the builder places F3's PNG and says so).
   `--figures` is `plot.py`'s output folder, `--f2` `render_dframe.py`'s (default `<figures>/f2`) and `--agg`
   `extract.py`'s, read for `provenance.json` only.
@@ -207,22 +253,31 @@ uv run figures/ai4eic_2026/deck/build_deck.py --figures out/ --agg aggregates/ \
   | New page | From | What changes |
   |---|---|---|
   | 1–5, 7–9 | draft 1–5, 7–9 | nothing: not one byte of the page |
-  | 6 | draft 6 | the left plot and its "Moriczka" mark → `f1/f1_pion.pdf`; the right plot, the table and the caption stay |
+  | 6 | draft 6 | the left plot and its "Moriczka" mark → `f1/f1_pion.pdf`; the right plot, the table and the caption stay, and a caption line under them says "Above: all showers, contained and leaking" |
   | 10 | new | "Energy, position and angle against particle energy": `f7/f7_grid.pdf` |
-  | 11 | draft 10 | the page number |
-  | 12 | draft 11 | the two screenshot stacks → `f2/proton/f2_proton_far_{xy,xz}.png` and `_close_{xy,xz}.png`, the 3× screenshots, never the `_export` files |
-  | 13 | draft 12 | the three cascaded screenshots → `f3/f3_proton_d0-20`, `_d20-50`, `_d500-1000`, side by side on one baseline; the D labels and the two messages move with them, the arrows are redrawn |
-  | 14 | draft 13 | the η landscape → `f4/f4_pion.pdf` |
-  | 15 | draft 14 | the left composite → `f5/f5_pion_layouts.pdf` |
-  | 16 | new | "Which layers matter for two nearby showers": `f5/f5_pion.pdf` |
-  | 17 | draft 15 | the vector figure and its "Moriczka" mark → `f6/f6_pion.pdf`; the caption stays |
-  | 18–21 | draft 16–19 | the page number |
-  | 22 | new | "Backup: energy resolution, proton and electron": `f1/f1_proton.pdf`, `f1/f1_electron.pdf` |
-  | 23 | new | "Backup: layer mixing against separation": `f4/f4_pion_by_d.pdf` |
-  | 24 | new | "Backup: results from summing, two protons": `f6/f6_proton.pdf` |
-  | 25 | new | "Backup: results from summing, two electrons": `f6/f6_electron.pdf` |
+  | 11 | new | "Single pion: where the energy network looks": `f8/f8_pion_single_energy_xz.pdf` |
+  | 12 | new | "Single pion, energy network: the transverse view": `f8/f8_pion_single_energy_xy.pdf` |
+  | 13 | new | "Single pion: where the angle network looks": `f8/f8_pion_single_angle_xz.pdf` |
+  | 14 | new | "Single pion, angle network: the transverse view": `f8/f8_pion_single_angle_xy.pdf` |
+  | 15 | draft 10 | the page number |
+  | 16 | draft 11 | the two screenshot stacks → `f2/proton/f2_proton_far_{xy,xz}.png` and `_close_{xy,xz}.png`, the 3× screenshots, never the `_export` files |
+  | 17 | draft 12 | the three cascaded screenshots → `f3/f3_proton_d0-20`, `_d20-50`, `_d500-1000`, side by side on one baseline; the D labels and the two messages move with them, the arrows are redrawn |
+  | 18 | draft 13 | the η landscape → `f4/f4_pion.pdf` |
+  | 19 | draft 14 | the left composite → `f5/f5_pion_layouts.pdf` |
+  | 20 | new | "Which layers matter for two nearby showers": `f5/f5_pion.pdf` |
+  | 21 | new | "Two pions: where the segmentation network looks": `f8/f8_pion_pair_xz.pdf` |
+  | 22 | draft 15 | the vector figure and its "Moriczka" mark → `f6/f6_pion.pdf`; the caption stays |
+  | 23–26 | draft 16–19 | the page number |
+  | 27 | new | "Backup: energy resolution, proton and electron": `f1/f1_proton.pdf`, `f1/f1_electron.pdf` |
+  | 28 | new | "Backup: layer mixing against separation": `f4/f4_pion_by_d.pdf` |
+  | 29 | new | "Backup: results from summing, two protons": `f6/f6_proton.pdf` |
+  | 30 | new | "Backup: results from summing, two electrons": `f6/f6_electron.pdf` |
+  | 31 | new | "Backup: one pion, energy network": `f8/f8_pion_single_energy_event_xz.pdf` |
+  | 32 | new | "Backup: one pion, angle network": `f8/f8_pion_single_angle_event_xz.pdf` |
 
-- **Slide 13 is three cards side by side, not the draft's cascade.** The new cards are 1.5 : 1 where the old
+- **Only the pion's F8 is in the deck.** The proton's and the electron's are in `out/f8/`.
+
+- **Page 17 (draft slide 12) is three cards side by side, not the draft's cascade.** The new cards are 1.5 : 1 where the old
   screenshots were 3 : 1, so a cascade would cover a card's high-momentum bars or its axis title. The three
   cards also share one y range, and bars compare across cards only on one baseline.
 - **How a draft slide is changed.** The builder edits the page's content stream: it cuts the bytes that draw a
@@ -231,6 +286,10 @@ uv run figures/ai4eic_2026/deck/build_deck.py --figures out/ --agg aggregates/ \
   touching a rectangle. Figures in PDF and SVG are placed as vectors; F2's cards are PNG.
 - **New slides** copy draft page 15: its ground, its logo, its page number's place and its title's size, centre
   and baseline. Page 1 carries a small centred "1" of its own, which is kept.
+- **Caption lines on draft slides** (a plan entry's `notes`). A line is set as the draft sets its captions: its
+  Graphik-Regular subset where it holds the glyphs, at 24 pt, in the draft's caption grey `#68706D` (5.1 : 1 on
+  white). It is held to the same rule as everything new: it may lie over nothing the slide keeps. Slide 6's says
+  that the right side, Tamás's figure and table, is over all showers, where F1 splits them.
 - **Fonts.**
   - Titles of new slides and every page number are set in the draft's own embedded subsets (Canela-Bold,
     Graphik-Regular), with the pair kerning read from the draft's titles. A subset holds only the glyphs the
@@ -255,8 +314,9 @@ uv run figures/ai4eic_2026/deck/build_deck.py --figures out/ --agg aggregates/ \
 - **`--pages`** writes one PNG per page (60 dpi) and `contact_sheet.png`. Read them before a deck goes out: the
   check cannot judge whether a figure is legible.
 - **Tests:** `tests/test_deck.py` (add `pymupdf,fonttools` to the `--with` list of the test command below). It is
-  skipped where the draft, PyMuPDF or a figure set is absent; `AI4EIC_DECK_FIGURES` and `AI4EIC_DECK_AGG` name
-  another figure set than the preview run.
+  skipped where the draft, PyMuPDF or a figure set is absent. By default it builds from the full run's folders
+  (`data/dev/scratch_ai4eic/h200/out_full3`, `full2` and `f2_full2`); `AI4EIC_DECK_FIGURES`, `AI4EIC_DECK_AGG`
+  and `AI4EIC_DECK_F2` name others.
 
 ## Definitions
 
@@ -266,21 +326,45 @@ uv run figures/ai4eic_2026/deck/build_deck.py --figures out/ --agg aggregates/ \
   - **The 70–80 GeV/c bins sit at the training-range edge.** They are shaded, labelled "training-range edge (not
     fitted)", and left out of every fit and summary.
 - **Resolution.** σ68(p̂/p − 1) with σ68 = (q84 − q16)/2, type-7 quantiles: Tamás's definition, used on slide 6.
-  - p̂ is the network's output, or for an energy sum the calibrated estimate f(deposit).
+  - p̂ is the network's output, or for an energy sum a calibrated estimate from the deposit (below).
   - The median response, median(p̂/p) − 1, is reported beside every σ68 in `numbers.json`. It is a bias σ68 does
     not show; the bounded-range networks pull inward at the edges of their range.
-- **The energy sum's calibration f.** This is Tamás's `evis` rule: the median ln p in quantile bins of ln E_vis,
-  linearly interpolated, with min(400, max(20, N/50)) bins.
-  - Beyond the end bins, ln p̂ continues with slope 1, a constant response; Tamás's interpolation clamps there.
-    The showers this touches are counted.
-  - He calibrated on the training split, which these tables do not hold. Here f is cross-fitted on the
-    de-duplicated test showers: two folds split by a hash of the shower's (p, θ, φ), each shower calibrated by
-    the fold it is not in.
-  - F6 uses the same two out-of-fold calibrations, assigned by the same key. Its isolated pion is therefore
-    exactly F1's energy-sum curve, restricted to those showers.
+- **Containment** (`ai4eic/containment.py`; 2026-12-12, after Novitzky asked why the energy sum's σ/E rises with
+  p). A shower is *contained* when its true axis, the ray from the detector origin along (θ, φ), lies inside the
+  active area at every one of the 60 layers; otherwise it *leaks*.
+  - **Why.** Every shower points at the detector origin, and the face is a ring. The data cover θ = 3–36°, so a
+    shower above about 28° leaves through the outer side before the back face, at every momentum. A hadron that
+    leaks loses energy, the sum's low tail grows with p, and its σ68 with it.
+  - **The face** is rasterised at 10 mm from the occupied cell centres (`face_cells.parquet`): a pixel is covered
+    within 36 mm of a cell centre, half the diagonal of the largest pitch, and a gap inside the ring is filled. The
+    axis at layer l is (z_l tan θ cos φ, z_l tan θ sin φ), with z_l the stored layer z.
+  - **Where it is used.** F1 draws contained and leaking showers side by side. F6 takes pairs whose two showers are
+    both contained, F7's energy row the contained showers, and F8 contained showers and pairs. Slide 6's right
+    side, Tamás's figure and table, stays over all showers, and the slide says so.
+  - **Measured** (full run, 2026-12-12): 36% of each species' de-duplicated showers leak (proton 35.9%, pion
+    35.9%, electron 36.1%), 35.5–36.5% in every 5-GeV/c bin. F6 keeps 126,953 of the proton's 265,090 pairs
+    (48%), 135,398 of the pion's 269,508 (50%) and 171,839 of the electron's 303,888 (57%); `f6.<species>.slots`.
+- **The energy sum's calibration.** Two calibrations of the visible energy E_vis appear. Both are cross-fitted on
+  the de-duplicated test showers: two folds split by a hash of the shower's (p, θ, φ), each shower calibrated by
+  the fold it is not in.
+  - **The sampling fraction, the no-ML baseline** (`stats.sampling_fraction`, `singles.sf_calibration`). p̂ =
+    E_vis/f, with f the median of E_vis/p over the contained showers of the other fold: one number per species and
+    fold. It corrects the scale only, so what a shower leaks stays in its error. It is F1's baseline and the
+    denominator of F1's ratio panel, every curve of F6 (on the split deposit Ê for the split readouts), and F7's
+    energy baseline. Its value per species is in `numbers.md` (`sampling_fraction.<species>`).
+  - **Tamás's calibration,** his `evis` rule: the median ln p in quantile bins of ln E_vis, linearly interpolated,
+    with min(400, max(20, N/50)) bins. It maps each deposit to the momentum the typical shower of that deposit
+    has, so it also absorbs the typical leak. F1 draws it as a secondary series, grey open circles with no fit,
+    and slide 6's right side and its table use it.
+    - Beyond the end bins, ln p̂ continues with slope 1, a constant response; Tamás's interpolation clamps there.
+      The showers this touches are counted.
+    - He calibrated on the training split, which these tables do not hold.
+  - F6 uses the same two out-of-fold sampling fractions, assigned by the same key. Its isolated pion is therefore
+    exactly F1's contained "energy sum ÷ sampling fraction" curve, restricted to those showers.
 - **Single-shower samples (F1, F7's energy and angle).** The energy and angle networks ran on each shower alone,
   so a shower repeated across pairs carries one prediction. These figures use the showers de-duplicated by
-  (p, θ, φ).
+  (p, θ, φ). F1 splits them by containment; F7's energy row takes the contained ones, exactly F1's contained
+  points.
   - A repeated key must carry the same E_vis, p̂ and θ̂. A key with differing values is a collision: counted,
     and both kept.
 - **Split deposit.** Ê_A = Σ E·s over the pair's rows, Ê_B = E_tot − Ê_A, with s the segmentation network's A
@@ -298,7 +382,18 @@ uv run figures/ai4eic_2026/deck/build_deck.py --figures out/ --agg aggregates/ \
     separation mix from drifting with p.
   - A slot with no visible deposit has no true centroid. It is left out of every series and counted apart
     (`f7.empty_slots`), never as a lost split.
+  - **No baseline.** No split exists without a network, so the position row has no no-ML series, and the panel
+    says so.
 - **Angle (F7).** σ68(θ̂ − θ) in mrad.
+  - **The no-ML baseline** (`ai4eic/classical_theta.py`) is θ of the shower's log-weighted centroid, seen from
+    the origin: θ̂ = atan2(√((Σwx)² + (Σwy)²), Σwz), with weights w = max(0, w0 + ln(E_i/E_shower)) over the hits
+    less than N layers behind the shower's first populated layer. Every shower points at the origin, so any point
+    of its axis has the shower's θ; the log weighting damps the halo.
+  - **Cross-fitted.** On each fold, every (w0, N) of the grid (w0 = 3.5 … 6.5, N = 10, 15, 20, 30, 60) is
+    bias-corrected (the median residual in eight quantile bins of θ̂) and scored by its σ68; the best one, with its
+    correction, estimates the other fold's showers. No shower's estimate was tuned on itself.
+  - **No weighted hit.** Where none of a shower's first N layers carries a weight (a hadron that starts late
+    leaves only MIP hits there), the shower takes its plain centroid's θ, and such showers are counted.
 - **Separation D** is `centroid_AB_distance`: the 3-D distance between the two showers' absolute-frame centroids.
 - **The overlap oracle (F4, F5).** It works on truth only, over the towers where both showers deposit.
   - **W(i, j)** is the sum over pairs of Σ over shared towers of min(ΣE_A, ΣE_B)/E_tot for layers [i, j).
@@ -325,6 +420,8 @@ uv run figures/ai4eic_2026/deck/build_deck.py --figures out/ --agg aggregates/ \
   the deck's ECCE figure.
   - **No interval is reported** for either curve, and none is drawn.
   - They are drawn dotted, in ink: π± on the hadron figures, e± on the electron one.
+  - The figure gives no proton curve, so the proton figures draw the π± curve labelled "hadron reference: π±
+    (ECCE, no proton curve given)".
 
 ### Intervals and gates
 
@@ -441,11 +538,19 @@ fits.
   | 60 layers | blue `#2a78d6` | circle |
   | hw#1 | orange `#d95f02` | square |
   | ePIC 7 | green `#1b9e77` | diamond |
-  | energy sum | grey `#666666` | dashed line |
+  | energy sum ÷ sampling fraction | dark grey `#3d3d3d` | filled circle, dashed fit |
+  | energy sum, Tamás's calibration | grey `#666666` | open circle, no line |
+  | log-weighted centroid θ | dark grey `#3d3d3d` | triangle |
 
   - Each clears 3:1 on white.
-  - Every pair is at least 14.6 CIEDE2000 apart under normal vision, deuteranopia and protanopia.
+  - Every pair is at least 14.2 CIEDE2000 apart under normal vision, deuteranopia and protanopia. The closest are
+    the two energy sums (14.2, normal vision), which also differ by fill and line; the readouts are at least 18.8
+    apart (protanopia).
   - The closest pairs are also told apart by marker or dash.
+- **Every series names its method.** A network is "network, 60 layers" (or hw#1, ePIC 7); the baselines are
+  "energy sum ÷ sampling fraction (no ML)" and "log-weighted centroid θ (no ML)". F6's are "ePIC 7 layout, network
+  split (traditional layout)", "hw#1 layout, network split (data-driven layout)", "60 layers, network split
+  (reference)" and "isolated single π: energy sum, no split, no ML".
 - **Sizes** suit a 16:9 slide: 12.5 × 4.6 in full width, 6.2 × 4.6 in half width; F6 12.5 × 6.2 in; F7 12.5 × 4.2 in
   per species, and its 3 × 3 version 12.5 × 8 in. PNGs are 300 dpi.
 - **Minus signs** are U+2212, and a value that rounds to zero is printed without a sign.
@@ -508,11 +613,13 @@ These are recorded on purpose:
   which any of them is undefined is undefined, and counts against the 2.5% rule.
 - **F7 prints no N per bin** on the plot: there is no room. Each bin's N, and N_pairs for position, is in
   `numbers.json`.
-- **F8 may cut its maps' transverse window.** The window is the dashboard's per-axis event window. A map is held to
-  a transverse span of at most 0.55 of its Z span, so the figure stays under about 7 in and fits a 16:9 slide. The Z
-  axis grows to the detector's depth first; only a window still wider is cut, to ±0.55 × Z span / 2, snapped inward
-  to 20 mm and centred on the shower's energy-weighted median. The subtitle says so and gives the share of the
-  energy beyond the window; `numbers.md` gives the dashboard's own window beside it.
+- **F8 may end its depth window before the back face.** A u–w window runs at least from the calorimeter's front
+  face to its back face along the axis. Where that would draw panels shorter than 1.1 in at the deck's width (the
+  electrons' short, narrow showers), w ends instead where both summed readouts' channels close past the 99th
+  percentile of the energy and of every map. The subtitle says so, names the back face's w and gives the energy
+  beyond the window; the legend names the back face only where its slanted line still enters the window. On the full
+  run only the electrons' u–w views are cut, at w = 460 mm against a back face at w ≈ 1,307 mm, with 0.4–1.0% of
+  their energy beyond the window.
 - **Fit terms** are in a companion table rather than on the plot (above).
 
 ## Open questions for the real data
@@ -529,8 +636,8 @@ The synthetic previews cannot settle these. Each is to be read on the real sampl
 - **F4's label lane.** On synthetic pairs it is nine rows tall.
   - **Read on the full run:** nine rows on real pairs too, every label legible.
 - **F6's electron ratio axis** reaches 8 on synthetic pairs.
-  - **Read on the full run:** it tops at 1.5 on real pairs. The largest electron ratio, D 100–200 mm at 5–10 GeV/c,
-    is about 1.17.
+  - **Read on the full run** (2026-12-12; contained pairs, the sampling-fraction sum): it tops at 1.2 on real
+    pairs. The largest electron ratio, D 100–200 mm at 5–10 GeV/c (60 layers), is 1.14, its whisker reaching 1.19.
 - **MAE_w60's quoted form** (above).
   - **Read on the full run:** the mean over pairs, which matches Tamás's table (Validation targets).
 
@@ -538,13 +645,13 @@ The synthetic previews cannot settle these. Each is to be read on the real sampl
 
 | Slide | Numbers |
 |---|---|
-| 6 | σ68 of the energy sum and of each network, and the gain, over 0–80, 5–80 and 5–70 GeV/c |
+| 6 | σ68 of the energy sums and of each network, and the gains, over 0–80, 5–80 and 5–70 GeV/c: over all showers (the slide's table), and over the contained and the leaking ones; the leaking share and the sampling fraction |
 | 9 | polar-angle σ68 per readout |
 | 11 | the "4.3%" family: median \|Ê_A/E_A − 1\| of shower A over shared-tower pairs (the metric of the draft's "4.3%"), and of the smaller shower over shared-tower pairs and over all pairs; MAE_w60 per readout |
 | 13 | η of every named partition, with its jackknife interval |
 | 14 | MAE_w60 for 60 / hw#1 / ePIC 7, overall and per overlap class (0 / 10 / 20 / 30 / 40+%) |
 | 15 | the "+x% vs single π" values per readout and separation class |
-| F8 | per 10-GeV/c bin, each network's enrichment in the middle and the end, with the mean attention and energy shares; the depth at which half the energy is reached; the same enrichments pooled over 0–70 GeV/c for every readout and network; the example shower's own shares and its maps' windows |
+| F8 | per figure: the showers averaged, each row's peak, the bins below the colour floor and the drawn bins beyond the window (with the largest relative to the row's peak), the energy beyond the window, the comb statistic; the selection |
 
 - **Numbers the v3 tables cannot give** are listed as unavailable, with the reason. The draft slide 11's
   "4.3%", "was 21.4%" and "−34%" come from Tamás's final comparison of 2026-12-02 (proton, hw#1, the 15,000
@@ -587,15 +694,16 @@ on the full run of 2026-12-11.
 
 ### Momentum σ68 (slide 6)
 
-| σ68(p̂/p − 1) | energy sum | 60 layers | hw#1 | ePIC 7 |
+| σ68(p̂/p − 1) | energy sum (Tamás's calibration) | 60 layers | hw#1 | ePIC 7 |
 |---|---|---|---|---|
 | proton | 19.39% | 7.68% | 8.36% | 8.61% |
 | pion | 19.05% | 8.10% | 8.71% | 8.92% |
 | electron | 7.90% | 4.41% | 4.84% | 5.36% |
 
-- **Measured** on the distinct showers the pairs hold: 296,689 (proton), 298,103 (pion) and 299,452 (electron).
+- **Measured** on the distinct showers the pairs hold, contained and leaking: 296,689 (proton), 298,103 (pion) and
+  299,452 (electron). This is slide 6's table, which stays over all showers as Tamás's does.
 
-  | σ68(p̂/p − 1) | energy sum | 60 layers | hw#1 | ePIC 7 |
+  | σ68(p̂/p − 1) | energy sum (Tamás's calibration) | 60 layers | hw#1 | ePIC 7 |
   |---|---|---|---|---|
   | proton | 19.15% | 7.63% | 8.30% | 8.55% |
   | pion | 18.90% | 8.04% | 8.65% | 8.86% |
@@ -647,7 +755,7 @@ uv run --no-project --with numpy,duckdb==1.5.5,pyarrow,matplotlib,pytest,pymupdf
 ```
 
 - **The deck's tests** (`test_deck.py`) need `pymupdf` and `fonttools`, the draft deck at the repository root and the
-  preview figures; they are skipped when any is missing.
+  full run's figures (The deck, above); they are skipped when any is missing.
 
 - **The environment.** Use `--no-project`: a plain `uv run` would sync the repository's `.venv`, which lacks
   pyarrow and matplotlib.
@@ -660,78 +768,119 @@ uv run --no-project --with numpy,duckdb==1.5.5,pyarrow,matplotlib,pytest,pymupdf
     included) and its calibration where pairs share showers, and the dyadic jackknife and its calibration;
   - every withheld interval (undefined replicates, a tied pair half, an undefined leave-one-out) says why, in
     the figure and in `numbers.md`;
-  - the calibration's folds;
+  - the calibration's folds, and the sampling fraction as the other fold's median response;
+  - containment on a synthetic ring face, its gap filling and its refusals (`test_containment.py`);
+  - the classical θ's cross-fitting: each fold takes the other's choice and correction (`test_classical_theta.py`);
+  - F8's selection: in the bin, contained, in the θ window, de-duplicated, deterministic, and the pair rule
+    (`test_f8_select.py`); F8's frame, seams and splat against the dashboard's rules (`test_fig_f8.py`);
   - the constrained fit against a grid;
-  - every figure's type size and colours.
+  - every figure's type size, colours and layout.
 - **Where the data come from.** `synth.py` writes v3-like dataset folders (67 columns, manifests, whole pairs) for
   every test, so the tests run without the real tables.
 - **The browser tests.** `test_render_dframe.py` runs in the repository's `.venv` (Playwright) and is skipped
   elsewhere.
 - **The repository's own suite never runs these tests:** they sit outside its `testpaths`.
 
-## F8: the middle and the end
+## F8: where the networks look, against the channel boundaries
 
-Issue #6 asks for a figure in which "good energy highlights the middle of the shower, good position the end".
-"Good" is the baseline, the simulated truth in the tables; the middle and the end are read along depth Z
-(Martin, 2026-12-11). Everything is in the absolute frame, the only frame whose depth every shower shares.
+Martin settled the figure with Novitzky on 2026-12-12. There are separate figures for a single particle and for an
+A/B pair. Both show the energy-weighted Grad-CAM and Shap-CAM in the dashboard's **Local** frame, with the channel
+boundaries of hw#1 (13 channels, the data-driven layout) and ePIC 7 (7 channels, the traditional layout) on the
+depth views. Above all, they show how each readout adds the 60 layers together. They replace the truth and
+attention figures of 2026-12-11, which read "the middle" and "the end" along absolute depth.
 
-- **The bands** are whole layers, by each layer's energy midpoint m = (E before it + half its own E) / E of the
-  shower (`accum_attention.band_masks`):
-  - **the middle**, m in [0.25, 0.75]: the central half of the energy, for energy;
-  - **the end**, m > 0.75: the last quarter, for position. "Edge" is read as the far end along Z;
-  - the front, m < 0.25, is collected too but not drawn.
-
-  Whole layers hold near 50% and 25%, not exactly, so every figure prints the share its band holds. For a summed
-  readout the bands are whole channels. A band can hold no layer: the end of a shower whose last layer holds half
-  its energy or more. Such a band is not drawn, and its profile's title says so.
-- **Two versions, each in two projections.** Martin will choose between them later. Each version is drawn as an
-  X–Z and a Y–Z projection, as the dashboard's depth panels are, with Z = z − 3649 mm horizontal and 1:1.
-  - **Truth** (`f8_truth_*`): one shower's true energy, with the middle marked in (a) and the end in (b); under each
-    map, its energy share per layer, with the band's share filled in gold.
-  - **Attention** (`f8_attention_*`): the same shower's Shap-CAM map from the 60-layer energy network (a) and angle
-    network (b), with the truth's bands; under each map, the shower's per-layer shares of the energy, of Shap-CAM
-    φ⁺ and φ⁻ (each a share of Σ|φ|) and of Grad-CAM. A map that is zero on every cell (Grad-CAM, rectified, can
-    be) has no shares: its curves are not drawn and the title says "none (zero map)", never 0%.
-  - "Position" is the angle network's attention: the angle network infers the shower's direction, which its far
-    end pins with the longest lever arm. The segmentation network, the other candidate, is collected too and its
-    enrichments are in `numbers.md`.
-- **The shower** is one of the bin's seeded random examples (`extract.py --examples`, 8 per 10-GeV/c bin): the one
-  whose energy profile is closest to the bin's mean profile, by the L1 distance between per-layer shares. It is a
-  typical shower of the bin rather than a chosen one. The bin is the one holding `plot.py --f8-bin` (40 GeV/c
-  by default); if that bin has no example, the nearest bin that has one is used.
-- **The maps** follow the dashboard's single-event rules:
-  - each cell's value is spread over its footprint (48.27 mm in x, 48.6 mm in y) onto 10-mm bins by area overlap,
-    one bin per layer along Z;
-  - the window is the dashboard's per-axis event window, cut only to fit a slide (Deviations, above);
-  - the Z axis runs from 0 to one pitch past the shower's last layer, and is long enough for the window at that
-    shape;
-  - nothing below 10⁻³ of a map's peak |value| is drawn;
-  - the energy uses the light screen's ramp (`palette.js` `viridis_light` through its t^1.85 transfer, fading in
-    over 0.8 decade);
-  - Shap-CAM uses the light PuOr arms, orange negative and purple positive, each map relative to its own peak
-    |φ|. Summed over the other transverse axis, opposite signs in one bin partly cancel; the profiles below keep
-    φ⁺ and φ⁻ apart.
-  - The tests hold both ramps to `palette.js` entry by entry.
-- **Every shower** (`f8_bands_*`): per 10-GeV/c bin, each network's enrichment in the band,
-  ⟨attention share in the band⟩ ÷ ⟨energy share of the same layers⟩, both over the bin's showers, each shower
-  once.
-  - 1 means the attention follows the energy.
-  - The 95% interval is the delete-one-group jackknife over 32 groups of showers, Student-t with 31 degrees of
-    freedom.
-  - A value is drawn from N = 20 showers, and only with its interval. Where one group holds all of a band's
-    energy, the jackknife is undefined; such a value is not drawn, and the subtitle counts it apart from those
-    with N < 20.
-  - A shower whose attention map is zero on every cell has no attention shares, so it is left out of that
-    measure's enrichment (its energy share too).
-  - The bins sit at 1/⟨1/√p⟩², and the 70–80 GeV/c training-range edge is shaded.
-  - Measures: Shap-CAM |φ| (filled, solid) and Grad-CAM (open, dotted); energy network ink circles, angle network
-    magenta squares; 60-layer readout. hw#1 and ePIC 7 are in `numbers.md`.
-- **Measured** (full run, 2026-12-11): the enrichment pooled over 0–70 GeV/c, Shap-CAM |φ| of the 60-layer
-  networks, proton / pion / electron. Every interval is narrower than ±0.003.
-  - **The energy network does not favour the middle:** 0.66 / 0.74 / 1.01. For hadrons it puts less of its
-    attention there than the energy holds.
-  - **The angle network favours the end:** 1.10 / 1.08 / 1.89, strongly for electrons.
-  - **The end is not the angle network's alone.** The energy network's end is 0.94 / 1.11 / 0.76, and its
-    Grad-CAM's 1.35 / 1.31 / 1.07.
-  - **So the hadron networks' weight lies at the front.** A middle below 1 with an end near 1 leaves the front
-    above its energy share, as Tamás's v3 profiles found (layers 0–5).
+- **The frame** (calosrv `grid/frame.py`; `ai4eic/f8_local.py`). Every hit of a shower is moved by
+  p′ = R(θ, φ)(p − P₀).
+  - P₀ is the energy-weighted (x, y) of the shower's first populated layer, at that layer's z.
+  - R = R_y(θ)R_z(φ), with θ and φ the shower's true direction, so the shower runs along +w.
+  - The axes are u, v and w, the dashboard's x′, y′ and z′.
+  - A pair is drawn whole in one shower's frame, the *frame shower*: one rigid motion moves every hit, so distances
+    and the detector's planes survive it exactly.
+- **The channel boundaries.** The detector's layers are planes of constant z. In a shower's frame, the plane
+  z_P₀ + s is the line w = s/cos θ + u·tan θ on u–w, whatever φ.
+  - A boundary between layers L − 1 and L sits at s = (z_{L−1} + z_L)/2 − z_P₀, from the stored layer z, never
+    an index times a pitch.
+  - hw#1's channels start at layers 0, 3, 5, 7, 9, 11, 14, 17, 20, 28, 36, 44 and 52; ePIC 7's at 0, 5, 10, 20,
+    30, 40 and 50. The two layouts share the boundaries at layers 5 and 20.
+  - **Drawing.** The 60-layer column carries both layouts' boundaries, hw#1 orange and dashed, ePIC 7 green and
+    solid, each over a white casing. Each summed readout's column carries its own. The calorimeter's front and
+    back faces are drawn in ink.
+  - On u–v a plane covers the whole panel, so the u–v views carry no boundaries.
+- **Single particle** (`f8_<species>_single_<net>_xz` and `_xy`, with net = `energy` or `angle`). The energy and
+  angle networks see one shower each.
+  - **Layout.** Rows Grad-CAM × E and Shap-CAM × E; columns the network of each readout (60 layers, hw#1,
+    ePIC 7); `_xz` is the u–w view (depth), `_xy` the u–v view (transverse).
+  - **The showers** (`ai4eic/f8_select.py`). The de-duplicated single showers of the momentum bin (40–50 GeV/c
+    by default, `--f8-bin`) that are contained and lie within ±0.5° of θ_c, the median θ of the bin's contained
+    showers rounded to the whole degree (21° for all three species on the full run).
+    1,000 are taken by a hash of their truth key, together with the one-event figure's five candidates (1,000 to
+    1,002 showers on the full run). The figure keeps those whose first populated layer is the detector's first, so
+    the boundaries are the readouts' own, and counts the rest.
+  - **Why a θ window.** A boundary's slope on u–w is the shower's own θ, so showers of different θ share no
+    boundaries, and the dashboard draws none on a Local ensemble. Within ±0.5°, every member's boundaries lie
+    within 6–10 mm of those drawn at the window's centre over the drawn region (Measured, below), under one 20-mm
+    bin. The subtitle states the largest offset.
+  - **The two forms.** `_xz` and `_xy` are the mean over the selected showers. `_event_xz` and `_event_xy` show
+    one shower, the bin's most typical in p, median depth and θ, and its boundaries are exact.
+- **A/B pair** (`f8_<species>_pair_xz`). The segmentation network sees both showers. One pair is drawn whole in
+  its frame shower's Local frame, with each shower's true axis dotted in ink from the front face through its true
+  centroid.
+  - **The pair** meets four conditions:
+    - both showers are contained;
+    - their entry points are 100–200 mm apart (each true centroid back-projected along the true direction to the
+      first layer, calosrv's `entry_anchor`);
+    - both momenta lie in 20–60 GeV/c;
+    - the frame shower is in the θ window.
+  - **Which pair is drawn:** among the pairs with both momenta in 35–55 GeV/c whose partner lies along u
+    (|u| ≥ 2|v|), the one with the most equal momenta. u–w then shows the two showers side by side, not one behind
+    the other.
+- **Encodings** (the dashboard's rules).
+  - **Grad-CAM × E ≥ 0:** viridis on a log scale over three decades below the row's peak.
+  - **Shap-CAM × E is signed:** a signed log ±(10⁻³ … 1) of the row's peak |value| on PuOr, orange negative and
+    purple positive.
+  - **One scale per row,** over its three readouts, so equal colours are equal values.
+  - **The floor.** Bins below 10⁻³ of the peak are transparent, and counted.
+  - **1:1 in millimetres.** Every panel is drawn on 20-mm bins of 4 × 4 × 2 rotated sub-deposits per cell, the
+    dashboard's Local-frame splat, never point binning.
+  - **The comb.** calosrv's lag-1 statistic is measured on the uncropped deposit raster. A comb reads below
+    −0.10. Every F8 raster measures positive wherever the statistic is defined; across the electrons' narrow u and
+    v windows the profiles are too short to detrend, so it is not measured there.
+- **The window.**
+  - **What it holds:** the 1st–99th percentile of the energy and of every map's |CAM| × E along each axis, plus
+    one cell footprint across and one layer along the depth.
+  - **Its shape:** for a single shower, u and v are symmetric about the frame's origin. A pair's u window follows
+    its two showers, which need not sit either side of the origin. w runs at least from the front face to the back
+    face along the axis.
+  - **Widening:** it is widened to hold every bin within one decade of its row's peak, then snapped out to 20 mm.
+  - **Disclosure:** what lies beyond is counted in `numbers.md`: the energy, and the drawn bins with the largest
+    of them relative to the row's peak.
+  - The short electron panels end earlier (Deviations, above).
+- **P₀ is the dashboard's anchor, not the true entry point.**
+  - **The offset.** A hadron's first layer holds about 0.1% of its energy, so that layer's energy centroid can sit
+    far from the true axis. For the pions of the default bin it sits a median 27 mm from the true entry point,
+    and more than 100 mm away for 13% (protons: median 32 mm, 18% beyond 100 mm; electrons: 16 mm, none).
+  - **What it does to the figure.** Such a shower is drawn off the w axis, shifted along its layer planes, so
+    every hit keeps its channel.
+  - **The alternative.** Anchoring at the true entry point would put every shower on the axis, but it is not the
+    dashboard's rule.
+  - **Disclosure.** `numbers.md` gives the offsets, and the pair figure draws the true axes.
+- **Measured** (full run, 2026-12-12).
+  - **The showers averaged:** proton 992 of the 1,000 selected, pion 986 of 1,002 and electron all 1,001; the rest
+    start after the first layer. Some 1,300–1,400 contained showers lie in each θ window, of about 23,900 in the
+    bin.
+  - **The pairs:** 808–952 pairs per species meet the four conditions, and 59–88 of them meet the pick rule; 300
+    are extracted by hash (301–304 with the pick's candidates). Drawn: proton event 1853072 (A framed; 38.1 and
+    38.0 GeV/c, entry points 154 mm apart), pion 1817699 (B framed; 37.2 and 37.1 GeV/c, 128 mm) and electron
+    1873316 (B framed; 53.4 GeV/c each, 103 mm).
+  - **Boundaries within the θ window:** a member's boundary lies at most 8.7–10.2 mm from the drawn one over the
+    hadrons' mean u–w windows, 5.6 mm over the electrons'.
+  - **The u–w windows:** the hadrons' run from w = −40 mm (the proton pair's from −100 mm) to 1,340 mm, past the
+    back face at about 1,307 mm. Across, the mean views span ±420 to ±580 mm, the one-event views ±340 to ±460 mm.
+    The electrons' end at w = 460 mm and span ±120 mm (mean), ±140 mm (one event) and −120 to 180 mm (the pair).
+  - **Beyond the window:** 0.08–2.0% of the energy per figure, the most on the pion's mean u–v view. No drawn bin
+    beyond it reaches 4% of its row's peak; the largest, 3.95%, is the pion angle network's mean u–w Grad-CAM × E
+    at 60 layers.
+  - **The comb:** +0.07 to +1.00 wherever it is measured.
+  - **P₀ in the drawn pairs:** a pair is moved to its frame shower's P₀, and the partner's own P₀ plays no part.
+    The proton pair's P₀ sits 190 mm from the frame shower's true entry point, so that shower's true axis runs at
+    u = −167 mm rather than through the origin; in the pion and electron pairs it runs at u = +28 and −24 mm.

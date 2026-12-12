@@ -935,3 +935,47 @@ def cross_fit(deposit, p, fold) -> CrossFit:
     p = np.asarray(p, dtype=np.float64)
     fold = np.asarray(fold)
     return CrossFit((fit_calibration(d[fold == 0], p[fold == 0]), fit_calibration(d[fold == 1], p[fold == 1])))
+
+
+@dataclass(frozen=True)
+class SamplingFraction:
+    """The energy sum's physics calibration: p̂ = deposit / f, one sampling fraction f per fold.
+
+    f[k] = median(E_vis / p) over fold k's showers that qualify (the contained ones); a shower of fold k is calibrated
+    by f[1 − k], as :class:`CrossFit` is. The median, not Σp/ΣE_vis: the ratio of sums is pulled by the low-response
+    tail and leaves the median response off 1 (+12.8% for contained pions, 2026-12-12), which σ68 then scales.
+    """
+
+    f: tuple[float, float]
+    n: tuple[int, int]
+
+    def of(self, fold) -> np.ndarray:
+        fold = np.asarray(fold)
+        return np.where(fold == 0, self.f[1], self.f[0])
+
+    def p_hat(self, deposit, fold) -> np.ndarray:
+        return np.asarray(deposit, dtype=np.float64) / self.of(fold)
+
+    def as_dict(self) -> dict:
+        return {"f": [float(v) for v in self.f], "n": [int(v) for v in self.n],
+                "rule": "f[k] = median(E_vis/p) over fold k's contained de-duplicated single showers; p̂ = deposit/f, "
+                        "each shower calibrated by the fold it is not in"}
+
+
+def sampling_fraction(deposit, p, fold, use=None) -> SamplingFraction:
+    """Fit f[0] and f[1] on the folds' showers where ``use`` (all by default) and the ratio is finite and positive."""
+    d = np.asarray(deposit, dtype=np.float64)
+    p = np.asarray(p, dtype=np.float64)
+    fold = np.asarray(fold)
+    use = np.ones(d.shape, bool) if use is None else np.asarray(use, bool)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        r = d / p
+    ok = use & np.isfinite(r) & (r > 0)
+    f, n = [], []
+    for k in (0, 1):
+        m = ok & (fold == k)
+        if not m.any():
+            raise ValueError(f"no shower of fold {k} to fit the sampling fraction on")
+        f.append(float(np.median(r[m])))
+        n.append(int(m.sum()))
+    return SamplingFraction((f[0], f[1]), (n[0], n[1]))

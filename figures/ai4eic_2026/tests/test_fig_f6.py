@@ -80,19 +80,31 @@ def test_fits_and_excess_use_no_training_edge(pion_ctx):
                 assert cr.ratio[r][b].n_gate >= 20
 
 
-def test_isolated_equals_f1_sum(synth_aggregates):
+def test_isolated_equals_f1_sampling_fraction_sum(synth_aggregates):
+    """F6's isolated single pion is F1's sampling-fraction sum on the same showers (the same out-of-fold f)."""
     sp = aggregates.load(synth_aggregates, "pion")
     ctx = fig_f6.prepare(sp)
-    f1 = singles.energy_residuals(ctx.ss, ctx.cf)["sum"]
+    f1 = singles.energy_residuals(ctx.ss, singles.calibration(ctx.ss), ctx.sf)["sf"]
     kept = np.flatnonzero(ctx.keep)
     pos = np.searchsorted(kept, ctx.ss.slot)
-    assert np.array_equal(kept[pos], ctx.ss.slot)
-    assert np.allclose(ctx.res[fig_f6.ISO][pos], f1, rtol=0, atol=1e-12)
+    inside = (pos < kept.size) & (kept[np.minimum(pos, kept.size - 1)] == ctx.ss.slot)
+    assert inside.any()
+    assert np.allclose(ctx.res[fig_f6.ISO][pos[inside]], f1[inside], rtol=0, atol=1e-12)
     # the same key gives the same value wherever it sits
     keys = sp.key[kept]
-    for j in range(0, pos.size, max(1, pos.size // 20)):
+    for j in np.flatnonzero(inside)[::max(1, int(inside.sum()) // 20)]:
         same = np.flatnonzero((keys == keys[pos[j]]).all(axis=1))
         assert np.allclose(ctx.res[fig_f6.ISO][same], f1[j])
+
+
+def test_only_pairs_with_both_showers_contained_enter(synth_aggregates):
+    sp = aggregates.load(synth_aggregates, "pion")
+    ctx = fig_f6.prepare(sp)
+    from ai4eic import containment
+    c = containment.of_species(sp).contained
+    kept = np.flatnonzero(ctx.keep)
+    assert np.all(c[kept] & c[kept ^ 1])
+    assert ctx.n_not_contained > 0
 
 
 def test_lost_splits_stay(synth_aggregates):

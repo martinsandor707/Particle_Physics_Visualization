@@ -1,19 +1,20 @@
-"""F8: files and text sizes, 1:1 maps that show their window, the bands, the windows, the colours and the enrichment."""
-import dataclasses
-import json
+"""F8: the Local-frame geometry, the splat, the windows, the encodings, the files and the numbers."""
 import math
 import shutil
-import subprocess
-from pathlib import Path
 
 import numpy as np
 import pytest
 
-from ai4eic import aggregates, fig_f8, numbers, style
+pq = pytest.importorskip("pyarrow.parquet")
+pa = pytest.importorskip("pyarrow")
+
+from matplotlib.figure import Figure  # noqa: E402
+
+from ai4eic import aggregates, f8_local, f8_select, fig_f8, numbers, schema, style  # noqa: E402
 
 SPECIES = ("proton", "pion", "electron")
-MAP_STEMS = ("f8_truth_xz_{}", "f8_truth_yz_{}", "f8_attention_xz_{}", "f8_attention_yz_{}")
-REPO = Path(__file__).resolve().parents[3]
+SINGLE_STEMS = tuple(f"f8_{{}}_single_{net}{ev}_{view}" for net in ("energy", "angle") for ev in ("", "_event")
+                     for view in ("xz", "xy"))
 
 
 def _snapshot(fig) -> dict:
@@ -22,8 +23,11 @@ def _snapshot(fig) -> dict:
     W, H = fig.get_size_inches()
     axes = []
     for ax in fig.axes:
+        if not ax.images:
+            continue
         pos = ax.get_position()
-        axes.append({"xlim": ax.get_xlim(), "ylim": ax.get_ylim(), "w_in": pos.width * W, "h_in": pos.height * H})
+        axes.append({"xlim": ax.get_xlim(), "ylim": ax.get_ylim(), "w_in": pos.width * W, "h_in": pos.height * H,
+                     "lines": [(tuple(l.get_xdata()), tuple(l.get_ydata()), l.get_color()) for l in ax.lines]})
     return {"small": style.check_min_text(fig), "axes": axes, "size_in": (W, H)}
 
 
@@ -33,7 +37,7 @@ def drawn(synth_aggregates, tmp_path_factory):
     out = tmp_path_factory.mktemp("f8")
     nb = numbers.Numbers()
     seen: dict[str, dict] = {}
-    files: list[Path] = []
+    files = []
     original = style.save
 
     def save(fig, out_dir, stem):
@@ -48,328 +52,315 @@ def drawn(synth_aggregates, tmp_path_factory):
     return {"seen": seen, "files": {p.name for p in files}, "nb": nb, "sps": sps}
 
 
+@pytest.fixture(scope="module")
+def pion_single(synth_aggregates):
+    sp = aggregates.load(synth_aggregates, "pion")
+    sel = fig_f8.selection(sp)
+    return fig_f8.single_context(sp, sel)
+
+
+# ------------------------------------------------------------------------------------------- geometry --
+
+@pytest.mark.parametrize("theta,phi", [(0.2, 0.0), (0.37, 2.5), (0.05, -1.9), (0.5, math.pi)])
+def test_layer_planes_are_the_seam_lines_in_the_local_frame(theta, phi, rng=np.random.default_rng(3)):
+    """A point of the plane z = z_P₀ + s lies on w = s/cos θ + u tan θ in the frame, whatever its x, y and φ."""
+    p0 = np.array([-812.0, 433.0, 3662.4])
+    m = f8_local.Motion(f8_local.rotation(theta, phi), p0)
+    for s in (-10.25, 0.0, 92.25, 1219.75):
+        pts = np.column_stack([rng.uniform(-3000, 3000, 50), rng.uniform(-3000, 3000, 50), np.full(50, p0[2] + s)])
+        loc = m.apply(pts)
+        assert loc[:, 2] == pytest.approx(f8_local.seam_w(s, theta, loc[:, 0]), abs=1e-7)
+
+
+def test_the_frame_puts_the_direction_along_w():
+    from calosrv.grid import frame as fr
+
+    for theta, phi in ((0.3, 1.0), (0.1, -2.0)):
+        d = f8_local.rotation(theta, phi) @ fr.unit_direction(theta, phi)
+        assert d == pytest.approx([0.0, 0.0, 1.0], abs=1e-12)
+
+
+def test_seams_sit_between_the_stored_layers_and_the_faces_half_a_pitch_out():
+    lz = 3662.4 + 20.5 * np.arange(60)
+    s = f8_local.seam_depths(lz, fig_f8.readout_edges("hw1"), lz[0])
+    assert s.size == 12
+    assert s[0] == pytest.approx(2.5 * 20.5) and s[-1] == pytest.approx(51.5 * 20.5)
+    assert f8_local.seam_depths(lz, fig_f8.readout_edges("epic7"), lz[0]).size == 6
+    assert f8_local.faces(lz, lz[0]) == pytest.approx((-10.25, 59 * 20.5 + 10.25))
+
+
+def test_seam_spread_is_the_largest_offset_over_the_window():
+    s = np.array([100.0, 1000.0])
+    lo, hi, c = math.radians(20.5), math.radians(21.5), math.radians(21.0)
+    got = f8_local.seam_spread(s, lo, hi, c, 400.0)
+    u = np.linspace(-400, 400, 801)
+    want = max(np.abs(f8_local.seam_w(x, t, u) - f8_local.seam_w(x, c, u)).max() for x in s for t in (lo, hi))
+    assert got == pytest.approx(want)
+
+
+# ---------------------------------------------------------------------------------------------- splat --
+
+def _grid(lo, hi, axes=(0, 2)):
+    e = np.arange(lo, hi + 10.0, 20.0)
+    return f8_local.Grid(axes, (e, e.copy()))
+
+
+def test_splat_conserves_every_weight_and_counts_what_falls_outside(rng=np.random.default_rng(5)):
+    n = 400
+    xyz = np.column_stack([rng.normal(0, 60, n), rng.normal(0, 60, n), 3662.4 + 20.5 * rng.integers(0, 60, n)])
+    m = f8_local.Motion(f8_local.rotation(0.35, 0.7), np.array([0.0, 0.0, 3662.4]))
+    w = {"e": rng.uniform(0.0, 1.0, n), "signed": rng.normal(0.0, 1.0, n)}
+    big = f8_local.splat(xyz, m, w, _grid(-2000, 2000), chunk=97)
+    for k in w:
+        assert big.maps[k].sum() == pytest.approx(w[k].sum())
+        assert big.outside[k] == pytest.approx(0.0, abs=1e-9)
+    small = f8_local.splat(xyz, m, w, _grid(-100, 100))
+    for k in w:
+        assert small.maps[k].sum() + small.outside[k] == pytest.approx(w[k].sum())
+    assert small.outside["e"] > 0
+
+
+def test_splat_with_a_motion_per_hit_equals_one_motion_per_shower(rng=np.random.default_rng(9)):
+    """Chunks of a per-hit motion take their own hits' rotations (a chunk smaller than a shower)."""
+    xyz = np.column_stack([rng.normal(0, 40, 300), rng.normal(0, 40, 300), 3662.4 + 20.5 * rng.integers(0, 60, 300)])
+    shower = np.repeat([0, 1, 2], 100)
+    th, ph = np.array([0.2, 0.4, 0.3]), np.array([0.5, -1.0, 2.0])
+    p0 = np.array([[10.0, -5.0, 3662.4], [-30.0, 20.0, 3662.4], [0.0, 0.0, 3662.4]])
+    w = {"e": rng.uniform(0.1, 1.0, 300)}
+    per_hit = f8_local.Motion(f8_local.rotation(th, ph)[shower], p0[shower])
+    a = f8_local.splat(xyz, per_hit, w, _grid(-1500, 1500), chunk=37).maps["e"]
+    b = sum(f8_local.splat(xyz[shower == s], f8_local.Motion(f8_local.rotation(th[s], ph[s]), p0[s]),
+                           {"e": w["e"][shower == s]}, _grid(-1500, 1500)).maps["e"] for s in range(3))
+    assert a == pytest.approx(b)
+
+
+def test_crop_and_hold():
+    acc = _grid(-200, 200)
+    win = f8_local.Grid((0, 2), (np.arange(-60.0, 61.0, 20.0), np.arange(-60.0, 61.0, 20.0)))
+    r0, r1 = acc.crop(win)
+    assert (r0.start, r0.stop, r1.start, r1.stop) == (7, 13, 7, 13)
+    strong = np.zeros(acc.shape, dtype=bool)
+    strong[2, 15] = True                         # u in [-160, -140), w in [100, 120)
+    held = fig_f8.hold(win, acc, strong, (True, False))
+    assert (held.edges[0][0], held.edges[0][-1]) == (-160.0, 160.0)      # u kept symmetric
+    assert (held.edges[1][0], held.edges[1][-1]) == (-60.0, 120.0)
+    acc.crop(held)
+    with pytest.raises(ValueError):
+        acc.crop(f8_local.Grid((0, 2), (np.arange(-55.0, 6.0, 20.0), win.edges[1])))
+
+
+def test_a_short_narrow_shower_ends_its_depth_window_where_both_readouts_channels_close(rng=np.random.default_rng(11)):
+    """The electrons' case (README, Deviations): a full-depth u–w window would draw panels shorter than MIN_PANEL_H,
+    so w ends one layer past where the channel holding the upper quantile has closed in both summed readouts."""
+    lz = schema.Z_FIRST_MM + schema.LAYER_PITCH_MM * np.arange(schema.N_LAYERS)
+    theta, n = math.radians(21.0), 4000
+    local = np.column_stack([rng.normal(0.0, 15.0, n), rng.normal(0.0, 15.0, n), rng.uniform(0.0, 300.0, n)])
+    weights = [np.ones(n)]
+    full = fig_f8.window_grid(local, weights, "xz", theta, lz, lz[0], crop_depth=False)
+    cut = fig_f8.window_grid(local, weights, "xz", theta, lz, lz[0])
+
+    def span(g, a):
+        return float(g.edges[a][-1] - g.edges[a][0])
+
+    assert span(full, 0) / span(full, 1) < fig_f8.MIN_ASPECT          # the full depth is too long for the width
+    c, pitch = math.cos(theta), float(lz[1] - lz[0])
+    q_hi = fig_f8.union_quantiles(local[:, 2], weights, fig_f8.WINDOW_PROBS)[1]
+    s_end = fig_f8.depth_end(q_hi * c, lz, lz[0])
+    assert s_end < f8_local.faces(lz, lz[0])[1]
+    seams = {r: f8_local.seam_depths(lz, fig_f8.readout_edges(r), lz[0]) for r in ("hw1", "epic7")}
+    for r, s in seams.items():                                         # both channels holding q_hi have closed
+        assert s[s >= q_hi * c][0] <= s_end + 1e-9, r
+    assert any(np.isclose(s, s_end).any() for s in seams.values())     # and one of them closes exactly there
+    assert cut.edges[1][-1] == f8_local.snap_out(0.0, max(q_hi, s_end / c) + pitch)[1]
+    assert cut.edges[1][0] == full.edges[1][0] and cut.edges[1][-1] < full.edges[1][-1]
+
+
+def test_a_cropped_depth_names_the_front_face_alone_and_says_where_the_back_face_is(pion_single, monkeypatch):
+    def legend_labels(scene):
+        fig = Figure()
+        fig_f8._legend(fig, scene)
+        return [t.get_text() for leg in fig.legends for t in leg.get_texts()]
+
+    monkeypatch.setattr(fig_f8, "MIN_ASPECT", 10.0)                    # any window is then too long for its width
+    sc = fig_f8.single_scene(pion_single, "energy", "xz")
+    d = sc.info["depth"]
+    assert d["cropped"] and d["window_end_w_mm"] < d["back_face_w_mm"] and not d["back_face_drawn"]
+    note = fig_f8.colour_note(sc)
+    assert note.startswith("Drawn until both readouts' channels close past 99%")
+    assert f"the back face is at w = {d['back_face_w_mm']:.0f} mm" in note
+    labels = legend_labels(sc)
+    assert fig_f8.FACE_LABEL_FRONT in labels and fig_f8.FACE_LABEL not in labels
+    d["back_face_drawn"] = True                  # a cut window the slanted back face still enters names both faces
+    labels = legend_labels(sc)
+    assert fig_f8.FACE_LABEL in labels and fig_f8.FACE_LABEL_FRONT not in labels
+    monkeypatch.setattr(fig_f8, "MIN_ASPECT", 0.0)                     # never too long: the full depth
+    sc = fig_f8.single_scene(pion_single, "energy", "xz")
+    assert not sc.info["depth"]["cropped"] and sc.info["depth"]["window_end_w_mm"] >= sc.info["depth"]["back_face_w_mm"]
+    assert sc.info["depth"]["back_face_drawn"]
+    assert not fig_f8.colour_note(sc).startswith("Drawn until")
+    labels = legend_labels(sc)
+    assert fig_f8.FACE_LABEL in labels and fig_f8.FACE_LABEL_FRONT not in labels
+
+
+def test_union_quantiles_take_the_widest_of_the_weights():
+    v = np.arange(101, dtype=float)
+    narrow = np.where(np.abs(v - 50) <= 5, 1.0, 0.0)
+    wide = np.ones_like(v)
+    assert fig_f8.union_quantiles(v, [narrow], (0.01, 0.99))[1] < 56
+    lo, hi = fig_f8.union_quantiles(v, [narrow, wide, np.zeros_like(v)], (0.01, 0.99))
+    assert lo < 2 and hi > 98
+    with pytest.raises(ValueError):
+        fig_f8.union_quantiles(v, [np.zeros_like(v)], (0.01, 0.99))
+
+
+# ------------------------------------------------------------------------------------------ encodings --
+
+def test_grad_cam_is_relative_to_the_peak_and_blank_below_the_floor():
+    v = np.array([[1.0, 0.5, 0.0009, 0.0, -0.2]])
+    data, left = fig_f8.relative(v, 1.0, "gradcam")
+    assert data[0, :2].tolist() == [1.0, 0.5]
+    assert data.mask[0, 2:].all()
+    assert left == 2                                     # the bin below the floor and the negative one, not the zero
+
+
+def test_shap_cam_takes_a_signed_log_of_its_peak():
+    v = np.array([[2.0, -2.0, 0.02, -0.002, 0.0019, 0.0]])
+    data, left = fig_f8.relative(v, 2.0, "shapcam")
+    assert data[0, :4].tolist() == pytest.approx([1.0, -1.0, 1.0 / 3.0, 0.0], abs=1e-12)
+    assert data.mask[0, 4:].all()
+    assert left == 1
+
+
+# ------------------------------------------------------------------------------------------ selection --
+
+def test_selection_is_checked_against_the_extracted_events(synth_aggregates, tmp_path):
+    root = tmp_path / "agg"
+    shutil.copytree(synth_aggregates, root)
+    sp = aggregates.load(root, "pion")
+    fig_f8.selection(sp)
+    t = pq.read_table(root / "pion" / "f8_events.parquet").to_pydict()
+    pq.write_table(pa.table({"event_number": pa.array(t["event_number"][1:], pa.int32()),
+                             "origin": pa.array(t["origin"][1:], pa.int8()),
+                             "kind": pa.array(t["kind"][1:], pa.string())}), root / "pion" / "f8_events.parquet")
+    with pytest.raises(ValueError, match="differs from the extracted events"):
+        fig_f8.selection(sp)
+
+
+def test_members_start_in_the_first_layer_and_share_its_z(pion_single):
+    c = pion_single
+    assert c.members.size >= 1
+    assert (c.first[c.members] == 0).all()
+    assert c.p0[c.members, 2] == pytest.approx(c.layer_z[0], abs=1e-3)
+    assert c.info["n_members"] + c.info["dropped_first_layer_not_0"] == c.info["n_selected"]
+    assert c.hits.key[c.pick] // 2 == c.info["pick"]["event"]
+
+
+def test_p0_offsets_are_measured_from_the_true_entry_point(pion_single):
+    c = pion_single
+    sp = c.sp
+    ex, ey = f8_select.entry_points(sp)
+    k = int(c.hits.key[c.pick])
+    slot = int(np.flatnonzero((np.asarray(sp.slots["event"]) == k // 2) & (np.arange(sp.n_slots) % 2 == k % 2))[0])
+    want = math.hypot(c.p0[c.pick, 0] - ex[slot], c.p0[c.pick, 1] - ey[slot])
+    assert c.p0_offset[c.pick] == pytest.approx(want)
+    assert c.info["p0_offset_members"]["n"] == c.members.size
+
+
+# ------------------------------------------------------------------------------------------- figures --
+
 def test_files_text_and_layout(drawn):
+    unavailable = {i.key for i in drawn["nb"].items if not i.available}
     for sp in SPECIES:
-        for stem in (f"f8_bands_{sp}",) + tuple(s.format(sp) for s in MAP_STEMS):
+        for stem in (s.format(sp) for s in SINGLE_STEMS):
             for ext in ("pdf", "svg", "png"):
                 assert f"{stem}.{ext}" in drawn["files"], stem
             assert style.LAYOUT_REPORT[stem] == [], (stem, style.LAYOUT_REPORT[stem])
             assert drawn["seen"][stem]["small"] == [], stem
+            assert drawn["seen"][stem]["size_in"][1] <= fig_f8.FIG_H_MAX + 0.01
+        pair = f"f8_{sp}_pair_xz"
+        if f"{pair}.png" in drawn["files"]:
+            assert style.LAYOUT_REPORT[pair] == []
+        else:
+            assert f"f8.{pair}.n" in unavailable, sp
+    assert "f8_pion_pair_xz.png" in drawn["files"], "the synthetic pion pair no longer meets the pick rule"
 
 
-def test_maps_are_isometric_and_show_their_whole_window(drawn):
-    for name, sp in drawn["sps"].items():
-        sh = fig_f8.choose_shower(sp.attention)
-        assert sh is not None
-        for version in ("truth", "attention"):
-            for axis in ("x", "y"):
-                snap = drawn["seen"][f"f8_{version}_{axis}z_{name}"]
-                lay = fig_f8.layout(sp, sh, axis)
-                assert snap["size_in"][1] < 7.5, "the figure no longer fits a 16:9 slide"
-                for m in snap["axes"][:2]:
-                    assert m["xlim"] == pytest.approx((0.0, lay.z_end))
-                    per_in_z = (m["xlim"][1] - m["xlim"][0]) / m["w_in"]
-                    per_in_t = (m["ylim"][1] - m["ylim"][0]) / m["h_in"]
-                    assert per_in_t == pytest.approx(per_in_z, rel=5e-3), "the map is not 1:1"
-                    assert m["ylim"][0] <= lay.win.centre - lay.win.half + 1e-6
-                    assert m["ylim"][1] >= lay.win.centre + lay.win.half - 1e-6
-                share = 100.0 * sh.e_layer / sh.e_layer.sum()
-                tops = [share.max()]
-                if version == "attention":
-                    tops += [float(np.max(c)) for net, _ in fig_f8.COLUMNS for c in fig_f8.attention_shares(sh, net)
-                             if c is not None]
-                for p in snap["axes"][2:4]:
-                    assert p["ylim"][0] == 0.0
-                    assert p["ylim"][1] >= max(tops) - 1e-9, "a profile leaves the top"
-                    assert p["xlim"] == pytest.approx((0.0, lay.z_end))
+def test_panels_are_isometric(drawn):
+    for stem, snap in drawn["seen"].items():
+        assert len(snap["axes"]) == 6, stem
+        for m in snap["axes"]:
+            per_in_x = (m["xlim"][1] - m["xlim"][0]) / m["w_in"]
+            per_in_y = (m["ylim"][1] - m["ylim"][0]) / m["h_in"]
+            assert per_in_y == pytest.approx(per_in_x, rel=5e-3), stem
 
 
-def test_the_band_figure_holds_every_drawn_interval(drawn):
-    for name, sp in drawn["sps"].items():
-        A = sp.attention
-        ax = drawn["seen"][f"f8_bands_{name}"]["axes"]
-        his = [e.hi for band in ("middle", "end") for net in ("energy", "angle") for meas in fig_f8.MEASURE_STYLE
-               for b in range(A["g_n"].shape[0])
-               for e in [fig_f8.enrichment(A, net, meas, band, b)] if e.drawable and e.hi is not None]
-        assert his
-        for a in ax[:2]:
-            assert a["ylim"][0] == 0.0 and a["ylim"][1] >= max(his + [1.0])
+def test_each_column_draws_its_readouts_boundaries(drawn):
+    hw1, epic7 = (style.READOUT_STYLE[r].colour for r in ("hw1", "epic7"))
+    for stem, snap in drawn["seen"].items():
+        for i, m in enumerate(snap["axes"]):
+            colours = [c for _, _, c in m["lines"]]
+            col = i % 3
+            if stem.endswith("_xy"):
+                assert hw1 not in colours and epic7 not in colours, stem
+                continue
+            assert colours.count(hw1) == (12 if col in (0, 1) else 0), (stem, i)
+            assert colours.count(epic7) == (6 if col in (0, 2) else 0), (stem, i)
+            assert colours.count(style.INK) >= 2, (stem, i)   # the faces (and a pair's axes)
+
+
+def test_the_window_holds_every_strong_bin(pion_single):
+    for net in fig_f8.SINGLE_NETWORKS:
+        for view in ("xz", "xy"):
+            for event in (False, True):
+                sc = fig_f8.single_scene(pion_single, net, view, event=event)
+                for b in sc.beyond.values():
+                    assert b["max_rel"] < fig_f8.HOLD_REL
+                assert 0.0 <= sc.energy_outside < 0.2
+                if view == "xz":
+                    assert sc.grid.edges[1][0] <= f8_local.faces(sc.layer_z, sc.z_ref)[0] / math.cos(sc.theta)
+                    u = sc.grid.edges[0]
+                    assert u[0] == -u[-1]
+
+
+def test_the_pair_axes_pass_through_the_true_centroids_from_the_front_face(synth_aggregates):
+    sp = aggregates.load(synth_aggregates, "pion")
+    ctx = fig_f8.pair_context(sp, fig_f8.selection(sp))
+    sc = fig_f8.pair_scene(ctx)
+    m = f8_local.frame_of_shower(ctx.hits, ctx.p0, ctx.frame)
+    assert [name for name, _, _ in sc.axes_lines] == [ctx.info["frame_shower"], ctx.info["partner_shower"]]
+    s_front = f8_local.faces(ctx.layer_z, sc.z_ref)[0]
+    for (name, (u, w), (du, dw)), s in zip(sc.axes_lines, (ctx.frame, ctx.partner)):
+        c = m.apply(ctx.centroid[s][None, :])[0]
+        t = (c[2] - w) / dw
+        assert u + t * du == pytest.approx(c[0], abs=1e-6), name           # through the true centroid
+        assert w == pytest.approx(f8_local.seam_w(s_front, sc.theta, u), abs=1e-6), name   # on the front face
+
+
+def test_without_a_pair_the_single_figures_are_drawn_and_the_pair_is_said_unavailable(synth_aggregates, tmp_path,
+                                                                                         monkeypatch):
+    def no_pair(*_a, **_k):
+        raise fig_f8.NoPair("pion: no pair here")
+
+    monkeypatch.setattr(fig_f8, "pair_context", no_pair)
+    monkeypatch.setattr(fig_f8, "SINGLE_NETWORKS", ("energy",))
+    nb = numbers.Numbers()
+    files = {p.name for p in fig_f8.make(aggregates.load(synth_aggregates, "pion"), tmp_path, nb)}
+    assert {f"f8_pion_single_energy{ev}_{view}.pdf" for ev in ("", "_event") for view in ("xz", "xy")} <= files
+    assert not any("pair" in f for f in files)
+    item = next(i for i in nb.items if i.key == "f8.f8_pion_pair_xz.n")
+    assert not item.available and item.note == "pion: no pair here"
+    assert next(i for i in nb.items if i.key == "f8.pion.selection").extra["pair"] is None
 
 
 def test_numbers_are_recorded(drawn):
     keys = {i.key for i in drawn["nb"].items}
     for sp in SPECIES:
-        for k in (f"f8.enrichment.{sp}.energy.abs_shap.middle.40", f"f8.enrichment.{sp}.angle.grad.end.40",
-                  f"f8.depth.{sp}.40", f"f8.example.{sp}.energy.middle", f"f8.example.{sp}.angle.end",
-                  f"f8_truth_xz_{sp}.outside", f"f8_attention_yz_{sp}.angle.outside",
-                  f"f8.enrichment.{sp}.hw1.energy.abs_shap.end.pooled",
-                  f"f8.enrichment.{sp}.epic7.segmentation.grad.middle.pooled"):
+        stem = f"f8_{sp}_single_energy_xz"
+        for k in (f"f8.{stem}.n", f"f8.{stem}.peak.gradcam", f"f8.{stem}.beyond.shapcam.hw1",
+                  f"f8.{stem}.not_drawn.gradcam.epic7", f"f8.{stem}.energy_outside", f"f8.{stem}.comb",
+                  f"f8.{sp}.selection"):
             assert k in keys, k
-    item = next(i for i in drawn["nb"].items if i.key == "f8.enrichment.proton.energy.abs_shap.middle.40")
-    assert item.value is not None and item.lo <= item.value <= item.hi and item.n >= 20
-
-
-def test_the_example_is_the_one_closest_to_the_mean_profile(drawn):
-    A = drawn["sps"]["pion"].attention
-    sh = fig_f8.choose_shower(A)
-    prof = fig_f8.mean_profile(A, sh.bin)
-    idx, layer, energy = A["ex_index"], A["ex_row_layer"].astype(int), A["ex_row_energy"].astype(float)
-    dist = {}
-    for i in np.flatnonzero(A["ex_bin"] == sh.bin):
-        m = idx == i
-        e = np.bincount(layer[m], weights=energy[m], minlength=prof.size)
-        dist[int(i)] = np.abs(e / e.sum() - prof).sum()
-    assert len(dist) >= 2
-    assert sh.index == min(dist, key=dist.get)
-    assert sh.distance == pytest.approx(min(dist.values()))
-    assert sh.bin == fig_f8.bin_of(A, fig_f8.DEFAULT_BIN_GEV)
-
-
-def test_bands_follow_the_energy_midpoints():
-    e = np.array([0, 0, 1, 2, 4, 2, 1, 0, 0], dtype=float)
-    front = np.arange(9) * 20.5
-    bands = fig_f8.bands_of(e, front, 20.5)
-    assert bands["front"].layers.tolist() == [2, 3]        # the empty layers before the shower are left out
-    assert bands["middle"].layers.tolist() == [4]
-    assert bands["end"].layers.tolist() == [5, 6]          # and those after it
-    assert [bands[b].energy_share for b in ("front", "middle", "end")] == pytest.approx([0.3, 0.4, 0.3])
-    assert (bands["middle"].z_lo, bands["middle"].z_hi) == pytest.approx((82.0, 102.5))
-    assert (bands["end"].z_lo, bands["end"].z_hi) == pytest.approx((102.5, 143.5))
-
-
-def test_the_window_is_calosrvs(rng=np.random.default_rng(7)):
-    from calosrv.query import event_inspector as ei
-    for _ in range(50):
-        v = rng.normal(rng.uniform(-1500, 1500), rng.uniform(5, 400), size=int(rng.integers(2, 400)))
-        w = rng.exponential(1.0, size=v.size)
-        halves, centres = ei._window_per_axis({"x": v}, w, (), {"x": 48.6})
-        assert fig_f8.window(v, w, 48.6) == pytest.approx((centres["x"], halves["x"]))
-
-
-def _shower(x, y, layer, energy) -> fig_f8.Shower:
-    return fig_f8.Shower(index=0, bin=0, p=10.0, theta=0.1, event=1, origin=0, x=np.asarray(x, float),
-                         y=np.asarray(y, float), energy=np.asarray(energy, float), layer=np.asarray(layer, int),
-                         maps={}, n_layers=60, distance=0.0, n_candidates=1)
-
-
-FRONT = np.arange(60) * 20.5 + 3.15
-
-
-def test_a_short_narrow_shower_gets_a_short_z_axis_and_its_whole_window():
-    rng = np.random.default_rng(3)
-    n = 400
-    sh = _shower(rng.normal(250, 30, n), rng.normal(-600, 30, n), rng.integers(0, 15, n), rng.exponential(1, n))
-    z_end = fig_f8.z_extent(sh, FRONT, 20.5)
-    last_back = FRONT[sh.layer.max()] + 20.5
-    widest = max(fig_f8.rule_window(sh, a)[1] for a in "xy")
-    assert z_end == math.ceil(max(last_back + 20.5, 2 * widest / fig_f8.MAX_MAP_RATIO) / 20 - 1e-9) * 20
-    assert z_end < 1240
-    for a in "xy":
-        win = fig_f8.map_window(sh, a, z_end)
-        assert not win.cut and (win.centre, win.half) == fig_f8.rule_window(sh, a)
-        assert 2 * win.half <= fig_f8.MAX_MAP_RATIO * z_end + 1e-9
-
-
-def test_a_wide_window_is_cut_about_the_median_and_said_so():
-    rng = np.random.default_rng(5)
-    n = 3000
-    x = np.r_[rng.normal(900, 60, n), rng.uniform(200, 1700, 200)]
-    sh = _shower(x, rng.normal(0, 60, x.size), rng.integers(0, 60, x.size), rng.exponential(1, x.size))
-    z_end = fig_f8.z_extent(sh, FRONT, 20.5)
-    assert z_end == 1240                       # the detector's depth: the Z axis cannot grow further
-    win = fig_f8.map_window(sh, "x", z_end)
-    assert win.cut and win.rule_half > win.half == 340.0
-    assert win.centre == round(fig_f8.weighted_median(sh.x, sh.energy) / 20) * 20
-    proj = fig_f8.project(sh, win, sh.energy)
-    inside = np.abs(sh.x - win.centre) < win.half - 48.27 / 2
-    assert proj.outside > 0 and proj.outside < 1 - sh.energy[inside].sum() / sh.energy.sum() + 1e-12
-
-
-def test_the_splat_conserves_what_it_keeps():
-    layer = np.array([0, 0, 3])
-    t = np.array([0.0, 37.0, -12.5])
-    v = np.array([1.0, 2.0, -3.0])
-    img = fig_f8.splat(t, 48.27, layer, v, -200.0, 10.0, 40, 5)
-    assert img.sum() == pytest.approx(v.sum()) and img[3].sum() == pytest.approx(-3.0)
-    part = fig_f8.splat(np.array([0.0]), 48.0, np.array([0]), np.array([1.0]), -10.0, 10.0, 2, 1)
-    assert part.sum() == pytest.approx(20.0 / 48.0)        # [−10, 10) of [−24, 24)
-    assert part[0] == pytest.approx([0.5 * 20 / 48, 0.5 * 20 / 48])
-
-
-def test_colours_floor_and_ends():
-    peak = 2.0
-    rgba = fig_f8.energy_rgba(np.array([peak, peak * 10 ** -2.2, peak * 1.0001e-3, peak * 0.9e-3, 0.0]), peak)
-    assert rgba[0, :3] == pytest.approx(np.array(fig_f8.VIRIDIS_LIGHT_ANCHORS[-1]) / 255, abs=0.6 / 255)
-    assert rgba[0, 3] == 1.0 and rgba[1, 3] == pytest.approx(1.0)
-    assert 0 < rgba[2, 3] < 0.01 and rgba[3, 3] == 0 and rgba[4, 3] == 0
-    s = fig_f8.signed_rgba(np.array([peak, -peak, 0.5e-3 * peak, -0.5e-3 * peak, 0.0]), peak)
-    assert s[0, :3] == pytest.approx(np.array([96, 59, 145]) / 255)
-    assert s[1, :3] == pytest.approx(np.array([127, 59, 8]) / 255)
-    assert s[:2, 3].tolist() == [1.0, 1.0] and s[2:, 3].tolist() == [0.0, 0.0, 0.0]
-
-
-@pytest.mark.skipif(shutil.which("node") is None, reason="node missing")
-def test_the_ramps_are_the_dashboards():
-    """The light viridis table and the light PuOr arms equal calosrv's palette.js entry by entry."""
-    palette = REPO / "calosrv" / "static" / "js" / "palette.js"
-    js = (f"import {{ lookupTable }} from '{palette.as_posix()}';"
-          "console.log(JSON.stringify([Array.from(lookupTable('viridis_light')), "
-          "Array.from(lookupTable('puor_light'))]));")
-    out = subprocess.run(["node", "--input-type=module", "-e", js], capture_output=True, text=True, check=True)
-    viridis, puor = (np.asarray(t, dtype=float).reshape(256, 3) for t in json.loads(out.stdout))
-    assert np.abs(fig_f8.VIRIDIS_LIGHT * 255 - viridis).max() <= 0.51
-    i = np.arange(256)
-    neg = fig_f8.arm_colour(fig_f8.ARM_NEG_LIGHT, (127 - i[:128]) / 127)
-    pos = fig_f8.arm_colour(fig_f8.ARM_POS_LIGHT, (i[128:] - 128) / 127)
-    assert np.abs(np.vstack([neg, pos]) * 255 - puor).max() <= 0.51
-
-
-def _fake(a, e, n):
-    """An attention dict of one bin, one band slot filled (middle), for the enrichment's arithmetic."""
-    G = len(a)
-    arr = lambda v: np.stack([np.zeros(G), np.asarray(v, float), np.zeros(G)], axis=1)[None]  # (1, G, 3)
-    return {"g_a_band__energy__abs_shap__60": arr(a), "g_e_band_def__energy__abs_shap__60": arr(e),
-            "g_a_n__energy__abs_shap__60": np.asarray(n, int)[None]}
-
-
-def test_enrichment_is_the_ratio_of_the_means_with_its_jackknife():
-    rng = np.random.default_rng(11)
-    n = rng.integers(1, 5, 32)
-    e = n * 0.5 + rng.normal(0, 0.05, 32)
-    a = n * 0.3 + rng.normal(0, 0.05, 32)
-    est = fig_f8.enrichment(_fake(a, e, n), "energy", "abs_shap", "middle", 0)
-    assert est.value == pytest.approx(a.sum() / e.sum())
-    loo = (a.sum() - a) / (e.sum() - e)
-    se = math.sqrt(31 / 32 * ((loo - loo.mean()) ** 2).sum())
-    assert est.se == pytest.approx(se) and est.lo < est.value < est.hi and est.n == n.sum()
-    same = fig_f8.enrichment(_fake(e, e, n), "energy", "abs_shap", "middle", 0)
-    assert (same.value, same.lo, same.hi) == pytest.approx((1.0, 1.0, 1.0))
-    m = fig_f8.share_mean(_fake(a, e, n), "energy", "abs_shap", "middle", 0, "e")
-    assert m.value == pytest.approx(e.sum() / n.sum())
-    few = fig_f8.enrichment(_fake(a[:3], e[:3], [5, 5, 5]), "energy", "abs_shap", "middle", 0)
-    assert few.value is not None and few.lo is None and not few.drawable     # N = 15 < 20: a value, no interval
-
-
-def test_the_middle_band_holds_about_half_the_energy(drawn):
-    A = drawn["sps"]["proton"].attention
-    for b in range(A["g_n"].shape[0]):
-        if A["g_n"][b].sum() >= 20:
-            m = fig_f8.share_mean(A, "energy", "abs_shap", "middle", b, "e").value
-            end = fig_f8.share_mean(A, "energy", "abs_shap", "end", b, "e").value
-            assert 0.35 < m < 0.65 and 0.1 < end < 0.4
-
-
-# ------------------------------------------------------------------------------------------- edge cases --
-
-def _capture(monkeypatch) -> dict:
-    """style.save replaced: each figure's texts, and how many lines and patches hold a coordinate that is not finite."""
-    seen: dict[str, dict] = {}
-    original = style.save
-
-    def save(fig, out_dir, stem):
-        fig.canvas.draw()
-        texts = [t.get_text() for t in fig.texts]
-        bad = 0
-        for ax in fig.axes:
-            texts += [ax.get_title(loc=loc) for loc in ("left", "center", "right")]
-            bad += sum(not np.isfinite(np.asarray(ln.get_xydata(), float)).all() for ln in ax.lines)
-            bad += sum(not np.isfinite(np.asarray(pt.get_verts(), float)).all() for pt in ax.patches)
-        seen[stem] = {"texts": texts, "bad": bad}
-        return original(fig, out_dir, stem)
-
-    monkeypatch.setattr(style, "save", save)
-    return seen
-
-
-def _end_holding(sh: fig_f8.Shower, share: float) -> fig_f8.Shower:
-    """The shower with its last populated layer holding ``share`` of the energy, its other layers unchanged."""
-    last = sh.layer == sh.layer[sh.energy > 0].max()
-    e = sh.energy.astype(np.float64)
-    e[last] *= share / (1.0 - share) * e[~last].sum() / e[last].sum()
-    return dataclasses.replace(sh, energy=e)
-
-
-def test_an_empty_band_is_said_and_not_drawn(synth_aggregates, tmp_path, monkeypatch):
-    seen = _capture(monkeypatch)
-    sp = aggregates.load(synth_aggregates, "proton")
-    sh = _end_holding(fig_f8.choose_shower(sp.attention), 0.6)     # its last layer's midpoint: 0.7, in the middle
-    front, pitch = fig_f8._depth(sp.attention)
-    bands = fig_f8.bands_of(sh.e_layer, front, pitch)
-    assert bands["end"].layers.size == 0 and bands["middle"].layers.size > 0
-    nb = numbers.Numbers()
-    fig_f8.make_truth(sp, sh, "x", tmp_path, nb)
-    fig_f8.make_attention(sp, sh, "x", tmp_path, nb)
-    for stem in ("f8_truth_xz_proton", "f8_attention_xz_proton"):
-        assert seen[stem]["bad"] == 0, stem
-        assert any(t == "end: holds no whole layer" for t in seen[stem]["texts"])
-        assert style.LAYOUT_REPORT[stem] == [], style.LAYOUT_REPORT[stem]
-    item = next(i for i in nb.items if i.key == "f8.example.proton.angle.end")
-    assert not item.available and item.value is None
-    assert all(b.layers.size == 0 for b in fig_f8.bands_of(np.zeros(front.size), front, pitch).values())
-
-
-def test_a_map_that_is_zero_everywhere_has_no_shares(synth_aggregates, tmp_path, monkeypatch):
-    seen = _capture(monkeypatch)
-    sp = aggregates.load(synth_aggregates, "proton")
-    sh = fig_f8.choose_shower(sp.attention)
-    shap, grad = f"energy_shapcam__{fig_f8.READOUT}", f"angle_gradcam__{fig_f8.READOUT}"
-    one_signed = dataclasses.replace(sh, maps={**sh.maps, shap: -np.abs(sh.maps[shap]) - 1e-6})
-    pos, neg, _ = fig_f8.attention_shares(one_signed, "energy")
-    assert not pos.any() and neg.sum() == pytest.approx(100.0)
-    zero = dataclasses.replace(sh, maps={**sh.maps, shap: np.zeros_like(sh.maps[shap]),
-                                         grad: np.zeros_like(sh.maps[grad])})
-    assert fig_f8.attention_shares(zero, "energy")[:2] == (None, None)
-    assert fig_f8.attention_shares(zero, "angle")[2] is None
-    nb = numbers.Numbers()
-    fig_f8.make_attention(sp, zero, "x", tmp_path, nb)
-    snap = seen["f8_attention_xz_proton"]
-    assert snap["bad"] == 0 and style.LAYOUT_REPORT["f8_attention_xz_proton"] == []
-    assert any("|φ| none (zero map)" in t for t in snap["texts"])
-    assert any("Grad-CAM none (zero map)" in t for t in snap["texts"])
-    for key in ("f8.example.proton.energy.middle", "f8_attention_xz_proton.energy.outside"):
-        item = next(i for i in nb.items if i.key == key)
-        assert not item.available and item.value is None, key
-    angle = next(i for i in nb.items if i.key == "f8.example.proton.angle.end")
-    assert angle.available and "none of its Grad-CAM" in angle.definition
-
-
-def test_older_aggregates_are_refused_and_a_missing_example_is_said(synth_aggregates, tmp_path, monkeypatch):
-    seen = _capture(monkeypatch)
-    sp = aggregates.load(synth_aggregates, "pion")
-    old = dataclasses.replace(sp, attention={k: v for k, v in sp.attention.items() if not k.startswith("g_a_band")})
-    with pytest.raises(ValueError, match="lacks F8's arrays"):
-        fig_f8.make(old, tmp_path, numbers.Numbers())
-    bare = dataclasses.replace(sp, attention={k: v for k, v in sp.attention.items() if not k.startswith("ex_")})
-    nb = numbers.Numbers()
-    paths = fig_f8.make(bare, tmp_path, nb)
-    assert {p.stem for p in paths} == {"f8_bands_pion"} and set(seen) == {"f8_bands_pion"}
-    item = next(i for i in nb.items if i.key == "f8.example.pion")
-    assert not item.available
-
-
-def test_the_nearest_bin_with_an_example_stands_in(drawn):
-    A = drawn["sps"]["proton"].attention
-    b = fig_f8.bin_of(A, fig_f8.DEFAULT_BIN_GEV)
-    have = sorted({int(v) for v in A["ex_bin"]})
-    assert b in have and len(have) > 1
-    sh = fig_f8.choose_shower({**A, "ex_bin": np.where(A["ex_bin"] == b, -1, A["ex_bin"])})
-    assert sh.bin == min((x for x in have if x != b), key=lambda x: (abs(x - b), x))
-
-
-def test_an_undefined_interval_is_counted_apart(drawn, tmp_path, monkeypatch):
-    seen = _capture(monkeypatch)
-    sp = drawn["sps"]["proton"]
-    A = dict(sp.attention)
-    b = next(b for b in range(A["g_n"].shape[0]) if A["g_n"][b].sum() >= 20)
-    key, j = f"g_e_band_def__energy__abs_shap__{fig_f8.READOUT}", fig_f8.BAND_INDEX["middle"]
-    e = A[key].copy()
-    g0 = int(np.argmax(e[b, :, j]))
-    keep = e[b, g0, j]
-    e[b, :, j] = 0.0
-    e[b, g0, j] = keep                         # one group of showers holds all of the band's energy in this bin
-    A[key] = e
-    est = fig_f8.enrichment(A, "energy", "abs_shap", "middle", b)
-    assert est.value is not None and est.drawable and est.lo is None
-    fig_f8.make_bands(dataclasses.replace(sp, attention=A), tmp_path, numbers.Numbers())
-    texts = seen["f8_bands_proton"]["texts"]
-    assert any("1 value whose interval is undefined" in t for t in texts), texts
+    sel = next(i for i in drawn["nb"].items if i.key == "f8.pion.selection")
+    assert sel.extra["singles"]["n_members"] == sel.value
+    comb = next(i for i in drawn["nb"].items if i.key == "f8.f8_pion_single_energy_xz.comb")
+    assert set(comb.extra["comb"]) == {"along_u", "along_w"}

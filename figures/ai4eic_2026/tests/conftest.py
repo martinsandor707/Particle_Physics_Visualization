@@ -21,14 +21,19 @@ SYNTH_PAIRS = int(os.environ.get("AI4EIC_TEST_PAIRS", "600"))
 
 @pytest.fixture(scope="session")
 def synth_aggregates(tmp_path_factory) -> Path:
-    """extract.py's aggregates of synthetic tables for all three species, shared by the figure tests.
+    """extract.py's and extract_extra.py's aggregates of synthetic tables for all three species, shared by the figure
+    tests, made as on the server: extract.py; extract_extra.py with no F8 event (the face cells and the classical
+    angles); the F8 events chosen from those aggregates (``f8_select``); extract_extra.py again for their rows.
 
     Read-only for the tests: a test that changes files copies them first. The tables are deleted once extracted, so
     only the aggregates (a few MB) stay in the temporary directory.
     """
     import extract
+    import extract_extra
+    import pyarrow as pa
+    import pyarrow.parquet as pq
     import synth
-    from ai4eic import schema
+    from ai4eic import aggregates, containment, f8_select, schema
 
     tables = tmp_path_factory.mktemp("synth_tables_all")
     synth.write_tables(tables, species=schema.SPECIES, n_pairs=SYNTH_PAIRS)
@@ -37,6 +42,20 @@ def synth_aggregates(tmp_path_factory) -> Path:
         extract.run_species(tables, out, sp, tuple(schema.READOUTS), batch_rows=10**9, limit_pairs=None, threads=2,
                             memory_limit=None, temp_dir=None, verify=False, n_examples=2, seed=42,
                             oracle_block=500, sample_pairs=0)
+    events = tmp_path_factory.mktemp("synth_f8_events")
+    for sp in schema.SPECIES:
+        (events / sp).mkdir()
+        pq.write_table(pa.table({"event_number": pa.array([], pa.int32()), "origin": pa.array([], pa.int8()),
+                                 "kind": pa.array([], pa.string())}), events / sp / "f8_events.parquet")
+    extra = ["--root", str(tables), "--events", str(events), "--out", str(out), "--threads", "2"]
+    assert extract_extra.main(extra) == 0
+    face = containment.face_for(out)
+    for sp in schema.SPECIES:
+        s = aggregates.load(out, sp)
+        sel = f8_select.select(s, f8_select.contained_slots(s, face))
+        f8_select.write_events(events / sp / "f8_events.parquet", s, sel)
+        f8_select.write_events(out / sp / "f8_events.parquet", s, sel)
+    assert extract_extra.main(extra) == 0
     shutil.rmtree(tables, ignore_errors=True)
     return out
 

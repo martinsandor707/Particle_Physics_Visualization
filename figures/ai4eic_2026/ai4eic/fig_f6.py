@@ -1,12 +1,18 @@
 """F6, slide 15: how much a second particle in the detector degrades the energy resolution, traditional vs AI-summing.
 
-Two showers of one species. Every curve is the calibrated energy sum p̂ = f(deposit) with F1's calibration f (the same
-cross-fitted calibration, assigned by the same shower key), so no ML energy regression enters:
+Two showers of one species, **both contained** (``containment``: each shower's true axis stays inside the active area
+at all 60 layers; 2026-12-12, after Novitzky's question on slide 6), so what the split costs is not mixed with what
+the calorimeter's side loses. Every curve is the energy sum divided by the sampling fraction, p̂ = deposit / f with F1's
+f (``singles.sf_calibration``, the same two folds, assigned by the same shower key), so no ML energy regression
+enters:
 
-- the split readouts (``60``, ``hw1``, ``epic7``): p̂ from each shower's deposit after the readout's split of the
-  pair's shared cells (``e_split``); a split deposit Ê <= 0 gives p̂ = 0, a residual of −1, which stays in σ68 and is
-  counted;
-- the isolated shower: p̂ from the shower's own true deposit (``e_vis``), exactly F1's "energy sum" for that shower.
+- the split readouts (``60``, ``hw1``, ``epic7``): p̂ from each shower's deposit after the segmentation network's split
+  of the pair's shared cells in that readout (``e_split``); a split deposit Ê <= 0 gives p̂ = 0, a residual of −1,
+  which stays in σ68 and is counted;
+- the isolated shower: p̂ from the shower's own true deposit (``e_vis``), no split: exactly F1's contained
+  "energy sum ÷ sampling fraction" for that shower.
+
+D is ``centroid_AB_distance``: the 3-D distance between the two showers' energy-weighted centroids.
 
 Panels: the pair separation D classes (>= 500, 200–500, 100–200 mm). Top: σ68(p̂/p − 1) in %, capped whiskers = the 95%
 interval of the two-way bootstrap over pairs and showers (``stats``): both showers of a pair are resampled together,
@@ -27,9 +33,9 @@ from pathlib import Path
 import numpy as np
 from matplotlib.lines import Line2D
 
-from . import aggregates, numbers, singles, stats, style
-from .fig_f1 import (FIT_ALPHA_MISFIT, HEIGHT_RATIOS, SUM_MARKER, SUM_MARKER_SIZE, TOP_LABEL, _draw_fit,
-                     _errorbar, _pm, clipped_curve_numbers, mark_curves)
+from . import aggregates, containment, numbers, singles, stats, style
+from .fig_f1 import (FIT_ALPHA_MISFIT, HEIGHT_RATIOS, SUM_MARKER_SIZE, TOP_LABEL, _draw_fit, _pm,
+                     clipped_curve_numbers, mark_curves)
 
 LOG = logging.getLogger("ai4eic.fig_f6")
 
@@ -42,11 +48,15 @@ EXTRA_CLASSES = (("0-100", 0.0, 100.0), ("all", 0.0, math.inf))
 CLASSES = PANELS + EXTRA_CLASSES
 N_BINS = len(stats.P_EDGES) - 1
 ISO = "iso"
-LEGEND_LABEL = {"60": "60 layers (reference)", "hw1": "hw#1, 13 ch (AI-summing)", "epic7": "ePIC 7 ch (traditional)"}
+#: The method each series is (Novitzky, 2026-12-12: say what every curve is): the layout, then who splits the pair.
+LEGEND_LABEL = {"60": "60 layers, network split (reference)", "hw1": "hw#1 layout, network split (data-driven layout)",
+                "epic7": "ePIC 7 layout, network split (traditional layout)"}
 BOX_READOUTS = (("epic7", "traditional"), ("hw1", "AI-summing"))
 PLURAL = {"proton": "protons", "pion": "pions", "electron": "electrons"}
 SYMBOL = {"proton": "p", "pion": "π", "electron": "e"}
 NO_BIN = "no bin reaches 20 pairs"
+D_DEFINITION = "D = 3-D distance between the two showers' centroids"
+CUT = "both showers contained (true axis inside the active area at all 60 layers)"
 BOX_PAD_PX = 7.0
 
 
@@ -80,29 +90,55 @@ class ClassResult:
 class Context:
     sp: aggregates.Species
     ss: singles.SingleShowers
-    cf: stats.CrossFit
+    sf: stats.SamplingFraction
     readouts: tuple[str, ...]
     keys: tuple[str, ...]               # readouts + (ISO,)
-    keep: np.ndarray                    # slot mask: finite p > 0 and e_vis > 0
-    n_dropped: int
+    keep: np.ndarray                    # slot mask: finite p > 0, e_vis > 0, both showers of the pair contained
+    n_dropped: int                      # slots without finite p > 0 or a visible deposit
     p: np.ndarray
     pair: np.ndarray
     d: np.ndarray
     res: dict                           # series -> residual over the kept slots
     e_hat: dict                         # readout -> split deposit over the kept slots
+    n_not_contained: int = 0            # slots (with p and a deposit) of a pair with a shower that is not contained
     dyads: np.ndarray | None = None     # (kept slots, 2): each slot's pair's two showers (Species.dyads)
     classes: list = field(default_factory=list)
 
 
 def _style(key: str) -> style.SeriesStyle:
-    return style.SUM_STYLE if key == ISO else style.READOUT_STYLE[key]
+    return style.SF_STYLE if key == ISO else style.READOUT_STYLE[key]
+
+
+def iso_label(species: str) -> str:
+    return f"isolated single {SYMBOL[species]}: energy sum, no split, no ML"
+
+
+def _errorbar(ax, st: style.SeriesStyle, x, y, lo, hi, is_iso: bool) -> None:
+    if x.size == 0:
+        return
+    yerr = np.vstack([np.maximum(y - lo, 0), np.maximum(hi - y, 0)])
+    if is_iso:
+        ax.errorbar(x, y, yerr=yerr, fmt="o", color=st.colour, markersize=SUM_MARKER_SIZE, elinewidth=1.3,
+                    capsize=3, linestyle="none", zorder=3)
+    else:
+        ax.errorbar(x, y, yerr=yerr, fmt=st.marker, color=st.colour, markersize=6.0 if st.marker != "D" else 5.2,
+                    elinewidth=1.3, capsize=3, linestyle="none", zorder=4)
+
+
+def pair_contained(sp: aggregates.Species) -> np.ndarray:
+    """Per slot: both showers of its pair are contained (``containment``)."""
+    c = containment.of_species(sp).contained
+    both = c[0::2] & c[1::2]
+    return np.repeat(both, 2)
 
 
 def prepare(sp: aggregates.Species) -> Context:
     ss = singles.single_showers(sp)
-    cf = singles.calibration(ss)
+    sf = singles.sf_calibration(ss)
     p_all = sp.slot("p")
-    keep = np.isfinite(p_all) & (p_all > 0) & (sp.slot("e_vis") > 0)
+    valid = np.isfinite(p_all) & (p_all > 0) & (sp.slot("e_vis") > 0)
+    both = pair_contained(sp)
+    keep = valid & both
     readouts = tuple(r for r in SPLIT_READOUTS if r in sp.readouts)
     p = p_all[keep]
     fold = sp.fold[keep]
@@ -110,11 +146,12 @@ def prepare(sp: aggregates.Species) -> Context:
     for r in readouts:
         e = sp.slot("e_split", r)[keep]
         e_hat[r] = e
-        res[r] = cf.p_hat(e, fold) / p - 1.0
-    res[ISO] = cf.p_hat(sp.slot("e_vis")[keep], fold) / p - 1.0
-    ctx = Context(sp, ss, cf, readouts, readouts + (ISO,), keep, int(np.count_nonzero(~keep)), p,
+        # Ê <= 0: p̂ = 0 (a negative split deposit is a lost shower, never a negative momentum)
+        res[r] = sf.p_hat(np.maximum(e, 0.0), fold) / p - 1.0
+    res[ISO] = sf.p_hat(sp.slot("e_vis")[keep], fold) / p - 1.0
+    ctx = Context(sp, ss, sf, readouts, readouts + (ISO,), keep, int(np.count_nonzero(~valid)), p,
                   sp.pair_of_slot[keep], np.asarray(sp.slots["d"], dtype=np.float64)[keep], res, e_hat,
-                  dyads=sp.dyads(np.flatnonzero(keep)))
+                  n_not_contained=int(np.count_nonzero(valid & ~both)), dyads=sp.dyads(np.flatnonzero(keep)))
     for c, (key, lo, hi) in enumerate(CLASSES):
         ctx.classes.append(analyse_class(ctx, c, key, lo, hi))
     return ctx
@@ -251,12 +288,17 @@ def _legend(fig) -> None:
     handles, labels = [], []
     for k in ("epic7", "hw1", "60", ISO):
         st = _style(k)
-        handles.append(Line2D([], [], color=st.colour, linestyle="none", marker=SUM_MARKER if k == ISO else st.marker,
+        handles.append(Line2D([], [], color=st.colour, linestyle="none", marker="o" if k == ISO else st.marker,
                               markersize=SUM_MARKER_SIZE if k == ISO else 6))
         labels.append(LEGEND_LABEL[k] if k != ISO else fig._f6_iso_label)
     handles += [Line2D([], [], color=style.INK2, linestyle="-", linewidth=1.1), style.training_edge_handle()]
     labels += ["a/√E ⊕ b fits, over the fitted bins", style.TRAINING_EDGE_LABEL]
-    style.legend_below(fig, handles, labels, ncol=3)
+    style.legend_below(fig, handles, labels, ncol=2)
+
+
+SUBTITLE = ("Every curve: energy sum ÷ sampling fraction, no ML energy regression; the split is the segmentation "
+            "network's.\nBoth showers contained (true axis inside the active area at all 60 layers). "
+            + D_DEFINITION + ".")
 
 
 def build(ctx: Context):
@@ -266,7 +308,7 @@ def build(ctx: Context):
     n = len(keys)
     fig, axes = style.new_figure(style.F6_SIZE, nrows=2, ncols=3, sharex=True, sharey="row",
                                  gridspec_kw={"height_ratios": HEIGHT_RATIOS})
-    fig._f6_iso_label = f"isolated single {symbol} (energy sum)"
+    fig._f6_iso_label = iso_label(name)
     style.suptitle(fig, f"{name.capitalize()} energy resolution with a second particle in the detector: "
                         "traditional vs AI-summing")
     record = {"species": name, "panels": [], "series_order": list(keys)}
@@ -316,7 +358,7 @@ def build(ctx: Context):
         boxes.append(t)
     _legend(fig)
     # The subtitle fixes the layout's rect, so it comes after every other artist and before the headroom check.
-    style.subtitle(fig, f"Segmented visible-energy sum, single-{name} calibration, no ML energy regression")
+    style.subtitle(fig, SUBTITLE)
     # Headroom: raise the shared top until no drawable point (marker or whisker) sits under any box. The ticks are
     # frozen before each measurement, so it measures the layout the saved files have (style.freeze_ticks).
     raised, frozen = 0, []
@@ -455,14 +497,16 @@ def add_numbers(ctx: Context, nb: numbers.Numbers, record: dict | None = None) -
         base = f"f6.{sname}.{cr.key}"
         common = {"species": sname, "d_class": cr.key, "d_range_mm": [cr.lo, None if math.isinf(cr.hi) else cr.hi]}
         nb.add(SLIDE, f"{base}.n", f"{sname} two-shower slots, {cl}", cr.n_slots, n=cr.n_slots, n_pairs=cr.n_pairs,
-               definition="shower slots (two per pair) whose pair separation D lies in the class, with finite "
-                          "p > 0 and a visible deposit > 0.", **common)
+               definition="shower slots (two per pair) whose pair separation D (" + D_DEFINITION + ") lies in the "
+                          "class, with finite p > 0 and a visible deposit > 0, of pairs with both showers "
+                          "contained.", **common)
         for r in ctx.readouts:
             name = LEGEND_LABEL[r]
             ex = cr.excess[r]
             defin = (f"median over the drawn 5-GeV/c bins from 5 to 70 GeV/c (at least 20 pairs and an interval) of "
-                     f"σ68(p̂_split/p − 1) ÷ σ68(p̂_isolated/p − 1) − 1; p̂ = f(deposit), single-{sname} "
-                     f"calibration; two-way bootstrap over pairs and showers, paired across series and bins; a "
+                     f"σ68(p̂_split/p − 1) ÷ σ68(p̂_isolated/p − 1) − 1; p̂ = deposit / f, f the sampling "
+                     f"fraction of contained single {sname}s (F1's, cross-fitted); pairs with both showers "
+                     f"contained; two-way bootstrap over pairs and showers, paired across series and bins; a "
                      f"replicate with any of those bins undefined is undefined.")
             if ex is None:
                 nb.add(SLIDE, f"{base}.{r}.excess", f"{sname} {name} excess vs single {symbol}, {cl}", None,
@@ -509,9 +553,11 @@ def add_numbers(ctx: Context, nb: numbers.Numbers, record: dict | None = None) -
             nb.add(SLIDE, f"{fb}.S", f"{sname} {_label(ctx, k)} fit PDG scale factor S, {cl}", f.scale_factor,
                    definition="S = sqrt(χ²/ν); S > 5 is a misfit.", **fx)
     nb.add(SLIDE, f"f6.{sname}.slots", f"{sname} F6 shower slots", int(ctx.keep.sum()), n=int(ctx.keep.sum()),
-           n_pairs=ctx.sp.n_pairs,
-           definition="slots with finite p > 0 and a visible deposit > 0; the others are left out of every figure.",
-           dropped_nonpositive_p_or_deposit=ctx.n_dropped, species=sname)
+           n_pairs=int(np.unique(ctx.pair).size), n_pairs_all=ctx.sp.n_pairs,
+           definition="slots with finite p > 0 and a visible deposit > 0 whose pair has both showers contained ("
+                      + CUT + "); the others are left out of every figure.",
+           dropped_nonpositive_p_or_deposit=ctx.n_dropped, dropped_not_contained=ctx.n_not_contained,
+           sampling_fraction=ctx.sf.as_dict(), species=sname)
 
 
 # ------------------------------------------------------------------------------------------------------- make --

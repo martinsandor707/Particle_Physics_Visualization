@@ -29,23 +29,33 @@ def test_every_series_clears_three_to_one_on_the_figure_face():
 
 
 def test_the_colours_sharing_a_figure_stay_apart_in_three_visions():
-    """The plan's measurement (2026-12-10): the closest pairs are the sum against ePIC 7 under deuteranopia (14.6) and
-    hw#1 against ePIC 7 under protanopia (18.8); both are also told apart by dash or marker. Ink, the literature
-    curves' colour, is at least 28.7 from every series."""
+    """Measured 2026-12-12 (CIEDE2000, Machado 2009): the closest pair is the two no-ML greys, the sampling-fraction sum
+    against Tamás's calibrated sum (14.2, normal vision), told apart by a filled against an open marker; then Tamás's
+    sum against ePIC 7 under deuteranopia (14.6) and hw#1 against ePIC 7 under protanopia (18.8), also told apart by
+    marker. Ink, the literature curves' colour, is at least 14.8 from every series (the sampling-fraction sum's dark
+    grey; dotted against its dashed fit)."""
     worst, (a, b, vision) = colour.worst_pair(style.figure_colours())
-    assert worst == pytest.approx(14.6, abs=0.1)
-    assert {a, b} == {style.SUM_STYLE.colour, style.READOUT_STYLE["epic7"].colour} and vision == "deuteranopia"
+    assert worst == pytest.approx(14.2, abs=0.1)
+    assert {a, b} == {style.SF_STYLE.colour, style.SUM_STYLE.colour} and vision == "normal"
+    no_sf = [c for c in style.figure_colours() if c != style.SF_STYLE.colour]
+    w1, (a1, b1, v1) = colour.worst_pair(no_sf)
+    assert w1 == pytest.approx(14.6, abs=0.1)
+    assert {a1, b1} == {style.SUM_STYLE.colour, style.READOUT_STYLE["epic7"].colour} and v1 == "deuteranopia"
     ro = [s.colour for s in style.READOUT_STYLE.values()]
     w2, (a2, b2, v2) = colour.worst_pair(ro)
     assert w2 == pytest.approx(18.8, abs=0.1) and {a2, b2} == {"#d95f02", "#1b9e77"} and v2 == "protanopia"
-    ink = min(colour.distance(style.INK, c, v) for c in ro + [style.SUM_STYLE.colour] for v in colour.CVD)
-    assert ink >= 28.7
+    series = ro + [style.SUM_STYLE.colour, style.SF_STYLE.colour]
+    ink = min(colour.distance(style.INK, c, v) for c in series for v in colour.CVD)
+    assert ink == pytest.approx(14.86, abs=0.05)
+    assert min(colour.distance(style.INK, c, v) for c in ro + [style.SUM_STYLE.colour] for v in colour.CVD) >= 28.7
 
 
 def test_markers_and_dashes_tell_the_series_apart_without_colour():
     markers = [s.marker for s in style.READOUT_STYLE.values()]
     assert len(set(markers)) == 3 and None not in markers
-    assert style.SUM_STYLE.linestyle == "--" and style.LITERATURE_STYLE.linestyle == ":"
+    assert style.SF_STYLE.linestyle == "--" and style.LITERATURE_STYLE.linestyle == ":"
+    assert style.SUM_STYLE.linestyle == "none" and style.SUM_STYLE.marker == "o"
+    assert style.LW_STYLE.marker not in markers + [style.SF_STYLE.marker]
 
 
 def test_no_text_below_eleven_points_and_the_check_catches_one():
@@ -135,6 +145,26 @@ def test_subtitle_sits_under_the_title_without_a_second_reservation():
     panel_top = max(ax.title.get_window_extent(r).y1 for ax in axes)
     assert sup.y0 >= sb.y1 - 1.0 and sb.y0 > panel_top
     assert sb.y0 - panel_top < 2.5 * sb.height
+
+
+def test_a_multi_line_subtitle_keeps_one_line_gaps():
+    """The gaps above and below the subtitle scale with one line, so three lines sit as close to the title and to the
+    panels as one line does."""
+    gaps = []
+    for text in ("One line.", "First line.\nSecond line.\nThird line."):
+        fig, axes = style.new_figure(style.FULL, ncols=3)
+        for ax in axes:
+            ax.plot([0, 1], [0, 1])
+            ax.set_title("a panel")
+        style.suptitle(fig, "A title")
+        sub = style.subtitle(fig, text)
+        assert style.layout_problems(fig) == []
+        r = fig.canvas.get_renderer()
+        sup, sb = fig._suptitle.get_window_extent(r), sub.get_window_extent(r)
+        panel_top = max(ax.title.get_window_extent(r).y1 for ax in axes)
+        gaps.append((sup.y0 - sb.y1, sb.y0 - panel_top))
+    assert gaps[1][0] == pytest.approx(gaps[0][0], abs=2.0)
+    assert gaps[1][1] == pytest.approx(gaps[0][1], abs=3.0)
 
 
 def test_freeze_ticks_fixes_every_automatic_locator_at_the_ticks_it_drew():

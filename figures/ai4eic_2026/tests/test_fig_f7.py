@@ -4,7 +4,7 @@ import copy
 import numpy as np
 import pytest
 
-from ai4eic import aggregates, fig_f1, fig_f7, numbers, schema, singles, stats, style
+from ai4eic import aggregates, classical_theta, fig_f1, fig_f7, numbers, schema, singles, stats, style
 
 SPECIES = ("proton", "pion", "electron")
 
@@ -49,9 +49,9 @@ def test_text_and_ranges(pion):
 
 def test_energy_and_angle_points(pion_sp, pion):
     f1 = fig_f1.prepare(pion_sp)
-    for r in pion.readouts:
+    for r in pion.readouts + ("sf",):                       # F7's energy row is F1's contained column
         for b, est in enumerate(pion.est["energy"][r]):
-            ref = f1.per_bin[r][b].sigma68
+            ref = f1.per_bin["contained"][r][b].sigma68
             assert est.value == ref.value and est.lo == ref.lo and est.hi == ref.hi
     ang = singles.angle_residuals_mrad(pion.ss)
     for r in pion.readouts:
@@ -61,6 +61,68 @@ def test_energy_and_angle_points(pion_sp, pion):
     fig, rec = fig_f7.build_species(pion)
     s = rec["panels"]["energy"]["series"]["60"]
     assert np.allclose(s["y"], [pion.est["energy"]["60"][b].value * 100 for b in s["drawn"]])
+
+
+def _legend_labels(fig) -> list[str]:
+    return [t.get_text() for leg in fig.legends for t in leg.get_texts()]
+
+
+def test_the_classical_angle_is_drawn_from_the_cross_fitted_log_weighted_centroid(pion_sp, pion):
+    assert pion.classical is not None, "the synthetic aggregates hold theta_lw.parquet"
+    res = classical_theta.residuals_mrad(classical_theta.cross_fit(pion_sp, pion.ss.slot, pion.ss.theta,
+                                                                   pion.ss.fold), pion.ss.theta)
+    ref = singles.per_bin(res, pion.ss.bins, pion.n_bins, singles.SERIES_CODE["angle:lw"])
+    assert [e.value for e in pion.est["angle"]["lw"]] == [r.sigma68.value for r in ref]
+    fig, rec = fig_f7.build_species(pion)
+    s = rec["panels"]["angle"]["series"]["lw"]
+    assert s["drawn"] and np.allclose(s["y"], [pion.est["angle"]["lw"][b].value for b in s["drawn"]])
+    assert rec["panels"]["angle"]["note"] is None
+    assert fig_f7.BASELINE_LEGEND["lw"] in _legend_labels(fig)
+    nb = numbers.Numbers()
+    fig_f7.add_numbers(pion, nb)
+    keys = {i.key for i in nb.items if i.available}
+    assert {"f7.angle.sigma68.pion.lw.0-80", "f7.angle.gain_lw.pion.60.0-80", "f7.angle.lw_choice.pion",
+            "f7.angle.lw_fallback.pion"} <= keys
+
+
+@pytest.mark.parametrize("error,note", [(FileNotFoundError, fig_f7.NO_LW_NOTE), (ValueError, fig_f7.NO_LW_FIT_NOTE)])
+def test_without_a_classical_angle_the_row_says_so(pion_sp, monkeypatch, error, note):
+    def fails(*_a, **_k):
+        raise error("no classical angle here")
+
+    monkeypatch.setattr(classical_theta, "cross_fit", fails)
+    ctx = fig_f7.prepare(pion_sp)
+    assert ctx.classical is None and ctx.classical_reason == "no classical angle here"
+    assert "lw" not in ctx.series["angle"]
+    fig, rec = fig_f7.build_species(ctx)
+    assert rec["panels"]["angle"]["note"] == note
+    assert fig_f7.BASELINE_LEGEND["lw"] not in _legend_labels(fig)
+    nb = numbers.Numbers()
+    fig_f7.add_numbers(ctx, nb)
+    assert not next(i for i in nb.items if i.key == "f7.angle.sigma68.pion.lw").available
+
+
+def test_f7_needs_no_energy_sum_calibration(pion_sp, monkeypatch):
+    def fails(_ss):
+        raise ValueError("a calibration needs at least 40 showers, got 3")
+
+    monkeypatch.setattr(singles, "calibration", fails)                # F7 never draws Tamás's "sum"
+    ctx = fig_f7.prepare(pion_sp)
+    assert "sum" not in ctx.res and "sf" in ctx.series["energy"]
+
+
+def test_a_failed_sampling_fraction_costs_only_its_own_series(pion_sp, monkeypatch):
+    def fails(_ss):
+        raise ValueError("no shower of fold 1 to fit the sampling fraction on")
+
+    monkeypatch.setattr(singles, "sf_calibration", fails)
+    ctx = fig_f7.prepare(pion_sp)
+    assert ctx.sf is None and ctx.sf_reason and ctx.series["energy"] == ctx.readouts
+    fig, rec = fig_f7.build_species(ctx)
+    assert rec["panels"]["energy"]["note"] == fig_f7.NO_SF_NOTE
+    assert fig_f7.BASELINE_LEGEND["sf"] not in _legend_labels(fig)
+    for q in ("energy", "position", "angle"):
+        assert any(s["drawn"] for s in rec["panels"][q]["series"].values()), q
 
 
 def test_only_close_pairs_enter(pion_sp, pion):

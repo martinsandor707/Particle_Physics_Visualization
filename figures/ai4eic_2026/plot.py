@@ -8,16 +8,18 @@
         [--species proton pion electron] [--figures f1 f3 f4 f5 f6 f7 f8] [--f3-metric median_rel] [--f8-bin 40]
 
 Reads ``--agg`` (extract.py's output: ``<species>/{showers,pairs,oracle,attention}.npz``, ``meta.json``,
-``provenance.json``) and writes:
+``provenance.json``; and extract_extra.py's: ``<species>/{f8_singles,f8_pairs,f8_events,theta_lw,face_cells}.parquet``)
+and writes:
 
 - ``out/<figure>/``: every figure as PDF, SVG and a 300-dpi PNG (F3 as the dashboard's own SVG and a PNG);
 - ``out/numbers.json`` and ``out/numbers.md``: every headline number with its definition, N and 95% interval;
 - ``out/plot.log``.
 
 Slide 11's D-frame pictures (F2) are drawn by the dashboard itself, from the sample extract.py wrote:
-``dashboard_look/render_dframe.py`` (README). F8 draws one example shower of the ``--f8-bin`` 10-GeV/c bin (40–50 by
-default; the nearest bin with an example when it has none) in its truth and attention versions, each as an X–Z and a
-Y–Z projection, and the enrichment of the attention in the bands over every shower.
+``dashboard_look/render_dframe.py`` (README). F8 draws the energy-weighted Grad-CAM and Shap-CAM in the Local frame
+of the ``--f8-bin`` 10-GeV/c bin (40–50 by default): for single showers (the mean over the bin's selection and one
+shower, each in u–w with hw#1's and ePIC 7's channel boundaries, and in u–v) and for one A/B pair (u–w); the bin must
+be the one extract_extra.py extracted.
 
 Exit code 0 when every requested figure was drawn, 1 when one failed (the others and the numbers are still
 written), 2 when the aggregates cannot be read.
@@ -82,7 +84,8 @@ def main(argv=None) -> int:
     ap.add_argument("--f3-metric", default="median_rel", choices=("median_rel", "rmse"),
                     help="slide 12's quantity: the card's Median rel. (default) or RMSE")
     ap.add_argument("--f8-bin", type=float, default=40.0,
-                    help="F8's example shower comes from the 10-GeV/c bin holding this momentum (GeV/c)")
+                    help="F8's showers come from the 10-GeV/c bin holding this momentum (GeV/c); extract_extra.py must "
+                         "have extracted the same bin")
     a = ap.parse_args(argv)
 
     a.out.mkdir(parents=True, exist_ok=True)

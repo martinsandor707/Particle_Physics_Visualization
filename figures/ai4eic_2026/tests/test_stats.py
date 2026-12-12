@@ -297,6 +297,38 @@ def test_cross_fit_calibrates_each_fold_by_the_other():
         stats.fit_calibration(e[:10], p[:10])
 
 
+def test_the_sampling_fraction_is_the_median_response_of_the_other_fold():
+    """f[k] = median(E_vis/p) over fold k's contained showers; a shower of fold k is divided by f[1 − k]. Leaking
+    showers (half the response here) are left out of the fit, which they would otherwise pull down."""
+    p = RNG.uniform(5, 80, 8000)
+    e = 0.25 * p * np.exp(RNG.normal(0, 0.05, p.size))
+    fold = (np.arange(p.size) % 2).astype(np.int8)
+    leak = np.zeros(p.size, bool)
+    leak[::5] = True
+    e = np.where(leak, 0.5 * e, e)
+    sf = stats.sampling_fraction(e, p, fold, use=~leak)
+    for k in (0, 1):
+        m = (fold == k) & ~leak
+        assert sf.f[k] == np.median(e[m] / p[m]) and sf.n[k] == m.sum()
+        assert sf.f[k] == pytest.approx(0.25, rel=0.01)
+    ph = sf.p_hat(e, fold)
+    np.testing.assert_array_equal(ph[fold == 0], e[fold == 0] / sf.f[1])
+    np.testing.assert_array_equal(ph[fold == 1], e[fold == 1] / sf.f[0])
+    assert np.median(ph[~leak] / p[~leak]) == pytest.approx(1.0, abs=0.005)
+    assert stats.sampling_fraction(e, p, fold).f[0] < sf.f[0]
+    assert sf.as_dict()["f"] == list(sf.f)
+
+
+def test_the_sampling_fraction_skips_unusable_ratios_and_refuses_an_empty_fold():
+    p = np.array([10.0, 20.0, 0.0, 30.0, 40.0, 50.0])
+    e = np.array([2.0, -1.0, 1.0, np.nan, 8.0, 0.0])
+    fold = np.array([0, 0, 0, 1, 1, 1])
+    sf = stats.sampling_fraction(e, p, fold)
+    assert sf.f == (0.2, 0.2) and sf.n == (1, 1)            # −1/20, 1/0, NaN/30 and 0/50 are skipped
+    with pytest.raises(ValueError, match="fold 1"):
+        stats.sampling_fraction(e, p, np.zeros(6, int))
+
+
 # ---------------------------------------------------------------------------------------------- jackknife --
 
 def test_jackknife_of_a_mean_is_the_standard_error():

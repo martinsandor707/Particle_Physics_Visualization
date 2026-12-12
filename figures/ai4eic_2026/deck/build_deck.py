@@ -55,7 +55,9 @@ import pdfstream  # noqa: E402
 #   {"new": title} a new slide in the look of TEMPLATE_PAGE;
 #   "figures":     {"file": path under --figures (or --f2 with "root": "f2"), "box": rect, "anchor": where in the
 #                  box the figure sits once fitted with its aspect ratio kept: c, n, s, e, w};
-#   "label":       {"x", "y", "align"} moves the synthetic-data label from its place under the figures.
+#   "label":       {"x", "y", "align"} moves the synthetic-data label from its place under the figures;
+#   "notes":       {"text", "x", "y", "align"} a caption line in the draft's caption style (Graphik-Regular at
+#                  LABEL_SIZE in NOTE_COLOUR), its top at y.
 
 PAGE_SIZE = (1920.0, 1080.0)
 TEMPLATE_PAGE = 15                      # the draft figure slide whose background, logo and type a new slide takes
@@ -67,6 +69,7 @@ SYNTHETIC_LABEL = "Synthetic preview data — not a result"
 LABEL_SIZE = 24.0                       # the draft's caption size
 LABEL_COLOUR = "#B42318"
 LABEL_GAP = 8.0
+NOTE_COLOUR = "#68706D"                 # the draft's caption grey (slide 6: "Locked test set, ...")
 
 FULL = (60.0, 170.0, 1860.0, 940.0)     # the figure area of a slide that holds one figure and nothing else
 
@@ -74,10 +77,19 @@ PLAN = [
     {"draft": 1}, {"draft": 2}, {"draft": 3}, {"draft": 4}, {"draft": 5},
     {"draft": 6,                        # AI beats the simple energy sum: the left plot only
      "remove": [{"image": (96.0, 237.0, 816.5, 913.0)}, {"text": "Moriczka"}],
-     "figures": [{"file": "f1/f1_pion.pdf", "box": (56.0, 190.0, 836.0, 950.0)}]},
+     "figures": [{"file": "f1/f1_pion.pdf", "box": (56.0, 190.0, 836.0, 950.0)}],
+     "notes": [{"text": "Above: all showers, contained and leaking", "x": 864.0, "y": 940.0, "align": "left"}]},
     {"draft": 7}, {"draft": 8}, {"draft": 9},
     {"new": "Energy, position and angle against particle energy",
      "figures": [{"file": "f7/f7_grid.pdf", "box": (60.0, 156.0, 1860.0, 952.0)}]},
+    {"new": "Single pion: where the energy network looks",
+     "figures": [{"file": "f8/f8_pion_single_energy_xz.pdf", "box": FULL}]},
+    {"new": "Single pion, energy network: the transverse view",
+     "figures": [{"file": "f8/f8_pion_single_energy_xy.pdf", "box": FULL}]},
+    {"new": "Single pion: where the angle network looks",
+     "figures": [{"file": "f8/f8_pion_single_angle_xz.pdf", "box": FULL}]},
+    {"new": "Single pion, angle network: the transverse view",
+     "figures": [{"file": "f8/f8_pion_single_angle_xy.pdf", "box": FULL}]},
     {"draft": 10},
     {"draft": 11,                       # Separating two showers: the far and the close pair, entry above lateral
      "remove": [{"image": (28.5, 101.0, 465.0, 737.7)}, {"image": (511.7, 221.7, 961.3, 858.3)}],
@@ -110,6 +122,8 @@ PLAN = [
      "figures": [{"file": "f5/f5_pion_layouts.pdf", "box": (40.0, 200.0, 824.0, 740.0), "anchor": "n"}]},
     {"new": "Which layers matter for two nearby showers",
      "figures": [{"file": "f5/f5_pion.pdf", "box": FULL}]},
+    {"new": "Two pions: where the segmentation network looks",
+     "figures": [{"file": "f8/f8_pion_pair_xz.pdf", "box": FULL}]},
     {"draft": 15,                       # Results from summing: the figure is vector marks in the page itself
      "remove": [{"vector": (156.6, 130.0, 1734.2, 848.8)}, {"text": "Moriczka"}],
      "figures": [{"file": "f6/f6_pion.pdf", "box": (150.0, 150.0, 1770.0, 806.0)}],
@@ -124,6 +138,10 @@ PLAN = [
      "figures": [{"file": "f6/f6_proton.pdf", "box": FULL}]},
     {"new": "Backup: results from summing, two electrons",
      "figures": [{"file": "f6/f6_electron.pdf", "box": FULL}]},
+    {"new": "Backup: one pion, energy network",
+     "figures": [{"file": "f8/f8_pion_single_energy_event_xz.pdf", "box": FULL}]},
+    {"new": "Backup: one pion, angle network",
+     "figures": [{"file": "f8/f8_pion_single_angle_event_xz.pdf", "box": FULL}]},
 ]
 
 # ============================================================================================================
@@ -520,7 +538,7 @@ class Builder:
         titles = [b.text.strip() for b in self.parsed[index][1].texts
                   if b.size and abs(b.size - TITLE_SIZE) < 0.05 and b.origin[1] < 160]
         report.title = " ".join(titles) or None
-        edited = any(entry.get(k) for k in ("remove", "move", "draw", "figures"))
+        edited = any(entry.get(k) for k in ("remove", "move", "draw", "figures", "notes"))
         if not edited and self._number_block(index).text.strip() == str(number):
             return report               # nothing to do: the page is not touched at all
         xref, data = self._stream(index)
@@ -606,29 +624,42 @@ class Builder:
         return self.cache[path]
 
     def _label_layout(self, page: pymupdf.Page, entry: dict, rects: list) -> dict:
-        """Where the synthetic-data label goes and what sets it: the draft's Graphik-Regular where its subset
-        holds every glyph of the text, an installed font otherwise."""
+        """Where the synthetic-data label goes: centred under the figures unless the entry moves it."""
         x0, x1 = min(r[0] for r in rects), max(r[2] for r in rects)
         where = {"x": (x0 + x1) / 2, "y": max(r[3] for r in rects) + LABEL_GAP, "align": "center",
                  **entry.get("label", {})}
-        missing = self.number_font.missing(SYNTHETIC_LABEL)
+        return self._text_layout(page, SYNTHETIC_LABEL, where, "synthetic-data label")
+
+    def _text_layout(self, page: pymupdf.Page, text: str, where: dict, purpose: str) -> dict:
+        """A caption line at LABEL_SIZE, its top at ``where["y"]``: set in the draft's Graphik-Regular where its
+        subset holds every glyph of the text, in an installed font otherwise."""
+        missing = self.number_font.missing(text)
         names = [n for n, (x, _b, _e) in deckfonts.page_fonts(page).items() if x == self.number_font.xref]
         if not missing and names:
-            block, width = deckfonts.typeset(self.number_font, names[0], SYNTHETIC_LABEL, LABEL_SIZE,
-                                             self.number_kerning, 0.0)
+            block, width = deckfonts.typeset(self.number_font, names[0], text, LABEL_SIZE, self.number_kerning, 0.0)
             layout = {"block": block, "ascent": 0.8 * LABEL_SIZE, "descent": 0.25 * LABEL_SIZE}
-            self.fonts.setdefault("synthetic-data label", "the draft's embedded Graphik-Regular subset")
+            self.fonts.setdefault(purpose, "the draft's embedded Graphik-Regular subset")
         else:
             font, name = deckfonts.fallback_font("sans")
-            width, ascent, descent = deckfonts.text_box(font, SYNTHETIC_LABEL, LABEL_SIZE)
+            width, ascent, descent = deckfonts.text_box(font, text, LABEL_SIZE)
             layout = {"font": font, "ascent": ascent, "descent": descent}
             why = (f"the draft's Graphik-Regular subset has no glyph for {''.join(missing)!r}" if missing
                    else "the page does not carry the draft's Graphik-Regular")
-            self.fonts.setdefault("synthetic-data label", f"{name}: {why}")
-        left = where["x"] - {"left": 0.0, "center": width / 2, "right": width}[where["align"]]
-        layout.update(left=left, baseline=where["y"] + layout["ascent"],
+            self.fonts.setdefault(purpose, f"{name}: {why}")
+        left = where["x"] - {"left": 0.0, "center": width / 2, "right": width}[where.get("align", "left")]
+        layout.update(text=text, left=left, baseline=where["y"] + layout["ascent"],
                       rect=(left, where["y"], left + width, where["y"] + layout["ascent"] + layout["descent"]))
         return layout
+
+    def _write(self, page: pymupdf.Page, layout: dict, colour: str) -> None:
+        fill = rgb(colour)
+        if "font" in layout:
+            deckfonts.write_text(page, layout["font"], layout["text"], LABEL_SIZE, layout["left"],
+                                 layout["baseline"], fill)
+        else:
+            self._append(page, b"q " + b" ".join(pdfstream.number(c) for c in fill) + b" rg 1 0 0 1 "
+                         + pdfstream.number(layout["left"]) + b" "
+                         + pdfstream.number(self.height - layout["baseline"]) + b" cm " + layout["block"] + b" Q")
 
     def _fill(self, index: int, entry: dict, report: PageReport) -> None:
         page = self.doc[index]
@@ -645,6 +676,8 @@ class Builder:
         if placed and self.synthetic:
             label = self._label_layout(page, entry, [rect for _f, rect, _n in placed])
             new.append((label["rect"], "the synthetic-data label"))
+        notes = [self._text_layout(page, n["text"], n, "notes on draft slides") for n in entry.get("notes", [])]
+        new += [(n["rect"], f"the note {n['text']!r}") for n in notes]
         # Nothing new may lie over what the slide keeps, over another new mark, or off the page.
         kept = occupied(page)
         for i, (rect, what) in enumerate(new):
@@ -665,15 +698,13 @@ class Builder:
             report.masks.append(rect)
             report.placed.append(rect)
             report.changes.append(f"placed {name} at {tuple(round(v) for v in rect)}")
+        for note in notes:
+            self._write(page, note, NOTE_COLOUR)
+            report.masks.append(note["rect"])
+            report.placed.append(note["rect"])
+            report.changes.append(f"added the note {note['text']!r}")
         if label:
-            colour = rgb(LABEL_COLOUR)
-            if "font" in label:
-                deckfonts.write_text(page, label["font"], SYNTHETIC_LABEL, LABEL_SIZE, label["left"],
-                                     label["baseline"], colour)
-            else:
-                self._append(page, b"q " + b" ".join(pdfstream.number(c) for c in colour) + b" rg 1 0 0 1 "
-                             + pdfstream.number(label["left"]) + b" "
-                             + pdfstream.number(self.height - label["baseline"]) + b" cm " + label["block"] + b" Q")
+            self._write(page, label, LABEL_COLOUR)
             report.label = label["rect"]
             report.masks.append(label["rect"])
             report.placed.append(label["rect"])
