@@ -340,7 +340,7 @@ def test_hand_made_answers():
     assert got["split_median_rel.proton.d0-20.60"].value == pytest.approx(100 * np.median([0.25, 1 / 6, 0.25, 0.0625]))
     assert got["split_median_rel.proton.d0-20.60"].n_pairs == 2
     assert got["split_median_rel.proton.d500-1000.60"].value is None
-    assert got["split_median_rel.proton.d20-50.60"].n == 0
+    assert got["split_median_rel.proton.d100-200.60"].n == 0
     assert got["split_excluded_d.proton"].value == 0
     # the card itself still shows a value from one pair (calosrv reports from N = 1), with no interval
     s = cards[2].payload["series"][2]

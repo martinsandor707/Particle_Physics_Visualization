@@ -1,36 +1,40 @@
-"""F8: where the networks look, in the shower's own frame, against each readout's channel boundaries.
+"""F8: where the summed readouts' networks look, in the shower's own frame, against their channel boundaries.
 
 Martin, 2026-12-12, after the meeting with Novitzky: separate figures for a single particle and for an A/B pair, of
 the energy-weighted Grad-CAM and Shap-CAM, in the dashboard's Local frame (``f8_local``), with the channel boundaries
-of hw#1 (13 channels, the data-driven layout) and ePIC 7 (7 channels, the traditional layout) on the u–w views: how
-each readout adds the 60 layers together is what these figures show first.
+of hw#1 (13 channels, the data-driven layout) and ePIC 7 (7 channels, the traditional layout) on the u–w (depth)
+view: how each readout adds the 60 layers together is what these figures show first.
+
+Martin, 2026-12-13: the 60-layer network's column, which carried both readouts' boundaries, is left out (too
+convoluted), and so is the transverse u–v view. The hw#1 and ePIC 7 networks are separate models from the 60-layer
+one, each trained on its own summed channels: their maps differ because summing the layers moved their attention,
+which the deck says under every F8 figure (``deck/build_deck.py``, ``F8_NOTE``).
 
 Figures per species, from the ``--f8-bin`` 10-GeV/c momentum bin (40–50 by default; ``f8_select`` chose the showers
 from the aggregates alone, and ``extract_extra.py`` extracted their hits):
 
-- ``f8_<sp>_single_<net>_xz`` and ``_xy`` (net: energy, angle): the mean over the bin's single showers that are
-  contained, in the θ window and start in the detector's first layer; rows Grad-CAM × E and Shap-CAM × E, columns the
-  network of each readout. The u–w view carries the seams: hw#1's and ePIC 7's on the 60-layer column, each summed
-  readout's own on its column. Every member's seams lie in the same planes; they are drawn at the window's centre θ,
-  and each member's own lie within the offset the subtitle states;
-- ``f8_<sp>_single_<net>_event_xz`` and ``_event_xy``: the same for one shower, the bin's most typical; seams exact;
+- ``f8_<sp>_single_<net>_xz`` (net: energy, angle): the mean over the bin's single showers that are contained, in
+  the θ window and start in the detector's first layer; rows Grad-CAM × E and Shap-CAM × E, columns the hw#1 and
+  ePIC 7 networks, each column with its own readout's channel boundaries. Every member's seams lie in the same
+  planes; they are drawn at the window's centre θ, and each member's own lie within the offset the subtitle states;
+- ``f8_<sp>_single_<net>_event_xz``: the same for one shower, the bin's most typical; seams exact;
 - ``f8_<sp>_pair_xz``: one pair, both showers whole in the frame shower's Local frame (one rigid motion, so the seams
   are exact for both), the segmentation network's maps, each shower's true axis drawn.
 
 Encodings. Grad-CAM × E ≥ 0 on a log colour over :data:`DECADES` decades below the row's peak, viridis. Shap-CAM × E
 is signed: a signed log ±(10⁻³ … 1) of the row's peak |value| on PuOr (orange negative, purple positive), the
-dashboard's rule. A row shares one scale over its three readouts, so equal colours are equal values; bins below 10⁻³
+dashboard's rule. A row shares one scale over its two readouts, so equal colours are equal values; bins below 10⁻³
 of the peak are transparent and counted. Every panel is 1:1 in millimetres: 20-mm bins of 4 × 4 × 2 rotated
 sub-deposits per cell (``f8_local``), accumulated on a grid that holds the 0.1st–99.9th percentile of every drawn
 quantity and drawn in a window cropped from it. The window holds the 1st–99th percentile of the energy and of every
-map's |CAM| × E along each axis, plus one cell footprint across and one layer along the depth; u (and v) symmetric
-about the frame's origin for a single shower (a pair's u follows its two showers), w at least from the calorimeter's
+map's |CAM| × E along each axis, plus one cell footprint across and one layer along the depth; u symmetric about
+the frame's origin for a single shower (a pair's u follows its two showers), w at least from the calorimeter's
 front face to its back face along the axis. Where that depth would draw panels shorter than :data:`MIN_PANEL_H` at
-the deck's width (the electrons' short, narrow showers), w ends instead where both summed readouts' channels close
-past the 99th percentile (:func:`depth_end`), and the subtitle says so. The window is then widened to hold every bin
-within one decade of its row's peak (:data:`HOLD_REL`), and snapped out to 20 mm. What lies beyond it is counted: the
-energy, and the bins above the colour floor with the largest of them relative to the row's peak. The comb statistic
-is measured on the uncropped deposit raster.
+the deck's width beside the legend (the electrons' short, narrow showers), w ends instead where both summed readouts'
+channels close past the 99th percentile (:func:`depth_end`), and the subtitle says so. The window is then widened to
+hold every bin within one decade of its row's peak (:data:`HOLD_REL`), and snapped out to 20 mm. What lies beyond it
+is counted: the energy, and the bins above the colour floor with the largest of them relative to the row's peak. The
+comb statistic is measured on the uncropped deposit raster.
 
 **P₀ is the dashboard's anchor, not the true entry point.** For a hadron the first layer holds about 0.1% of the
 shower's energy, so its energy centroid can sit far from the true axis (pions of the default bin: median 27 mm, more
@@ -55,7 +59,9 @@ from . import aggregates, containment, f8_local, f8_select, numbers, schema, sty
 LOG = logging.getLogger("ai4eic.fig_f8")
 
 SLIDE = "F8"
-READOUTS = ("60", "hw1", "epic7")
+#: The columns: the summed readouts' networks (Martin, 2026-12-13: the 60-layer network's column is left out).
+READOUTS = ("hw1", "epic7")
+NCOL = len(READOUTS)
 SINGLE_NETWORKS = ("energy", "angle")
 FIELDS = ("gradcam", "shapcam")
 DEFAULT_BIN_GEV = f8_select.DEFAULT_BIN_GEV
@@ -65,17 +71,25 @@ WINDOW_PROBS = (0.01, 0.99)
 ACCUM_PROBS = (0.001, 0.999)
 #: The window always holds every bin at or above this fraction of its row's peak |value|.
 HOLD_REL = 0.1
-#: Figure geometry (inches): the deck's width, the tallest figure a slide holds, and the room around the panels.
+#: Figure geometry (inches): the deck's width, the tallest figure a slide holds, the room around the panels, and the
+#: legend's column at their right (Martin's 2026-12-13 two columns left a third of the deck's width to it).
 FIG_W, FIG_H_MAX = 12.5, 6.9
 ROOM_W, ROOM_H = 2.55, 2.35
+LEGEND_W = 3.7
 #: The shortest panel the row labels and colour bars fit beside (inches); a u–w window spanning the calorimeter's whole
 #: depth that would draw shorter panels at the deck's width ends instead at the channel holding the shower's end.
 MIN_PANEL_H = 1.1
-MIN_ASPECT = MIN_PANEL_H / ((FIG_W - ROOM_W) / 3.0)
+MIN_ASPECT = MIN_PANEL_H / ((FIG_W - ROOM_W - LEGEND_W) / NCOL)
+#: The narrowest figure ``fit_figure`` shrinks to (inches), a guard: the room and the legend, and columns as wide as
+#: the shortest panel is tall; narrower panels letterbox in them. (The F8 panels' aspect never reaches it: it needs
+#: panels over twice as tall as wide.)
+MIN_FIG_W = ROOM_W + LEGEND_W + NCOL * MIN_PANEL_H
+#: A legend entry longer than this (characters) is broken after its first ": " or ", ".
+LEGEND_WRAP = 34
 #: The least distance between two colour-bar tick labels (inches): an 11-pt label's height and a little air.
 TICK_GAP_IN = 0.18
-#: Which readouts' seams each column draws: both summed layouts over the 60-layer network, each its own otherwise.
-SEAMS_ON = {"60": ("epic7", "hw1"), "hw1": ("hw1",), "epic7": ("epic7",)}   # hw#1's dashes over ePIC 7 where they meet
+#: Which readouts' seams each column draws: its own.
+SEAMS_ON = {"hw1": ("hw1",), "epic7": ("epic7",)}
 SEAM_STYLE = {"hw1": {"color": style.READOUT_STYLE["hw1"].colour, "linestyle": (0, (3.6, 1.6)), "linewidth": 1.25},
               "epic7": {"color": style.READOUT_STYLE["epic7"].colour, "linestyle": "-", "linewidth": 1.25}}
 FACE_STYLE = {"color": style.INK, "linestyle": "-", "linewidth": 1.0}
@@ -84,20 +98,20 @@ AXIS_STYLE = {"color": style.INK, "linestyle": (0, (1.2, 1.5)), "linewidth": 1.4
 CASING = [patheffects.withStroke(linewidth=2.7, foreground="white")]
 TEXT_CASING = [patheffects.withStroke(linewidth=3.0, foreground="white")]
 #: Column titles: each readout's network, as F1 and F7 name it.
-COLUMN_TITLE = {r: style.network_label(r) for r in ("60", "hw1", "epic7")}
+COLUMN_TITLE = {r: style.network_label(r) for r in READOUTS}
 SEAM_LABEL = {"hw1": "hw#1 channel boundary: 13 channels, data-driven layout",
               "epic7": "ePIC 7 channel boundary: 7 channels, traditional layout"}
 FACE_LABEL = "calorimeter front and back faces"
 FACE_LABEL_FRONT = "calorimeter front face"
 AXIS_LABEL_PAIR = "each shower's true axis, from the front face"
-ORIGIN_LABEL = "frame origin P₀; w along the true direction"
-#: Average width of a 12-pt character (inches), to wrap the subtitle to the figure.
+#: Average width of a 12-pt character (inches), to wrap the subtitle to the figure; of a 13-pt one, for the title.
 SUBTITLE_CHAR_IN = 0.092
+TITLE_CHAR_IN = 0.1
 NETWORK_LABEL = {"energy": "energy network", "angle": "angle network", "segmentation": "segmentation network"}
 FIELD_LABEL = {"gradcam": "Grad-CAM × E", "shapcam": "Shap-CAM × E"}
 SYMBOL = {"proton": "p", "pion": "π", "electron": "e"}
 AXIS_NAME = {0: "u", 1: "v", 2: "w"}
-AXIS_LABEL = {0: "u [mm]", 1: "v [mm]", 2: "depth w [mm]"}
+AXIS_LABEL = {0: "u [mm]", 2: "depth w [mm]"}
 CMAP = {"gradcam": "viridis", "shapcam": "PuOr"}
 
 
@@ -143,7 +157,7 @@ def depth_end(s: float, layer_z: np.ndarray, z_ref: float) -> float:
     summed readout ends it later; at most the back face."""
     back = f8_local.faces(layer_z, z_ref)[1]
     end = s
-    for r in ("hw1", "epic7"):
+    for r in READOUTS:
         seams = f8_local.seam_depths(layer_z, readout_edges(r), z_ref)
         later = seams[seams >= s]
         end = max(end, float(later[0]) if later.size else back)
@@ -153,32 +167,23 @@ def depth_end(s: float, layer_z: np.ndarray, z_ref: float) -> float:
 def window_grid(local: np.ndarray, weights: list[np.ndarray], view: str, theta: float, layer_z: np.ndarray,
                 z_ref: float, *, probs=WINDOW_PROBS, symmetric: bool = True, crop_depth: bool = True,
                 contain: f8_local.Grid | None = None) -> f8_local.Grid:
-    """A view's grid (module docstring) from the hits' Local-frame centres and non-negative weights (the energy and
-    every map's |value|); ``crop_depth``: a u–w window too wide for :data:`MIN_ASPECT` ends at the channel holding
-    the upper quantile (:func:`depth_end`) instead of the back face; ``contain``: a grid it must hold (the display
-    window, for the accumulation grid)."""
+    """The u–w grid (module docstring) from the hits' Local-frame centres and non-negative weights (the energy and
+    every map's |value|); ``crop_depth``: a window too wide for :data:`MIN_ASPECT` ends at the channel holding the
+    upper quantile (:func:`depth_end`) instead of the back face; ``contain``: a grid it must hold (the display
+    window, for the accumulation grid). ``view`` must be "xz": the u–v view was dropped (Martin, 2026-12-13)."""
+    if view != "xz":
+        raise ValueError(f"view {view!r}: F8 draws the u–w view (xz) only")
     pad = max(f8_local.FOOTPRINT_MM)
-    if view == "xz":
-        axes = (0, 2)
-        u = _axis_range(local[:, 0], weights, probs, pad, symmetric)
-        q = union_quantiles(local[:, 2], weights, probs)
-        pitch = float(layer_z[1] - layer_z[0])
-        c = math.cos(theta)
-        front, back = (s / c for s in f8_local.faces(layer_z, z_ref))
-        w = (min(q[0], front) - pitch, max(q[1], back) + pitch)
-        if crop_depth and (u[1] - u[0]) / (w[1] - w[0]) < MIN_ASPECT:
-            w = (w[0], max(q[1], depth_end(q[1] * c, layer_z, z_ref) / c) + pitch)
-        ranges = [u, w]
-    elif view == "xy":
-        axes = (1, 0)
-        u = _axis_range(local[:, 0], weights, probs, pad, symmetric)
-        v = _axis_range(local[:, 1], weights, probs, pad, symmetric)
-        if symmetric:
-            half = max(u[1], v[1])
-            u = v = (-half, half)
-        ranges = [v, u]
-    else:
-        raise ValueError(f"view {view!r}: xz or xy")
+    axes = (0, 2)
+    u = _axis_range(local[:, 0], weights, probs, pad, symmetric)
+    q = union_quantiles(local[:, 2], weights, probs)
+    pitch = float(layer_z[1] - layer_z[0])
+    c = math.cos(theta)
+    front, back = (s / c for s in f8_local.faces(layer_z, z_ref))
+    w = (min(q[0], front) - pitch, max(q[1], back) + pitch)
+    if crop_depth and (u[1] - u[0]) / (w[1] - w[0]) < MIN_ASPECT:
+        w = (w[0], max(q[1], depth_end(q[1] * c, layer_z, z_ref) / c) + pitch)
+    ranges = [u, w]
     if contain is not None:
         ranges = [(min(lo, float(contain.edges[i][0])), max(hi, float(contain.edges[i][-1])))
                   for i, (lo, hi) in enumerate(ranges)]
@@ -215,7 +220,7 @@ class Scene:
     """What one figure draws: per (field, readout) a raster in the display window (per shower for a mean)."""
 
     kind: str                  # "single" (the mean of an ensemble), "event" (one shower), "pair"
-    view: str                  # "xz" | "xy"
+    view: str                  # "xz" (u–w), the one view F8 draws
     network: str
     species: str
     grid: f8_local.Grid        # the display window
@@ -263,7 +268,7 @@ def _scene(kind: str, view: str, network: str, species: str, h: f8_local.Hits, i
         for r in READOUTS:
             if peaks[f] > 0:
                 strong |= np.abs(sp.maps[(f, r)] / n) >= HOLD_REL * peaks[f]
-    held = hold(win, acc, strong, (symmetric, symmetric and view == "xy"))
+    held = hold(win, acc, strong, (symmetric, False))
     widened = held.shape != win.shape
     win = held
     crop = acc.crop(win)
@@ -286,15 +291,14 @@ def _scene(kind: str, view: str, network: str, species: str, h: f8_local.Hits, i
     comb = {f"along_{AXIS_NAME[acc.axes[1]]}": stagger.intensity_lag1(dep),
             f"along_{AXIS_NAME[acc.axes[0]]}": stagger.intensity_lag1(dep.T)}
     inf = dict(info or {})
-    if view == "xz":
-        back = f8_local.faces(layer_z, z_ref)[1]
-        back_w = back / math.cos(theta)
-        end = float(win.edges[1][-1])
-        # cropped: the window ends short of the full depth (which ends a pitch past the back face); the back face is
-        # drawn wherever its slanted line enters the window, which a cropped window can still allow
-        shallowest = float(f8_local.seam_w(back, theta, [win.edges[0][0], win.edges[0][-1]]).min())
-        inf["depth"] = {"back_face_w_mm": back_w, "window_end_w_mm": end, "cropped": bool(end < back_w + pitch),
-                        "back_face_drawn": bool(shallowest < end)}
+    back = f8_local.faces(layer_z, z_ref)[1]
+    back_w = back / math.cos(theta)
+    end = float(win.edges[1][-1])
+    # cropped: the window ends short of the full depth (which ends a pitch past the back face); the back face is
+    # drawn wherever its slanted line enters the window, which a cropped window can still allow
+    shallowest = float(f8_local.seam_w(back, theta, [win.edges[0][0], win.edges[0][-1]]).min())
+    inf["depth"] = {"back_face_w_mm": back_w, "window_end_w_mm": end, "cropped": bool(end < back_w + pitch),
+                    "back_face_drawn": bool(shallowest < end)}
     inf.update(k=sp.k, k_z=sp.k_z, bin_mm=f8_local.BIN_MM, comb_lag1=comb, widened_to_hold=widened,
                energy_outside_accumulation=sp.outside["energy"] / e_tot if e_tot > 0 else None,
                window={AXIS_NAME[win.axes[i]]: [float(win.edges[i][0]), float(win.edges[i][-1])] for i in (0, 1)},
@@ -468,14 +472,13 @@ def single_scene(ctx: SingleContext, network: str, view: str, *, event: bool = F
     z0 = float(ctx.layer_z[0])
     sc = _scene("single", view, network, ctx.sp.name, h, idx, f8_local.own_frames(h, ctx.p0, idx),
                 int(ctx.members.size), theta_c, z0, ctx.layer_z, info={"n": int(ctx.members.size)})
-    if view == "xz":
-        # every member's P₀ is at the first layer's z, so the members' seams differ by their θ alone
-        s_all = np.concatenate([f8_local.seam_depths(ctx.layer_z, readout_edges(r), z0) for r in ("hw1", "epic7")]
-                               + [np.asarray(f8_local.faces(ctx.layer_z, z0))])
-        th = h.theta[ctx.members]
-        half = max(abs(float(sc.grid.edges[0][0])), abs(float(sc.grid.edges[0][-1])))
-        sc.info["seam_offset_mm"] = f8_local.seam_spread(s_all, float(th.min()), float(th.max()), theta_c, half)
-        sc.info["z_p0_spread_mm"] = float(np.ptp(ctx.p0[ctx.members, 2]))
+    # every member's P₀ is at the first layer's z, so the members' seams differ by their θ alone
+    s_all = np.concatenate([f8_local.seam_depths(ctx.layer_z, readout_edges(r), z0) for r in READOUTS]
+                           + [np.asarray(f8_local.faces(ctx.layer_z, z0))])
+    th = h.theta[ctx.members]
+    half = max(abs(float(sc.grid.edges[0][0])), abs(float(sc.grid.edges[0][-1])))
+    sc.info["seam_offset_mm"] = f8_local.seam_spread(s_all, float(th.min()), float(th.max()), theta_c, half)
+    sc.info["z_p0_spread_mm"] = float(np.ptp(ctx.p0[ctx.members, 2]))
     return sc
 
 
@@ -595,19 +598,19 @@ def _mev(gev: float) -> str:
 
 
 def figure_size(grid: f8_local.Grid) -> tuple[float, float]:
-    """The figure's size from the panels' aspect: the deck's width, at most :data:`FIG_H_MAX` tall."""
+    """The figure's first size from the panels' aspect: the deck's width, at most :data:`FIG_H_MAX` tall."""
     aspect = grid.span(0) / grid.span(1)
-    pw = (FIG_W - ROOM_W) / 3.0
+    pw = (FIG_W - ROOM_W - LEGEND_W) / NCOL
     ph = pw * aspect
     if 2.0 * ph + ROOM_H > FIG_H_MAX:
         ph = (FIG_H_MAX - ROOM_H) / 2.0
         pw = ph / aspect
-    return round(3.0 * pw + ROOM_W, 2), round(2.0 * ph + ROOM_H, 2)
+    return round(NCOL * pw + ROOM_W + LEGEND_W, 2), round(2.0 * ph + ROOM_H, 2)
 
 
 def build(scene: Scene, *, title: str, subtitle: str):
-    """Rows Grad-CAM × E and Shap-CAM × E, columns the three readouts' networks; returns (figure, record)."""
-    fig, axes = style.new_figure(figure_size(scene.grid), nrows=2, ncols=3, sharex=True, sharey=True,
+    """Rows Grad-CAM × E and Shap-CAM × E, columns the summed readouts' networks; returns (figure, record)."""
+    fig, axes = style.new_figure(figure_size(scene.grid), nrows=2, ncols=NCOL, sharex=True, sharey=True,
                                  squeeze=False)
     record = {"left_out": {}, "seams": {}}
     bars = []
@@ -616,12 +619,8 @@ def build(scene: Scene, *, title: str, subtitle: str):
         for col, r in enumerate(READOUTS):
             ax = axes[row, col]
             record["left_out"][f"{f}:{r}"] = _draw_raster(ax, scene, f, r)
-            if scene.view == "xz":
-                record["seams"][f"{f}:{r}"] = _seam_lines(ax, scene, SEAMS_ON[r])
-                _axis_lines(ax, scene)
-            else:
-                ax.plot([0.0], [0.0], linestyle="none", marker="+", markersize=10, markeredgewidth=1.5,
-                        color=style.INK, zorder=6, path_effects=CASING)
+            record["seams"][f"{f}:{r}"] = _seam_lines(ax, scene, SEAMS_ON[r])
+            _axis_lines(ax, scene)
             ax.set_xlim(scene.grid.edges[1][0], scene.grid.edges[1][-1])
             ax.set_ylim(scene.grid.edges[0][0], scene.grid.edges[0][-1])
             ax.set_aspect("equal")
@@ -634,66 +633,142 @@ def build(scene: Scene, *, title: str, subtitle: str):
                 ax.set_ylabel(f"{FIELD_LABEL[f]}\n{AXIS_LABEL[vert]}")
         bars.append((_colorbar(fig, axes[row, :], f), f))
     style.suptitle(fig, title)
+    aspect = scene.grid.span(0) / scene.grid.span(1)
     _legend(fig, scene)
-    fit_figure(fig, axes, scene.grid.span(0) / scene.grid.span(1), subtitle)
+    fit_figure(fig, axes, aspect, title, subtitle)
     fig.canvas.draw()
     for cb, f in bars:
         colorbar_ticks(cb, f, cb.ax.get_position().height * fig.get_figheight())
     return fig, record
 
 
-def fit_figure(fig, axes, aspect: float, subtitle: str, *, iterations: int = 6, tol_in: float = 0.02) -> None:
-    """Size the figure to its 1:1 panels, then place the subtitle: the height grows (to :data:`FIG_H_MAX`) until the
-    panels fill their columns, else the width shrinks to them; the subtitle is wrapped to the width and placed again
-    after every change, since it moves the panels."""
+def fit_figure(fig, axes, aspect: float, title: str, subtitle: str, *, iterations: int = 20,
+               tol_in: float = 0.005, settle: int = 2):
+    """Size the figure to its 1:1 panels, then place the subtitle (returned): the height grows (to
+    :data:`FIG_H_MAX`) until the panels fill their columns, else the width shrinks to them (to :data:`MIN_FIG_W`);
+    the title and the subtitle are wrapped to the width and placed again after every change, since they move the
+    panels, and the column titles take two lines once one is wider than its panel.
+
+    Constrained layout measures a panel's labels where its fixed-aspect box was drawn last, so a box narrower than
+    its slot leaves the next layout a stale margin: the layout is drawn ``settle`` more times at every size, the
+    height steps by the slope it is measured to have, and once a height that is too short and one that is tall
+    enough bracket the fit, a step is taken only well inside the bracket and it is bisected otherwise, ending on the
+    tall one, where the boxes fill their columns and every horizontal margin is measured where it is drawn. A height
+    measured too short at or above the tall one voids it (the layout's history, not the height, decided it), and a
+    bracketed fit ends only on a height measured tall enough."""
     engine = fig.get_layout_engine()
+    slope, last = 0.5, None                       # d(slot height)/d(figure height): two rows, until measured
+    lo = hi = None                                # at this width: a height found too short, and one tall enough
+    split = False                                 # the column titles on two lines, once (never back: no flip-flop)
     for i in range(iterations):
+        fig._suptitle.set_text(wrap(title, fig.get_figwidth(), TITLE_CHAR_IN))
         sub = style.subtitle(fig, wrap(subtitle, fig.get_figwidth()))
+        for _ in range(settle):
+            fig.canvas.draw()
         w, h = fig.get_size_inches()
+        if not split and i < iterations - 1 and _titles_too_wide(fig, axes):
+            split = True
+            for c, r in enumerate(READOUTS):
+                axes[0, c].set_title(column_title(r, two_lines=True), fontsize=style.LABEL_PT)
+            lo = hi = last = None                 # taller titles: the heights found so far no longer bracket it
+            sub.remove()
+            engine.set(rect=(0.0, 0.0, 1.0, 1.0))
+            continue
         cell = axes[0, 0].get_position(original=True)
         cw, ch = cell.width * w, cell.height * h
-        new_h = min(FIG_H_MAX, h + 2.0 * (cw * aspect - ch))
-        new_w = w
-        if h + 2.0 * (cw * aspect - ch) > FIG_H_MAX:
-            ch2 = ch + 0.5 * (new_h - h)
-            new_w = w - 3.0 * (cw - ch2 / aspect)
-        if (abs(new_h - h) < tol_in and abs(new_w - w) < tol_in) or i == iterations - 1:
-            return
+        if last is not None and abs(last[0] - w) < 1e-9 and abs(h - last[1]) > 1e-6:
+            slope = min(1.0, max(0.2, (ch - last[2]) / (h - last[1])))
+        last = (w, h, ch)
+        tall = ch >= cw * aspect
+        if not tall:
+            lo = h if lo is None else max(lo, h)
+            if hi is not None and hi <= lo:
+                hi = None                         # found tall enough there from another layout: not a bracket
+        else:
+            hi = h if hi is None else min(hi, h)
+        # never a height the room alone would fill: a guard against a step through zero
+        new_w, new_h = w, max(ROOM_H, h + (cw * aspect - ch) / slope)
+        if new_h > FIG_H_MAX:
+            ch2 = ch + slope * (FIG_H_MAX - h)
+            new_w, new_h = max(MIN_FIG_W, w - NCOL * (cw - ch2 / aspect)), FIG_H_MAX
+        if new_w != w:
+            lo = hi = None                        # a new width: the heights found so far no longer bracket it
+        elif lo is not None and hi is not None:
+            # a step that lands near either end shrinks the bracket too little (the layout's hysteresis can leave a
+            # jump, not a root, between them): it is bisected instead, so the bracket always halves
+            margin = 0.1 * (hi - lo)
+            new_h = hi if hi - lo < tol_in else new_h if lo + margin < new_h < hi - margin else 0.5 * (lo + hi)
+        # once bracketed, end on the tall side, measured tall enough, where the boxes fill their columns
+        at_hi = lo is None or hi is None or (tall and h >= hi - 1e-9)
+        if at_hi and abs(new_h - h) < tol_in and abs(new_w - w) < tol_in:
+            return sub
+        if i == iterations - 1:
+            LOG.warning("fit_figure: no fit within %d iterations at %.3f × %.3f in (panel %.3f × %.3f in, aspect "
+                        "%.3f)", iterations, w, h, cw, ch, aspect)
+            return sub
         sub.remove()
         engine.set(rect=(0.0, 0.0, 1.0, 1.0))
         fig.set_size_inches(new_w, new_h)
+    return sub
 
 
-def wrap(text: str, width_in: float) -> str:
-    """``text`` wrapped to a figure ``width_in`` wide at the subtitle's size (paragraphs split on newlines)."""
+def _titles_too_wide(fig, axes) -> bool:
+    """Whether a column title is wider than its panel (as last drawn), so that it would meet its neighbour. The deck's
+    style sets a title at the left (``axes.titlelocation``), not in ``ax.title``: every title position is measured."""
+    r = fig.canvas.get_renderer()
+    tol = style.OVERLAP_TOLERANCE_PT * fig.dpi / 72.0
+    return any(t is not None and t.get_text() and t.get_window_extent(r).width > ax.get_window_extent(r).width + tol
+               for ax in axes[0, :]
+               for t in (ax.title, getattr(ax, "_left_title", None), getattr(ax, "_right_title", None)))
+
+
+def column_title(readout: str, *, two_lines: bool = False) -> str:
+    """A column's title, its network named as F1 and F7 name it; on two lines after its first ", " if asked."""
+    head, sep, tail = COLUMN_TITLE[readout].partition(", ")
+    return f"{head},\n{tail}" if two_lines and sep else COLUMN_TITLE[readout]
+
+
+def legend_label(text: str) -> str:
+    """A legend entry for the column at the panels' right: one longer than :data:`LEGEND_WRAP` characters is
+    broken after its first ": " or ", "."""
+    if len(text) <= LEGEND_WRAP:
+        return text
+    for sep in (": ", ", "):
+        head, found, tail = text.partition(sep)
+        if found:
+            return f"{head}{found.rstrip()}\n{tail}"
+    return text
+
+
+def wrap(text: str, width_in: float, char_in: float = SUBTITLE_CHAR_IN) -> str:
+    """``text`` wrapped to a figure ``width_in`` wide at the subtitle's size, or at ``char_in`` inches a character
+    (paragraphs split on newlines)."""
     import textwrap
 
-    chars = max(40, int((width_in - 0.25) / SUBTITLE_CHAR_IN))
+    chars = max(40, int((width_in - 0.25) / char_in))
     return "\n".join(textwrap.fill(par, chars, break_on_hyphens=False) for par in text.split("\n"))
 
 
 def _legend(fig, scene: Scene) -> None:
     handles, labels = [], []
-    if scene.view == "xz":
-        for r in ("hw1", "epic7"):
-            handles.append(Line2D([], [], path_effects=CASING, **SEAM_STYLE[r]))
-            labels.append(SEAM_LABEL[r])
-        handles.append(Line2D([], [], path_effects=CASING, **FACE_STYLE))
-        labels.append(FACE_LABEL if scene.info.get("depth", {}).get("back_face_drawn", True) else FACE_LABEL_FRONT)
-        if scene.axes_lines:
-            handles.append(Line2D([], [], path_effects=CASING, **AXIS_STYLE))
-            labels.append(AXIS_LABEL_PAIR)
-    else:
-        handles.append(Line2D([], [], linestyle="none", marker="+", markersize=10, markeredgewidth=1.5,
-                              color=style.INK))
-        labels.append(ORIGIN_LABEL)
-    style.legend_below(fig, handles, labels, ncol=min(2, len(labels)))
+    for r in READOUTS:
+        handles.append(Line2D([], [], path_effects=CASING, **SEAM_STYLE[r]))
+        labels.append(SEAM_LABEL[r])
+    handles.append(Line2D([], [], path_effects=CASING, **FACE_STYLE))
+    labels.append(FACE_LABEL if scene.info.get("depth", {}).get("back_face_drawn", True) else FACE_LABEL_FRONT)
+    if scene.axes_lines:
+        handles.append(Line2D([], [], path_effects=CASING, **AXIS_STYLE))
+        labels.append(AXIS_LABEL_PAIR)
+    fig.legend(handles, [legend_label(t) for t in labels], loc="outside right center", ncol=1, frameon=False,
+               fontsize=style.LEGEND_PT)
 
 
 # ------------------------------------------------------------------------------------------------- texts --
 
 def _view_name(view: str) -> str:
-    return "u–w" if view == "xz" else "u–v"
+    if view != "xz":
+        raise ValueError(f"view {view!r}: F8 draws the u–w view (xz) only")
+    return "u–w"
 
 
 def colour_note(scene: Scene) -> str:
@@ -727,15 +802,12 @@ def single_subtitle(scene: Scene, ctx: SingleContext) -> str:
         first = (f"Event {p['event']}, shower {p['shower']}: p = {p['p']:.1f} GeV/c, θ = {p['theta_deg']:.2f}°, the "
                  f"most typical contained shower of {lo:g}–{hi:g} GeV/c and θ {t0:g}–{t1:g}°. Local frame: moved to "
                  f"P₀, {frame}")
-    if scene.view == "xz":
-        if scene.kind == "single":
-            second = (f"Layer planes tilt by θ in this frame: boundaries drawn at "
-                      f"θ = {math.degrees(scene.theta):.0f}°, each shower's own within "
-                      f"{scene.info['seam_offset_mm']:.0f} mm.")
-        else:
-            second = "Layer planes tilt by θ in this frame; the boundaries are this shower's own."
+    if scene.kind == "single":
+        second = (f"Layer planes tilt by θ in this frame: boundaries drawn at "
+                  f"θ = {math.degrees(scene.theta):.0f}°, each shower's own within "
+                  f"{scene.info['seam_offset_mm']:.0f} mm.")
     else:
-        second = "Summed over the depth, so no layer boundary can be drawn in this view."
+        second = "Layer planes tilt by θ in this frame; the boundaries are this shower's own."
     return f"{first} {second} {colour_note(scene)}"
 
 
@@ -764,8 +836,8 @@ def add_numbers(nb: numbers.Numbers, scene: Scene, record: dict, stem: str) -> N
            info=_jsonable(scene.info), species=sp)
     for f in FIELDS:
         nb.add(SLIDE, f"{base}.peak.{f}", f"{stem}: {FIELD_LABEL[f]} row peak |value| per bin", scene.peaks[f] * 1e3,
-               unit=" MeV", definition="the largest |Σ CAM · E| of a 20 × 20 mm bin over the row's three readouts "
-               "(per shower for a mean); the row's colours are relative to it.", species=sp)
+               unit=" MeV", definition="the largest |Σ CAM · E| of a 20 × 20 mm bin over the row's readouts (hw#1 "
+               "and ePIC 7; per shower for a mean); the row's colours are relative to it.", species=sp)
         for r in READOUTS:
             b = scene.beyond[(f, r)]
             nb.add(SLIDE, f"{base}.not_drawn.{f}.{r}", f"{stem}: {FIELD_LABEL[f]}, {r}: bins below the floor",
@@ -805,13 +877,12 @@ def make(sp: aggregates.Species, out_dir: Path, nb: numbers.Numbers, bin_gev: fl
     sctx = single_context(sp, sel)
     for net in SINGLE_NETWORKS:
         for event in (False, True):
-            for view in ("xz", "xy"):
-                sc = single_scene(sctx, net, view, event=event)
-                fig, rec = build(sc, title=single_title(sc), subtitle=single_subtitle(sc, sctx))
-                stem = f"f8_{sp.name}_single_{net}{'_event' if event else ''}_{view}"
-                paths += style.save(fig, out, stem)
-                add_numbers(nb, sc, rec, stem)
-                LOG.info("%s: %s", stem, {k: v for k, v in sc.info.items() if k in ("seam_offset_mm", "window")})
+            sc = single_scene(sctx, net, "xz", event=event)
+            fig, rec = build(sc, title=single_title(sc), subtitle=single_subtitle(sc, sctx))
+            stem = f"f8_{sp.name}_single_{net}{'_event' if event else ''}_xz"
+            paths += style.save(fig, out, stem)
+            add_numbers(nb, sc, rec, stem)
+            LOG.info("%s: %s", stem, {k: v for k, v in sc.info.items() if k in ("seam_offset_mm", "window")})
     stem = f"f8_{sp.name}_pair_xz"
     try:
         pctx = pair_context(sp, sel)

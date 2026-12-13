@@ -1,7 +1,7 @@
 """The deck builder: the draft's slides with this package's figures in place of the old ones.
 
 Needs the Keynote draft at the repository root and a set of figures: the full run's by default
-(data/dev/scratch_ai4eic/h200/{out_full3,full2,f2_full2}); AI4EIC_DECK_FIGURES, AI4EIC_DECK_AGG and AI4EIC_DECK_F2
+(data/dev/scratch_ai4eic/h200/{out_full5,full2,f2_full2}); AI4EIC_DECK_FIGURES, AI4EIC_DECK_AGG and AI4EIC_DECK_F2
 name others. Skipped where any is absent, or PyMuPDF is: the draft is not in the repository, and the figures are
 made by plot.py and render_dframe.py.
 """
@@ -26,7 +26,7 @@ from synth_helper import PACKAGE_ROOT  # noqa: E402
 REPO = PACKAGE_ROOT.parents[1]
 DRAFT = REPO / "CalorimeterAIDukeNovitzky_draft.pdf"
 RUN = REPO / "data" / "dev" / "scratch_ai4eic" / "h200"
-FIGURES = Path(os.environ.get("AI4EIC_DECK_FIGURES", RUN / "out_full3"))
+FIGURES = Path(os.environ.get("AI4EIC_DECK_FIGURES", RUN / "out_full5"))
 AGG = Path(os.environ.get("AI4EIC_DECK_AGG", RUN / "full2"))
 F2 = Path(os.environ.get("AI4EIC_DECK_F2", RUN / "f2_full2"))
 
@@ -45,17 +45,18 @@ if str(DECK_DIR) not in sys.path:
 import build_deck as bd  # noqa: E402
 import pdfstream  # noqa: E402
 
-N_PAGES = 32
+N_PAGES = 30
 #: New-deck positions of the slides that show one of this package's figures.
-FIGURE_PAGES = {6, 10, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 27, 28, 29, 30, 31, 32}
+FIGURE_PAGES = {6, 10, 11, 12, 14, 15, 16, 17, 18, 19, 20, 25, 26, 27, 28, 29, 30}
 #: New-deck position -> draft page, for the slides taken from the draft.
-FROM_DRAFT = {**{n: n for n in range(1, 10)}, 15: 10, 16: 11, 17: 12, 18: 13, 19: 14,
-              22: 15, 23: 16, 24: 17, 25: 18, 26: 19}
-#: The new slides of F8, by position.
-F8_PAGES = {11: "f8/f8_pion_single_energy_xz.pdf", 12: "f8/f8_pion_single_energy_xy.pdf",
-            13: "f8/f8_pion_single_angle_xz.pdf", 14: "f8/f8_pion_single_angle_xy.pdf",
-            21: "f8/f8_pion_pair_xz.pdf", 31: "f8/f8_pion_single_energy_event_xz.pdf",
-            32: "f8/f8_pion_single_angle_event_xz.pdf"}
+FROM_DRAFT = {**{n: n for n in range(1, 10)}, 13: 10, 14: 11, 15: 12, 16: 13, 17: 14,
+              20: 15, 21: 16, 22: 17, 23: 18, 24: 19}
+#: The new slides of F8, by position: the u–w view only (Martin, 2026-12-13: no transverse view).
+F8_PAGES = {11: "f8/f8_pion_single_energy_xz.pdf", 12: "f8/f8_pion_single_angle_xz.pdf",
+            19: "f8/f8_pion_pair_xz.pdf", 29: "f8/f8_pion_single_energy_event_xz.pdf",
+            30: "f8/f8_pion_single_angle_event_xz.pdf"}
+#: The F3 slide: its middle card shows D 100–200 mm, the draft's label "20-50mm" set anew to match.
+F3_PAGE = 15
 NOTE_6 = "Above: all showers, contained and leaking"
 
 
@@ -104,12 +105,25 @@ def test_plan_is_the_slide_plan():
     assert {i + 1 for i, e in enumerate(bd.PLAN) if e.get("figures")} == FIGURE_PAGES
     new = {i + 1: e["new"] for i, e in enumerate(bd.PLAN) if "new" in e}
     assert new[10] == "Energy, position and angle against particle energy"
-    assert new[20] == "Which layers matter for two nearby showers"
-    assert sorted(new) == [10, 11, 12, 13, 14, 20, 21, *range(27, 33)]
-    assert all(new[n].startswith("Backup: ") for n in range(27, 33))
+    assert new[18] == "Which layers matter for two nearby showers"
+    assert sorted(new) == [10, 11, 12, 18, 19, *range(25, 31)]
+    assert all(new[n].startswith("Backup: ") for n in range(25, 31))
+    assert not any("transverse" in title for title in new.values())
     f8 = {i + 1: f["file"] for i, e in enumerate(bd.PLAN) for f in e.get("figures", []) if f["file"].startswith("f8/")}
     assert f8 == F8_PAGES
-    assert [n["text"] for e in bd.PLAN for n in e.get("notes", [])] == [NOTE_6] and bd.PLAN[5].get("notes")
+    notes = {i + 1: [n["text"] for n in e["notes"]] for i, e in enumerate(bd.PLAN) if e.get("notes")}
+    assert notes == {6: [NOTE_6], **{n: list(bd.F8_NOTE) for n in F8_PAGES}}
+    f3 = bd.PLAN[F3_PAGE - 1]
+    assert f3.get("draft") == 12 and f3["retext"] == [{"old": "20-50mm", "new": "100-200mm"}]
+    assert [f["file"] for f in f3["figures"]] == [f"f3/f3_proton_{c}.svg" for c in ("d0-20", "d100-200", "d500-1000")]
+
+
+def test_the_f8_note_says_the_summed_readouts_are_separate_models():
+    """Martin, 2026-12-13: the hw#1 and ePIC 7 maps differ from the 60-layer network's because they are separate
+    models, and summing the layers moved their attention."""
+    text = " ".join(bd.F8_NOTE)
+    for words in ("hw#1", "ePIC 7", "separate models", "60 layers", "attention", "aggregated channels"):
+        assert words in text
 
 
 def test_new_text_is_plain_english_with_no_ascii_minus():
@@ -182,7 +196,7 @@ def test_fidelity_to_the_draft(synthetic_deck):
     untouched = [by_page[n]["masked_share"] for n in range(1, 10) if n != 6]
     assert untouched == [0.0] * 8, "pages 1 to 5 and 7 to 9 keep their figures and their numbers"
     # A slide that only changes its number masks the number alone.
-    assert all(by_page[n]["masked_share"] < 0.005 for n in (15, 23, 24, 25, 26))
+    assert all(by_page[n]["masked_share"] < 0.005 for n in (13, 21, 22, 23, 24))
 
 
 def test_untouched_pages_keep_their_content_streams(synthetic_deck):
@@ -197,15 +211,73 @@ def test_old_figure_text_is_gone_and_slide_text_is_kept(synthetic_deck):
     with pymupdf.open(DRAFT) as draft, pymupdf.open(result.out) as deck:
         assert any(page.search_for("Moriczka") for page in draft), "the draft no longer holds the word"
         assert not any(page.search_for("Moriczka") for page in deck)
-        kept = {16: ["4.3%", "34%", "share a tower"], 17: ["0-20mm", "20-50mm", "500-1000mm", "Closer shower",
+        kept = {14: ["4.3%", "34%", "share a tower"], 15: ["0-20mm", "500-1000mm", "Closer shower",
                                                            "Better resolution"],
-                22: ["By applying a more data-driven summing"]}
+                20: ["By applying a more data-driven summing"]}
         for position, texts in kept.items():
             words = " ".join(deck[position - 1].get_text().split())
             before = " ".join(draft[FROM_DRAFT[position] - 1].get_text().split())
             for text in texts:
                 assert text in before, f"the draft's page {FROM_DRAFT[position]} no longer reads {text!r}"
                 assert text in words, f"page {position} lost {text!r}"
+        words = " ".join(deck[F3_PAGE - 1].get_text().split())
+        assert "20-50mm" in " ".join(draft[11].get_text().split()) and "20-50mm" not in words
+        assert "100-200mm" in words
+
+
+def _label(page, text: str) -> tuple[dict, tuple]:
+    """The one span reading ``text`` and the smallest filled rectangle around its centre."""
+    spans = [s for b in page.get_text("dict")["blocks"] for line in b.get("lines", []) for s in line["spans"]
+             if s["text"].strip() == text]
+    assert len(spans) == 1, text
+    x0, y0, x1, y1 = spans[0]["bbox"]
+    cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+    boxes = [tuple(d["rect"]) for d in page.get_drawings() if d.get("fill") is not None
+             and d["rect"].x0 <= cx <= d["rect"].x1 and d["rect"].y0 <= cy <= d["rect"].y1
+             and d["rect"].width < 400]
+    assert boxes, text
+    return spans[0], min(boxes, key=lambda r: (r[2] - r[0]) * (r[3] - r[1]))
+
+
+def test_the_f3_middle_label_is_set_anew_in_its_box(synthetic_deck):
+    """The draft's "20-50mm" label reads "100-200mm": the draft's font and size, centred on the box's old centre,
+    the box as much wider than the text as the draft's labels are."""
+    result, _ok, _rows = synthetic_deck
+    with pymupdf.open(DRAFT) as draft, pymupdf.open(result.out) as deck:
+        old_span, old_box = _label(draft[11], "20-50mm")
+        new_span, new_box = _label(deck[F3_PAGE - 1], "100-200mm")
+        kept_span, kept_box = _label(deck[F3_PAGE - 1], "0-20mm")
+    assert new_span["font"] == old_span["font"] and new_span["size"] == pytest.approx(old_span["size"])
+    assert new_span["color"] == old_span["color"]
+    margin = (old_box[2] - old_box[0]) - (old_span["bbox"][2] - old_span["bbox"][0])
+    assert (new_box[2] - new_box[0]) - (new_span["bbox"][2] - new_span["bbox"][0]) == pytest.approx(margin, abs=0.5)
+    assert (new_box[0] + new_box[2]) / 2 == pytest.approx(960.0, abs=0.5)      # the move's centre
+    assert (new_span["bbox"][0] + new_span["bbox"][2]) / 2 == pytest.approx((new_box[0] + new_box[2]) / 2, abs=0.5)
+    assert new_box[1] == pytest.approx(kept_box[1], abs=0.01) and new_box[3] == pytest.approx(kept_box[3], abs=0.01)
+    report = result.pages[F3_PAGE - 1]
+    assert "20-50mm" in report.removed_text
+    assert any("'20-50mm' as '100-200mm'" in c for c in report.changes)
+
+
+def test_the_f8_slides_carry_the_disclaimer_under_the_figure(synthetic_deck):
+    result, _ok, _rows = synthetic_deck
+    with pymupdf.open(result.out) as deck:
+        for position in F8_PAGES:
+            page = deck[position - 1]
+            report = result.pages[position - 1]
+            (_name, figure), = report.figures
+            tops = []
+            for text in bd.F8_NOTE:
+                spans = [s for b in page.get_text("dict")["blocks"] for line in b.get("lines", [])
+                         for s in line["spans"] if s["text"].strip() == text]
+                assert len(spans) == 1, (position, text)
+                x0, y0, x1, y1 = spans[0]["bbox"]
+                assert spans[0]["size"] >= 22.0 and (x0 + x1) / 2 == pytest.approx(960.0, abs=1.0)
+                assert bd.contrast_on_white("#{:06X}".format(spans[0]["color"])) >= 4.5
+                assert y0 >= figure[3] - 1.0, (position, "the note lies over the figure")
+                assert y1 <= bd.PAGE_SIZE[1] - bd.NUMBER_BAND, (position, "the note reaches the page number band")
+                tops.append(y0)
+            assert tops == sorted(tops)
 
 
 def test_new_slides_carry_title_logo_and_figure(synthetic_deck):
@@ -313,7 +385,8 @@ def _figures_without(tmp_path: Path, missing: str) -> Path:
     return root
 
 
-@pytest.mark.parametrize("missing", ["f7/f7_grid.pdf", "f3/f3_proton_d20-50.svg", "f2/proton/f2_proton_close_xz.png"])
+@pytest.mark.parametrize("missing", ["f7/f7_grid.pdf", "f3/f3_proton_d100-200.svg",
+                                     "f2/proton/f2_proton_close_xz.png"])
 def test_a_missing_figure_is_an_error_naming_the_file(tmp_path, missing):
     figures = _figures_without(tmp_path, missing)
     out = tmp_path / "deck.pdf"
@@ -364,6 +437,83 @@ def test_a_note_over_the_slide_a_figure_or_off_the_page_is_refused(tmp_path):
         with pytest.raises(bd.DeckError, match=refusal):
             bd.build(DRAFT, FIGURES, F2, AGG, out, plan=_plan_with_note(**where))
         assert not out.exists(), "nothing is written when a note is refused"
+
+
+def test_a_retext_of_a_text_the_draft_lacks_is_refused(tmp_path):
+    plan = copy.deepcopy(bd.PLAN)
+    plan[F3_PAGE - 1]["retext"] = [{"old": "30-60mm", "new": "100-200mm"}]
+    out = tmp_path / "deck.pdf"
+    with pytest.raises(bd.DeckError, match="0 text blocks read '30-60mm'"):
+        bd.build(DRAFT, FIGURES, F2, AGG, out, plan=plan)
+    assert not out.exists()
+
+
+@pytest.mark.parametrize("retext, message", [
+    ({"old": "20-50mm", "new": "100#200mm"}, "has no glyph for"),          # the draft's subset lacks '#'
+    ({"old": "12", "new": "13"}, "no box lies around the text '12'"),      # the page number stands in no box
+    ({"old": "20-50mm", "new": " "}, "sets no text"),
+    ({"old": "20-50mm", "new": "0" * 110}, "would take its box off the page"),     # about 2,100 pt wide
+    # about 1,150 pt wide: on the page, but over the moved neighbours "0-20mm" and "500-1000mm"
+    ({"old": "20-50mm", "new": "0" * 60}, "would reach over"),
+])
+def test_a_retext_the_draft_cannot_carry_is_refused(tmp_path, retext, message):
+    plan = copy.deepcopy(bd.PLAN)
+    plan[F3_PAGE - 1]["retext"] = [retext]
+    out = tmp_path / "deck.pdf"
+    with pytest.raises(bd.DeckError, match=message):
+        bd.build(DRAFT, FIGURES, F2, AGG, out, plan=plan)
+    assert not out.exists()
+
+
+def _f3_label():
+    """A builder on the draft, the F3 slide's draft index and stream, and the parsed stream's '20-50mm' text block."""
+    builder = bd.Builder(DRAFT, FIGURES, F2, False, bd.PLAN)
+    index = bd.PLAN[F3_PAGE - 1]["draft"] - 1
+    _xref, data = builder._stream(index)
+    parsed = pdfstream.parse(data, builder.height)
+    block = next(b for b in parsed.texts if b.text.strip() == "20-50mm")
+    return builder, index, data, parsed, block
+
+
+def _matrix_edit(parsed, block, operand: int, scale: float, add: float) -> tuple:
+    """An edit setting one of the label's six Tm operands to value * scale + add."""
+    tm = next(i for i, t in enumerate(parsed.tokens) if block.start <= t.start and t.end <= block.end
+              and t.kind == "op" and t.value == b"Tm")
+    token = parsed.tokens[tm - 6 + operand]
+    return token.start, token.end, pdfstream.number(token.value * scale + add)
+
+
+def _box_right_to_left(builder, parsed, block) -> list:
+    """Edits drawing the label's filled box from its right edge leftwards: the same rectangle, a negative width."""
+    ox, oy = block.origin
+    boxes = [p for p in parsed.paints if p.op in (b"f", b"f*") and not p.clip and p.bbox is not None
+             and p.bbox[0] <= ox <= p.bbox[2] and p.bbox[1] <= oy <= p.bbox[3]
+             and builder._rect_tokens(parsed, p) is not None]
+    box = min(boxes, key=lambda p: (p.bbox[2] - p.bbox[0]) * (p.bbox[3] - p.bbox[1]))
+    x, _y, w, _h = builder._rect_tokens(parsed, box)
+    return [(x.start, x.end, pdfstream.number(x.value + w.value)), (w.start, w.end, pdfstream.number(-w.value))]
+
+
+@pytest.mark.parametrize("edit, message", [
+    ("offset", "not set by one unskewed, evenly scaled matrix"),
+    ("uneven", "not set by one unskewed, evenly scaled matrix"),
+    ("leftwards", "is not drawn left to right"),
+])
+def test_retext_refuses_a_label_it_could_not_set_in_place(edit, message):
+    """The new block is set by ``size 0 0 size 0 0 Tm`` and the box's tokens take page points: a label set any other
+    way is refused, never set somewhere else or stretched. The draft is edited in memory only."""
+    builder, index, data, parsed, block = _f3_label()
+    try:
+        edits = {"offset": lambda: [_matrix_edit(parsed, block, 4, 1.0, 5.0)],
+                 "uneven": lambda: [_matrix_edit(parsed, block, 3, 1.2, 0.0)],
+                 "leftwards": lambda: _box_right_to_left(builder, parsed, block)}[edit]()
+        report = bd.PageReport(F3_PAGE, f"draft {index + 1}", index + 1)
+        retext = [{"old": "20-50mm", "new": "100-200mm"}]
+        builder._retext(index, data, retext, report)                       # the draft as it is: accepted
+        with pytest.raises(bd.DeckError, match=message):
+            builder._retext(index, pdfstream.splice(data, edits), retext, report)
+    finally:
+        builder.doc.close()
 
 
 def test_cli_builds_and_checks(tmp_path, capsys):

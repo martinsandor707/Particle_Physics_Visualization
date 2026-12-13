@@ -52,6 +52,9 @@ import pdfstream  # noqa: E402
 #       "move":    marks kept and moved: {"region": rect, "center": (x, y)} everything inside rect, to a new centre;
 #                  {"text": s, "to": (x, y)} one text block, to a new top-left corner;
 #       "draw":    {"arrow": (x0, y0, x1, y1)} an arrow in the draft's style, tip at (x1, y1);
+#       "retext":  {"old": s, "new": t} the one text block reading s set as t in its own font, size and colour,
+#                  centred where s was (after any move); the box filled behind it and the clip around it widen
+#                  or narrow with it, keeping their margins;
 #   {"new": title} a new slide in the look of TEMPLATE_PAGE;
 #   "figures":     {"file": path under --figures (or --f2 with "root": "f2"), "box": rect, "anchor": where in the
 #                  box the figure sits once fitted with its aspect ratio kept: c, n, s, e, w};
@@ -73,6 +76,13 @@ NOTE_COLOUR = "#68706D"                 # the draft's caption grey (slide 6: "Lo
 
 FULL = (60.0, 170.0, 1860.0, 940.0)     # the figure area of a slide that holds one figure and nothing else
 
+#: Under every F8 figure (Martin, 2026-12-13): the summed readouts' networks are not the 60-layer network.
+F8_NOTE = ("Note: hw#1 and ePIC 7 are separate models from the original network on 60 layers, each trained on its "
+           "own channels.",
+           "Their attention differs from that network's because the aggregated channels moved it.")
+F8_BOX = (60.0, 170.0, 1860.0, 890.0)   # FULL, shortened for the note's two lines
+F8_NOTES = [{"text": text, "x": 960.0, "y": 900.0 + 36.0 * i, "align": "center"} for i, text in enumerate(F8_NOTE)]
+
 PLAN = [
     {"draft": 1}, {"draft": 2}, {"draft": 3}, {"draft": 4}, {"draft": 5},
     {"draft": 6,                        # AI beats the simple energy sum: the left plot only
@@ -83,13 +93,9 @@ PLAN = [
     {"new": "Energy, position and angle against particle energy",
      "figures": [{"file": "f7/f7_grid.pdf", "box": (60.0, 156.0, 1860.0, 952.0)}]},
     {"new": "Single pion: where the energy network looks",
-     "figures": [{"file": "f8/f8_pion_single_energy_xz.pdf", "box": FULL}]},
-    {"new": "Single pion, energy network: the transverse view",
-     "figures": [{"file": "f8/f8_pion_single_energy_xy.pdf", "box": FULL}]},
+     "figures": [{"file": "f8/f8_pion_single_energy_xz.pdf", "box": F8_BOX}], "notes": F8_NOTES},
     {"new": "Single pion: where the angle network looks",
-     "figures": [{"file": "f8/f8_pion_single_angle_xz.pdf", "box": FULL}]},
-    {"new": "Single pion, angle network: the transverse view",
-     "figures": [{"file": "f8/f8_pion_single_angle_xy.pdf", "box": FULL}]},
+     "figures": [{"file": "f8/f8_pion_single_angle_xz.pdf", "box": F8_BOX}], "notes": F8_NOTES},
     {"draft": 10},
     {"draft": 11,                       # Separating two showers: the far and the close pair, entry above lateral
      "remove": [{"image": (28.5, 101.0, 465.0, 737.7)}, {"image": (511.7, 221.7, 961.3, 858.3)}],
@@ -105,13 +111,14 @@ PLAN = [
                 {"image": (761.2, 655.8, 1914.3, 1045.8)},
                 {"vector": (100.0, 520.0, 575.0, 995.0)}, {"vector": (1240.0, 150.0, 1872.0, 615.0)}],
      "move": [{"region": (419.0, 223.5, 573.0, 288.7), "center": (332.0, 272.0)},       # 0-20mm
-              {"region": (922.4, 507.6, 1095.3, 572.7), "center": (960.0, 272.0)},      # 20-50mm
+              {"region": (922.4, 507.6, 1095.3, 572.7), "center": (960.0, 272.0)},      # 20-50mm, set as 100-200mm
               {"region": (1186.4, 784.5, 1419.3, 849.7), "center": (1588.0, 272.0)},    # 500-1000mm
               {"text": "Closer shower", "to": (450.0, 802.0)},
               {"text": "Better resolution", "to": (1133.0, 802.0)}],
+     "retext": [{"old": "20-50mm", "new": "100-200mm"}],    # F3's middle class (Martin, 2026-12-13)
      "draw": [{"arrow": (420.0, 845.0, 60.0, 845.0)}, {"arrow": (1500.0, 845.0, 1860.0, 845.0)}],
      "figures": [{"file": "f3/f3_proton_d0-20.svg", "box": (24.0, 308.0, 640.0, 719.0)},
-                 {"file": "f3/f3_proton_d20-50.svg", "box": (652.0, 308.0, 1268.0, 719.0)},
+                 {"file": "f3/f3_proton_d100-200.svg", "box": (652.0, 308.0, 1268.0, 719.0)},
                  {"file": "f3/f3_proton_d500-1000.svg", "box": (1280.0, 308.0, 1896.0, 719.0)}]},
     {"draft": 13,                       # 13 channels out of 60 layers: the landscape
      "remove": [{"image": (780.0, 400.0, 1738.0, 859.8)}],
@@ -123,7 +130,7 @@ PLAN = [
     {"new": "Which layers matter for two nearby showers",
      "figures": [{"file": "f5/f5_pion.pdf", "box": FULL}]},
     {"new": "Two pions: where the segmentation network looks",
-     "figures": [{"file": "f8/f8_pion_pair_xz.pdf", "box": FULL}]},
+     "figures": [{"file": "f8/f8_pion_pair_xz.pdf", "box": F8_BOX}], "notes": F8_NOTES},
     {"draft": 15,                       # Results from summing: the figure is vector marks in the page itself
      "remove": [{"vector": (156.6, 130.0, 1734.2, 848.8)}, {"text": "Moriczka"}],
      "figures": [{"file": "f6/f6_pion.pdf", "box": (150.0, 150.0, 1770.0, 806.0)}],
@@ -139,9 +146,9 @@ PLAN = [
     {"new": "Backup: results from summing, two electrons",
      "figures": [{"file": "f6/f6_electron.pdf", "box": FULL}]},
     {"new": "Backup: one pion, energy network",
-     "figures": [{"file": "f8/f8_pion_single_energy_event_xz.pdf", "box": FULL}]},
+     "figures": [{"file": "f8/f8_pion_single_energy_event_xz.pdf", "box": F8_BOX}], "notes": F8_NOTES},
     {"new": "Backup: one pion, angle network",
-     "figures": [{"file": "f8/f8_pion_single_angle_event_xz.pdf", "box": FULL}]},
+     "figures": [{"file": "f8/f8_pion_single_angle_event_xz.pdf", "box": F8_BOX}], "notes": F8_NOTES},
 ]
 
 # ============================================================================================================
@@ -163,6 +170,7 @@ class PageReport:
     placed: list = field(default_factory=list)         # rectangles of everything the build put on the slide
     figures: list = field(default_factory=list)        # (file, fitted rectangle)
     removed_text: list = field(default_factory=list)
+    retexted: list = field(default_factory=list)       # (new text, its clip before, after) of every label set anew
     label: tuple | None = None
 
 
@@ -520,6 +528,115 @@ class Builder:
                 raise DeckError(f"draft page {n}: the plan's move {spec} names no region or text")
         return pdfstream.splice(data, edits)
 
+    def _rect_tokens(self, parsed: pdfstream.Parsed, paint: pdfstream.Paint) -> list | None:
+        """The x, y, w and h tokens of a path that is one ``re`` (then ``W`` for a clip), else None."""
+        between = [t for t in parsed.tokens if paint.start <= t.start and t.end <= paint.op_start]
+        nums = [t for t in between if t.kind == "num"]
+        ops = [t.value for t in between if t.kind == "op"]
+        if len(nums) != 4 or ops not in ([b"re"], [b"re", b"W"]) or len(between) != 4 + len(ops):
+            return None
+        return nums
+
+    def _retext(self, index: int, data: bytes, specs: list, report: PageReport) -> bytes:
+        """Set a label's text anew in its own box: the draft's labels are a filled box, a clip a little larger and
+        a text block centred in the box, so the text is typeset in the draft's own font and kerning, re-centred on
+        the box's centre, and the box and its clip take the width the text gains, keeping their margins."""
+        page, n = self.doc[index], index + 1
+        parsed = pdfstream.parse(data, self.height)
+        fonts = deckfonts.page_fonts(page)
+        edits, expected = [], []
+        for spec in specs:
+            old, new = spec["old"], spec["new"]
+            if not new.strip():
+                raise DeckError(f"draft page {n}: the plan's retext of {old!r} sets no text")
+            hits = [b for b in parsed.texts if b.text.strip() == old]
+            if len(hits) != 1:
+                raise DeckError(f"draft page {n}: {len(hits)} text blocks read {old!r}, not one")
+            block = hits[0]
+            if block.frame is None or block.origin is None or len(block.shows) != 1:
+                raise DeckError(f"draft page {n}: the text {old!r} is not one plain string in a frame")
+            show = block.shows[0]
+            inner = [t.value for t in parsed.tokens if block.start <= t.start and t.end <= block.end
+                     and t.kind == "op"]
+            if any(op not in (b"BT", b"ET", b"Tm", b"Tf", b"TJ", b"Tj", b"Tc") for op in inner) or show.tc:
+                raise DeckError(f"draft page {n}: the text {old!r} sets more than a font, a matrix and a string")
+            if fonts.get(show.font, (None,))[0] != self.number_font.xref:
+                raise DeckError(f"draft page {n}: the text {old!r} is not set in the draft's Graphik-Regular")
+            # the new block is set at its frame's origin by ``size 0 0 size 0 0 Tm``, so the old one must be set so too
+            tms = [i for i, t in enumerate(parsed.tokens) if block.start <= t.start and t.end <= block.end
+                   and t.kind == "op" and t.value == b"Tm"]
+            operands = [t for t in parsed.tokens[tms[0] - 6:tms[0]]] if len(tms) == 1 else []
+            if (len(operands) != 6 or any(t.kind != "num" for t in operands)
+                    or any(abs(operands[i].value) > 1e-9 for i in (1, 2, 4, 5))
+                    or operands[0].value <= 0 or abs(operands[0].value - operands[3].value) > 1e-6):
+                raise DeckError(f"draft page {n}: the text {old!r} is not set by one unskewed, evenly scaled matrix "
+                                "at its frame's origin")
+            missing = self.number_font.missing(new)
+            if missing:
+                raise DeckError(f"draft page {n}: the draft's Graphik-Regular subset has no glyph for {missing!r}")
+            old_width = deckfonts.typeset(self.number_font, show.font, old, show.size, self.number_kerning, 0.0)[1]
+            new_block, new_width = deckfonts.typeset(self.number_font, show.font, new, show.size,
+                                                     self.number_kerning, 0.0)
+            ox, oy = block.origin
+
+            def around(fill: bool):
+                found = []
+                for p in parsed.paints:
+                    if p.bbox is None or not p.plain or p.clip == fill or (p.op in (b"f", b"f*")) != fill:
+                        continue
+                    x0, y0, x1, y1 = p.bbox
+                    tokens = self._rect_tokens(parsed, p)
+                    small = (x1 - x0) * (y1 - y0) < 0.1 * PAGE_SIZE[0] * PAGE_SIZE[1]
+                    if tokens and x0 <= ox <= x1 and y0 <= oy <= y1 and small:
+                        found.append(((x1 - x0) * (y1 - y0), p, tokens))
+                if not found:
+                    raise DeckError(f"draft page {n}: no {'box' if fill else 'clip'} lies around the text {old!r}")
+                return min(found, key=lambda f: f[0])[1:]
+
+            box, box_tokens = around(True)
+            clip, clip_tokens = around(False)
+            bx0, _by0, bx1, _by1 = box.bbox
+            cx0, _cy0, cx1, _cy1 = clip.bbox
+            grow = new_width - old_width
+            shift = -grow / 2                                   # the box's left edge, to keep its centre
+            # the edits add page points to the tokens: a box drawn left to right at unit scale takes them as such
+            for what, (x0, x1), tokens in (("box", (bx0, bx1), box_tokens), ("clip", (cx0, cx1), clip_tokens)):
+                if tokens[2].value <= 0 or abs((x1 - x0) - tokens[2].value) > 0.01:
+                    raise DeckError(f"draft page {n}: the {what} around the text {old!r} is not drawn left to right "
+                                    "at unit scale")
+                if tokens[2].value + grow <= 0:
+                    raise DeckError(f"draft page {n}: the text {new!r} would leave the {what} around it no width")
+            left, right = ox - bx0, bx1 - (ox + old_width)
+            centre = (bx0 + bx1) / 2
+            if abs(left - right) > 0.5 or not 0.0 <= left <= show.size or abs((cx0 + cx1) / 2 - centre) > 0.5:
+                raise DeckError(f"draft page {n}: the text {old!r} is not centred in its box and clip "
+                                f"(margins {left:.2f} and {right:.2f} pt)")
+            edits += [(box_tokens[0].start, box_tokens[0].end, pdfstream.number(box_tokens[0].value + shift)),
+                      (box_tokens[2].start, box_tokens[2].end, pdfstream.number(box_tokens[2].value + grow)),
+                      (clip_tokens[0].start, clip_tokens[0].end, pdfstream.number(clip_tokens[0].value + shift)),
+                      (clip_tokens[2].start, clip_tokens[2].end, pdfstream.number(clip_tokens[2].value + grow)),
+                      (block.frame[0].start, block.frame[0].end, pdfstream.number(block.frame[0].value + shift)),
+                      (block.start, block.end, new_block)]
+            before = clip.bbox
+            after = (cx0 + shift, before[1], cx1 + shift + grow, before[3])
+            if after[0] < 0 or after[2] > PAGE_SIZE[0]:
+                raise DeckError(f"draft page {n}: the text {new!r} would take its box off the page")
+            expected.append((new, (ox + shift, oy)))
+            report.retexted.append((new, tuple(before), after))   # checked against the edited slide (_check_retexts)
+            report.masks += [tuple(before), after]
+            report.placed.append(after)
+            report.removed_text.append(old)
+            report.changes.append(f"set the text {old!r} as {new!r}, its box {bx1 - bx0:.1f} → "
+                                  f"{bx1 - bx0 + grow:.1f} pt wide about the same centre")
+        result = pdfstream.splice(data, edits)
+        check = pdfstream.parse(result, self.height)
+        for new, (x, y) in expected:                        # the text lands where its frame was moved to
+            hits = [b for b in check.texts if b.text.strip() == new]
+            if len(hits) != 1 or hits[0].origin is None or max(abs(hits[0].origin[0] - x),
+                                                                abs(hits[0].origin[1] - y)) > 0.01:
+                raise DeckError(f"draft page {n}: the text {new!r} did not land at ({x:.2f}, {y:.2f})")
+        return result
+
     def _drop_images(self, index: int, names: list, data: bytes) -> None:
         """Take removed images out of the page's resources, so their data leave the file when it is saved."""
         kind, value = self.resources[index]
@@ -538,7 +655,7 @@ class Builder:
         titles = [b.text.strip() for b in self.parsed[index][1].texts
                   if b.size and abs(b.size - TITLE_SIZE) < 0.05 and b.origin[1] < 160]
         report.title = " ".join(titles) or None
-        edited = any(entry.get(k) for k in ("remove", "move", "draw", "figures", "notes"))
+        edited = any(entry.get(k) for k in ("remove", "move", "retext", "draw", "figures", "notes"))
         if not edited and self._number_block(index).text.strip() == str(number):
             return report               # nothing to do: the page is not touched at all
         xref, data = self._stream(index)
@@ -547,12 +664,30 @@ class Builder:
             data, names = self._remove(index, data, entry["remove"], report)
         if entry.get("move"):
             data = self._move(index, data, entry["move"], report)
+        if entry.get("retext"):
+            data = self._retext(index, data, entry["retext"], report)
         parsed = pdfstream.parse(data, self.height)
         data = pdfstream.splice(data, self._renumber(index, parsed, number, report))
         self.doc.update_stream(xref, data)
         self._drop_images(index, names, data)
+        self._check_retexts(index, report)
         self._fill(index, entry, report)
         return report
+
+    def _check_retexts(self, index: int, report: PageReport) -> None:
+        """A label set anew may not reach over anything else the edited slide shows (its removals and moves made):
+        whatever its widened clip overlaps lies inside that clip (the label's own box and text) or under the whole of
+        its old clip, which the draft already drew the label over."""
+        kept = occupied(self.doc[index])
+        for new, before, after in report.retexted:
+            for rect, what in kept:
+                inside = (rect[0] >= after[0] - 0.5 and rect[1] >= after[1] - 0.5
+                          and rect[2] <= after[2] + 0.5 and rect[3] <= after[3] + 0.5)
+                under = (rect[0] <= before[0] and rect[1] <= before[1]
+                         and rect[2] >= before[2] and rect[3] >= before[3])
+                if not inside and not under and overlap(rect, after) > 1.0:
+                    raise DeckError(f"draft page {index + 1}: the box of {new!r} would reach over {what} at "
+                                    f"{tuple(round(v, 1) for v in rect)}")
 
     # -- a new slide -----------------------------------------------------------------------------------
 
@@ -623,10 +758,11 @@ class Builder:
             self.cache[path] = Figure(path, self.notes)
         return self.cache[path]
 
-    def _label_layout(self, page: pymupdf.Page, entry: dict, rects: list) -> dict:
-        """Where the synthetic-data label goes: centred under the figures unless the entry moves it."""
+    def _label_layout(self, page: pymupdf.Page, entry: dict, rects: list, below: list = ()) -> dict:
+        """Where the synthetic-data label goes: centred under the figures, and under the caption notes ``below`` (a
+        note sits under its figure), unless the entry moves it."""
         x0, x1 = min(r[0] for r in rects), max(r[2] for r in rects)
-        where = {"x": (x0 + x1) / 2, "y": max(r[3] for r in rects) + LABEL_GAP, "align": "center",
+        where = {"x": (x0 + x1) / 2, "y": max(r[3] for r in [*rects, *below]) + LABEL_GAP, "align": "center",
                  **entry.get("label", {})}
         return self._text_layout(page, SYNTHETIC_LABEL, where, "synthetic-data label")
 
@@ -672,11 +808,11 @@ class Builder:
         arrows = [spec["arrow"] for spec in entry.get("draw", [])]
         for x0, y0, x1, y1 in arrows:
             new.append(((min(x0, x1) - 12, min(y0, y1) - 12, max(x0, x1) + 12, max(y0, y1) + 12), "an arrow"))
+        notes = [self._text_layout(page, n["text"], n, "caption notes") for n in entry.get("notes", [])]
         label = None
         if placed and self.synthetic:
-            label = self._label_layout(page, entry, [rect for _f, rect, _n in placed])
+            label = self._label_layout(page, entry, [rect for _f, rect, _n in placed], [n["rect"] for n in notes])
             new.append((label["rect"], "the synthetic-data label"))
-        notes = [self._text_layout(page, n["text"], n, "notes on draft slides") for n in entry.get("notes", [])]
         new += [(n["rect"], f"the note {n['text']!r}") for n in notes]
         # Nothing new may lie over what the slide keeps, over another new mark, or off the page.
         kept = occupied(page)

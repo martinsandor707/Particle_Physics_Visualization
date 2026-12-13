@@ -1,4 +1,5 @@
 """F8: the Local-frame geometry, the splat, the windows, the encodings, the files and the numbers."""
+import logging
 import math
 import shutil
 
@@ -8,13 +9,15 @@ import pytest
 pq = pytest.importorskip("pyarrow.parquet")
 pa = pytest.importorskip("pyarrow")
 
+import matplotlib.pyplot as plt  # noqa: E402
 from matplotlib.figure import Figure  # noqa: E402
+from matplotlib.transforms import Bbox  # noqa: E402
 
 from ai4eic import aggregates, f8_local, f8_select, fig_f8, numbers, schema, style  # noqa: E402
 
 SPECIES = ("proton", "pion", "electron")
-SINGLE_STEMS = tuple(f"f8_{{}}_single_{net}{ev}_{view}" for net in ("energy", "angle") for ev in ("", "_event")
-                     for view in ("xz", "xy"))
+#: The u–w view only (Martin, 2026-12-13: the transverse u–v view is left out).
+SINGLE_STEMS = tuple(f"f8_{{}}_single_{net}{ev}_xz" for net in ("energy", "angle") for ev in ("", "_event"))
 
 
 def _snapshot(fig) -> dict:
@@ -285,9 +288,120 @@ def test_files_text_and_layout(drawn):
     assert "f8_pion_pair_xz.png" in drawn["files"], "the synthetic pion pair no longer meets the pick rule"
 
 
+def test_the_columns_are_the_summed_readouts_and_the_view_is_u_w():
+    """Martin, 2026-12-13: the 60-layer network's column and the transverse view are left out."""
+    assert fig_f8.READOUTS == ("hw1", "epic7") and fig_f8.NCOL == 2
+    assert fig_f8.SEAMS_ON == {"hw1": ("hw1",), "epic7": ("epic7",)}
+    assert set(fig_f8.COLUMN_TITLE) == set(fig_f8.READOUTS)
+    lz = 3662.4 + 20.5 * np.arange(60)
+    local = np.column_stack([np.linspace(-50, 50, 40), np.zeros(40), np.linspace(0, 600, 40)])
+    with pytest.raises(ValueError, match="u–w view"):
+        fig_f8.window_grid(local, [np.ones(40)], "xy", 0.2, lz, lz[0])
+    with pytest.raises(ValueError, match="u–w view"):
+        fig_f8._view_name("xy")
+
+
+def test_a_long_legend_entry_breaks_after_its_colon_else_its_first_comma():
+    """The legend's column at the panels' right holds about 34 characters a line (LEGEND_WRAP)."""
+    assert fig_f8.legend_label(fig_f8.FACE_LABEL) == fig_f8.FACE_LABEL                  # 32 characters: one line
+    assert fig_f8.legend_label(fig_f8.SEAM_LABEL["hw1"]) == "hw#1 channel boundary:\n13 channels, data-driven layout"
+    assert fig_f8.legend_label(fig_f8.AXIS_LABEL_PAIR) == "each shower's true axis,\nfrom the front face"
+    assert fig_f8.legend_label("x" * 40) == "x" * 40                                    # nowhere to break: whole
+
+
+def test_a_column_title_on_two_lines_breaks_after_network():
+    for r in fig_f8.READOUTS:
+        one, two = fig_f8.column_title(r), fig_f8.column_title(r, two_lines=True)
+        assert one == fig_f8.COLUMN_TITLE[r] and "\n" not in one
+        assert two.startswith("network,\n") and two.count("\n") == 1 and two.replace("\n", " ") == one
+
+
+def _bare_figure(aspect: float, size: tuple):
+    """F8's two rows of NCOL 1:1 panels, titled as its columns, at a panel aspect (height / width), with no data."""
+    fig, axes = style.new_figure(size, nrows=2, ncols=fig_f8.NCOL, sharex=True, sharey=True, squeeze=False)
+    for ax in axes.flat:
+        ax.set_xlim(0.0, 100.0)
+        ax.set_ylim(0.0, 100.0 * aspect)
+        ax.set_aspect("equal")
+    for c, r in enumerate(fig_f8.READOUTS):
+        axes[0, c].set_title(fig_f8.COLUMN_TITLE[r], fontsize=style.LABEL_PT)
+    style.suptitle(fig, "title")
+    return fig, axes
+
+
+def _layout_with_a_memory(fig, axes, monkeypatch, start_h: float):
+    """A layout whose column is wider after a short state than after a tall one (3.3956 against 3.3577 in, as the
+    pion energy one-event figure measured), the slot growing 0.45 in per inch of figure height: between the two
+    fits, at 5.69–5.77 in, the history decides. fit_figure's draws are skipped; its one measurement per round
+    (``get_position`` of the first panel) is scripted, and the last state is returned."""
+    state = {"short": True}
+
+    def get_position(original=False):
+        w, h = fig.get_size_inches()
+        cw = 3.3956 if state["short"] else 3.3577
+        ch = 0.45 * (h - 2.0)
+        state["short"] = ch < cw * 0.5
+        return Bbox.from_bounds(0.1, 0.1, cw / w, ch / h)
+
+    fig.set_size_inches(fig_f8.FIG_W, start_h)
+    monkeypatch.setattr(fig.canvas, "draw", lambda *a, **k: None)
+    monkeypatch.setattr(axes[0, 0], "get_position", get_position)
+    return state
+
+
+def test_fit_figure_ends_on_a_height_measured_tall_enough(monkeypatch, caplog):
+    """Antigravity's round-2 case: a height measured tall from a tall state and short from a short one. Arriving
+    there from below once the bracket had closed, the loop used to stop on its short measurement (at 5.7308 in from
+    4.931 in); it now drops that height from the bracket and ends where the panels fill their columns."""
+    fig, axes = _bare_figure(0.5, (fig_f8.FIG_W, 4.931))
+    try:
+        state = _layout_with_a_memory(fig, axes, monkeypatch, 4.931)
+        with caplog.at_level(logging.WARNING):
+            fig_f8.fit_figure(fig, axes, 0.5, "title", "subtitle")
+        assert not state["short"], fig.get_size_inches()
+        assert fig.get_size_inches()[1] == pytest.approx(5.7361, abs=1e-3)
+        assert not [r for r in caplog.records if "no fit" in r.getMessage()]
+    finally:
+        plt.close(fig)
+
+
+def test_fit_figure_says_when_it_runs_out_of_rounds(monkeypatch, caplog):
+    fig, axes = _bare_figure(0.5, (fig_f8.FIG_W, 4.931))
+    try:
+        _layout_with_a_memory(fig, axes, monkeypatch, 4.931)
+        with caplog.at_level(logging.WARNING):
+            fig_f8.fit_figure(fig, axes, 0.5, "title", "subtitle", iterations=3)
+        assert [r for r in caplog.records if "no fit within 3 iterations" in r.getMessage()]
+    finally:
+        plt.close(fig)
+
+
+def test_fit_figure_keeps_tall_panels_beside_the_room_and_the_legend():
+    """Panels twenty times taller than wide would shrink the figure to almost nothing: it stops at MIN_FIG_W, which
+    still holds the room and the legend's column, the panels letterboxed in their columns and their titles, wider
+    than the panels, on two lines."""
+    assert fig_f8.MIN_FIG_W > fig_f8.ROOM_W + fig_f8.LEGEND_W
+    fig, axes = _bare_figure(20.0, (fig_f8.FIG_W, 4.0))
+    try:
+        before = [_title(ax) for ax in axes[0, :]]
+        fig_f8.fit_figure(fig, axes, 20.0, "title", "subtitle")
+        w, h = fig.get_size_inches()
+        assert w == pytest.approx(fig_f8.MIN_FIG_W) and h == pytest.approx(fig_f8.FIG_H_MAX)
+        assert before == [fig_f8.COLUMN_TITLE[r] for r in fig_f8.READOUTS]
+        assert [_title(ax) for ax in axes[0, :]] == [fig_f8.column_title(r, two_lines=True) for r in fig_f8.READOUTS]
+    finally:
+        plt.close(fig)
+
+
+def _title(ax) -> str:
+    """An axes' title wherever it is set: the deck's style sets it at the left (``axes.titlelocation``)."""
+    return "".join(ax.get_title(loc=loc) for loc in ("left", "center", "right"))
+
+
 def test_panels_are_isometric(drawn):
+    assert not any("_xy" in name for name in drawn["files"])
     for stem, snap in drawn["seen"].items():
-        assert len(snap["axes"]) == 6, stem
+        assert len(snap["axes"]) == 2 * fig_f8.NCOL, stem
         for m in snap["axes"]:
             per_in_x = (m["xlim"][1] - m["xlim"][0]) / m["w_in"]
             per_in_y = (m["ylim"][1] - m["ylim"][0]) / m["h_in"]
@@ -299,27 +413,22 @@ def test_each_column_draws_its_readouts_boundaries(drawn):
     for stem, snap in drawn["seen"].items():
         for i, m in enumerate(snap["axes"]):
             colours = [c for _, _, c in m["lines"]]
-            col = i % 3
-            if stem.endswith("_xy"):
-                assert hw1 not in colours and epic7 not in colours, stem
-                continue
-            assert colours.count(hw1) == (12 if col in (0, 1) else 0), (stem, i)
-            assert colours.count(epic7) == (6 if col in (0, 2) else 0), (stem, i)
+            readout = fig_f8.READOUTS[i % fig_f8.NCOL]
+            assert colours.count(hw1) == (12 if readout == "hw1" else 0), (stem, i)
+            assert colours.count(epic7) == (6 if readout == "epic7" else 0), (stem, i)
             assert colours.count(style.INK) >= 2, (stem, i)   # the faces (and a pair's axes)
 
 
 def test_the_window_holds_every_strong_bin(pion_single):
     for net in fig_f8.SINGLE_NETWORKS:
-        for view in ("xz", "xy"):
-            for event in (False, True):
-                sc = fig_f8.single_scene(pion_single, net, view, event=event)
-                for b in sc.beyond.values():
-                    assert b["max_rel"] < fig_f8.HOLD_REL
-                assert 0.0 <= sc.energy_outside < 0.2
-                if view == "xz":
-                    assert sc.grid.edges[1][0] <= f8_local.faces(sc.layer_z, sc.z_ref)[0] / math.cos(sc.theta)
-                    u = sc.grid.edges[0]
-                    assert u[0] == -u[-1]
+        for event in (False, True):
+            sc = fig_f8.single_scene(pion_single, net, "xz", event=event)
+            for b in sc.beyond.values():
+                assert b["max_rel"] < fig_f8.HOLD_REL
+            assert 0.0 <= sc.energy_outside < 0.2
+            assert sc.grid.edges[1][0] <= f8_local.faces(sc.layer_z, sc.z_ref)[0] / math.cos(sc.theta)
+            u = sc.grid.edges[0]
+            assert u[0] == -u[-1]
 
 
 def test_the_pair_axes_pass_through_the_true_centroids_from_the_front_face(synth_aggregates):
@@ -345,8 +454,8 @@ def test_without_a_pair_the_single_figures_are_drawn_and_the_pair_is_said_unavai
     monkeypatch.setattr(fig_f8, "SINGLE_NETWORKS", ("energy",))
     nb = numbers.Numbers()
     files = {p.name for p in fig_f8.make(aggregates.load(synth_aggregates, "pion"), tmp_path, nb)}
-    assert {f"f8_pion_single_energy{ev}_{view}.pdf" for ev in ("", "_event") for view in ("xz", "xy")} <= files
-    assert not any("pair" in f for f in files)
+    assert {f"f8_pion_single_energy{ev}_xz.pdf" for ev in ("", "_event")} <= files
+    assert not any("pair" in f or "_xy" in f for f in files)
     item = next(i for i in nb.items if i.key == "f8.f8_pion_pair_xz.n")
     assert not item.available and item.note == "pion: no pair here"
     assert next(i for i in nb.items if i.key == "f8.pion.selection").extra["pair"] is None

@@ -29,32 +29,27 @@ def test_every_series_clears_three_to_one_on_the_figure_face():
 
 
 def test_the_colours_sharing_a_figure_stay_apart_in_three_visions():
-    """Measured 2026-12-12 (CIEDE2000, Machado 2009): the closest pair is the two no-ML greys, the sampling-fraction sum
-    against Tamás's calibrated sum (14.2, normal vision), told apart by a filled against an open marker; then Tamás's
-    sum against ePIC 7 under deuteranopia (14.6) and hw#1 against ePIC 7 under protanopia (18.8), also told apart by
-    marker. Ink, the literature curves' colour, is at least 14.8 from every series (the sampling-fraction sum's dark
-    grey; dotted against its dashed fit)."""
+    """Measured 2026-12-13 (CIEDE2000, Machado 2009), once Tamás's calibrated sum left the figures: the closest pair is
+    the sampling-fraction sum's dark grey against ink, the reference curves' colour (14.9, normal vision), told apart
+    by a dashed line with filled markers against a dotted line with none; then hw#1 against ePIC 7 under protanopia
+    (18.8), told apart by marker. Ink is at least 41.1 from every readout, the sampling-fraction sum at least 28.0."""
+    assert style.SUM_STYLE.colour not in style.figure_colours()
     worst, (a, b, vision) = colour.worst_pair(style.figure_colours())
-    assert worst == pytest.approx(14.2, abs=0.1)
-    assert {a, b} == {style.SF_STYLE.colour, style.SUM_STYLE.colour} and vision == "normal"
+    assert worst == pytest.approx(14.86, abs=0.05)
+    assert {a, b} == {style.SF_STYLE.colour, style.INK} and vision == "normal"
     no_sf = [c for c in style.figure_colours() if c != style.SF_STYLE.colour]
     w1, (a1, b1, v1) = colour.worst_pair(no_sf)
-    assert w1 == pytest.approx(14.6, abs=0.1)
-    assert {a1, b1} == {style.SUM_STYLE.colour, style.READOUT_STYLE["epic7"].colour} and v1 == "deuteranopia"
+    assert w1 == pytest.approx(18.8, abs=0.1) and {a1, b1} == {"#d95f02", "#1b9e77"} and v1 == "protanopia"
     ro = [s.colour for s in style.READOUT_STYLE.values()]
-    w2, (a2, b2, v2) = colour.worst_pair(ro)
-    assert w2 == pytest.approx(18.8, abs=0.1) and {a2, b2} == {"#d95f02", "#1b9e77"} and v2 == "protanopia"
-    series = ro + [style.SUM_STYLE.colour, style.SF_STYLE.colour]
-    ink = min(colour.distance(style.INK, c, v) for c in series for v in colour.CVD)
-    assert ink == pytest.approx(14.86, abs=0.05)
-    assert min(colour.distance(style.INK, c, v) for c in ro + [style.SUM_STYLE.colour] for v in colour.CVD) >= 28.7
+    assert colour.worst_pair(ro)[1] == (a1, b1, v1)
+    assert min(colour.distance(style.INK, c, v) for c in ro for v in colour.CVD) >= 41.1
+    assert min(colour.distance(style.SF_STYLE.colour, c, v) for c in ro for v in colour.CVD) >= 28.0
 
 
 def test_markers_and_dashes_tell_the_series_apart_without_colour():
     markers = [s.marker for s in style.READOUT_STYLE.values()]
     assert len(set(markers)) == 3 and None not in markers
     assert style.SF_STYLE.linestyle == "--" and style.LITERATURE_STYLE.linestyle == ":"
-    assert style.SUM_STYLE.linestyle == "none" and style.SUM_STYLE.marker == "o"
     assert style.LW_STYLE.marker not in markers + [style.SF_STYLE.marker]
 
 
@@ -229,8 +224,11 @@ def test_helpers():
     assert style.ratio_top(0.75) == 1.2 and style.ratio_top(1.0) == 1.2 and style.ratio_top(0.0) == 1.2
     assert style.ratio_top(1.36) == 1.5 and style.ratio_top(2.1) == 2.5
     assert style.dodge(0, 3) == -0.6 and style.dodge(1, 3) == 0.0 and style.dodge(2, 4) == pytest.approx(0.3)
-    lit = style.LITERATURE["pi"]
-    assert lit.sigma_over_e(np.array([1.0]))[0] == pytest.approx(np.hypot(0.272, 0.010))
+    # Martin's figure, first seed's fits (2026-12-13): π± 38.9/√E ⊕ 6.0 and e± 21.4/√E ⊕ 4.2, in %
+    pi, e = style.LITERATURE["pi"], style.LITERATURE["e"]
+    assert pi.sigma_over_e(np.array([1.0]))[0] == pytest.approx(np.hypot(0.389, 0.060))
+    assert e.sigma_over_e(np.array([4.0]))[0] == pytest.approx(np.hypot(0.214 / 2.0, 0.042))
+    assert pi.equation == "σ/E = 38.9/√E ⊕ 6.0" and e.equation == "σ/E = 21.4/√E ⊕ 4.2"
 
 
 def test_terms_table(tmp_path):

@@ -11,17 +11,20 @@ Three figures per species, plus a companion table of the fitted terms:
   bootstrap over the de-duplicated single showers of the column); bottom, each network's σ68 divided by the energy
   sum's, with a paired bootstrap interval. The top panels have their own y ranges (a leaking sum reaches 3× a contained
   one); the ratio panels share theirs;
-- ``f1_<species>_vs_literature``: the contained showers alone; bottom, σ68 divided by the species' literature curve
+- ``f1_<species>_vs_literature``: the contained showers alone; bottom, σ68 divided by the species' reference curve
   at each bin's position (the curve has no reported interval, so the ratio's interval is the σ68 interval over it);
 - ``f1_<species>_fit_terms``: the terms of every fit on the contained showers (never in the plot area or the legend).
 
 **Series.** The three networks, labelled with their method ("network, 60 layers"); the energy sum divided by the
 sampling fraction (``singles.sf_calibration``: one f per species, the median of E_vis/p over the contained showers,
-cross-fitted), the no-ML baseline every ratio divides by, with its fit; Tamás's calibrated energy sum (his ``evis``
-rule, as slide 6's right side uses), grey open circles with no fit; the literature curve. Fits a/√E ⊕ b are drawn on
-the contained column only, over 5–70 GeV/c: a leaking shower's resolution is set by what it loses, not by sampling.
-A misfit is drawn faded (alpha 0.35), a fit that did not converge is not drawn. The numbers are those of
-:mod:`singles`, so F6 and F7 quote the same ones.
+cross-fitted), the no-ML baseline every ratio divides by, with its fit; the species' reference curve
+(``style.LITERATURE``: π± σ/E = 38.9/√E ⊕ 6.0, e± 21.4/√E ⊕ 4.2, the first-seed fits of Martin's σ/E figure). Fits
+a/√E ⊕ b are drawn on the contained column only, over 5–70 GeV/c: a leaking shower's resolution is set by what it
+loses, not by sampling. A misfit is drawn faded (alpha 0.35), a fit that did not converge is not drawn. The numbers
+are those of :mod:`singles`, so F6 and F7 quote the same ones.
+
+**Tamás's calibrated sum is not drawn** (Martin, 2026-12-13: off slide 6's left figures). His ``evis`` rule, as slide
+6's right side and its table use it, stays in the numbers: its σ68, median response and the networks' gains over it.
 """
 
 from __future__ import annotations
@@ -43,7 +46,8 @@ SUBSET_RULE = ("contained: the true shower axis stays inside the active area at 
 #: The figure's own line saying what the columns are (two lines at 11 pt across the half-slide figure).
 DEFINITION = ("Contained: the true shower axis stays inside the active area at all\n"
               "60 layers. Leaking: it leaves through the side.")
-SERIES_ORDER = ("60", "hw1", "epic7", "sf", "sum")
+#: The series a figure draws, in legend and dodge order; Tamás's sum ("sum") is in the numbers only.
+DRAWN = ("60", "hw1", "epic7", "sf")
 FIT_KEYS = ("60", "hw1", "epic7", "sf")
 RATIO_DEN = "sf"
 TABLE_SERIES = ("sf", "60", "hw1", "epic7")
@@ -55,12 +59,11 @@ REFERENCE = {
 }
 FIT_ALPHA_MISFIT = 0.35
 SUM_MARKER_SIZE = 4.2
-TAMAS_MARKER_SIZE = 4.6
 TOP_LABEL = "σ68(p̂/p − 1) (%)"
 HEIGHT_RATIOS = [1.8, 1]
 FIT_E_LO, FIT_E_HI = 5.0, 70.0
 #: Legend labels too long for half a slide are broken here.
-LEGEND_LABEL = {"sf": "energy sum ÷ sampling\nfraction (no ML)", "sum": "energy sum, Tamás's\ncalibration (no ML)"}
+LEGEND_LABEL = {"sf": "energy sum ÷ sampling\nfraction (no ML)"}
 
 
 def _style(key: str) -> style.SeriesStyle:
@@ -147,9 +150,6 @@ def _errorbar(ax, key: str, x, y, lo, hi) -> None:
     if key == "sf":
         ax.errorbar(x, y, yerr=yerr, fmt="o", color=st.colour, markersize=SUM_MARKER_SIZE, elinewidth=1.3,
                     capsize=3, linestyle="none", zorder=3)
-    elif key == "sum":
-        ax.errorbar(x, y, yerr=yerr, fmt="o", color=st.colour, markerfacecolor="white", markeredgewidth=1.2,
-                    markersize=TAMAS_MARKER_SIZE, elinewidth=1.1, capsize=2.5, linestyle="none", zorder=3)
     else:
         ax.errorbar(x, y, yerr=yerr, fmt=st.marker, color=st.colour, markersize=6.0 if st.marker != "D" else 5.2,
                     elinewidth=1.3, capsize=3, linestyle="none", zorder=4)
@@ -185,7 +185,7 @@ def _draw_fit(ax, st: style.SeriesStyle, fit: stats.ResolutionFit | None, e_pos)
 def clipped_curve_numbers(nb: numbers.Numbers, slide: str, key: str, label: str, clipped: dict, **extra) -> None:
     """The count of drawn curves a panel cuts at its top (``mark_curves``), with each one's true peak."""
     nb.add(slide, key, label, len(clipped),
-           definition=("drawn curves (fits over their fitted bins, the literature curve) that rise above the panel's "
+           definition=("drawn curves (fits over their fitted bins, the reference curve) that rise above the panel's "
                        "top, which the drawable points' whiskers set: each is cut at the top edge and marked with a "
                        "caret where it meets it, since a curve never sets the range. Per curve: its peak (%) and the "
                        "p (GeV/c) where it lies above the top."),
@@ -205,17 +205,12 @@ def mark_curves(ax, curves: dict, top: float) -> dict:
     return out
 
 
-def _legend(fig, lit: style.Literature, species: str, *, with_tamas: bool = True, ncol: int = 2) -> None:
+def _legend(fig, lit: style.Literature, species: str, *, ncol: int = 2) -> None:
     handles, labels = [], []
-    for k in SERIES_ORDER:
-        if k == "sum" and not with_tamas:
-            continue
+    for k in DRAWN:
         st = _style(k)
         if k == "sf":
             h = Line2D([], [], color=st.colour, linestyle="--", linewidth=1.3, marker="o", markersize=SUM_MARKER_SIZE)
-        elif k == "sum":
-            h = Line2D([], [], color=st.colour, linestyle="none", marker="o", markerfacecolor="white",
-                       markeredgewidth=1.2, markersize=TAMAS_MARKER_SIZE)
         else:
             h = Line2D([], [], color=st.colour, linestyle=st.linestyle, linewidth=1.3, marker=st.marker, markersize=6)
         handles.append(h)
@@ -226,7 +221,7 @@ def _legend(fig, lit: style.Literature, species: str, *, with_tamas: bool = True
 
 
 def _top(ctx: Context, ax, subset: str, record: dict, *, fits: bool) -> float:
-    keys = ctx.keys
+    keys = DRAWN
     n = len(keys)
     pos = ctx.positions[subset]
     peak = 0.0
@@ -246,7 +241,7 @@ def _top(ctx: Context, ax, subset: str, record: dict, *, fits: bool) -> float:
 
 
 def _curves(record: dict) -> dict:
-    """The top panel's drawn curves by name: each fit (``fit:<series>``) and the literature curve."""
+    """The top panel's drawn curves by name: each fit (``fit:<series>``) and the reference curve."""
     out = {f"fit:{k}": v for k, v in record["fits"].items() if len(v["x"])}
     out["literature"] = record["literature"]
     return out
@@ -257,8 +252,8 @@ def _ratio(ctx: Context, ax, subset: str, record: dict) -> float:
     record["ratio"] = {}
     for k in ctx.ss.readouts:
         # The top panel's dodge, so a readout sits at the same p in both panels.
-        x, y, lo, hi, drawn, skipped = _points(ctx.positions[subset], ctx.ratio_sf[subset][k], ctx.keys.index(k),
-                                               len(ctx.keys), scale=1.0)
+        x, y, lo, hi, drawn, skipped = _points(ctx.positions[subset], ctx.ratio_sf[subset][k], DRAWN.index(k),
+                                               len(DRAWN), scale=1.0)
         _errorbar(ax, k, x, y, lo, hi)
         if hi.size:
             peak = max(peak, float(hi.max()))
@@ -315,8 +310,8 @@ def build_vs_literature(ctx: Context):
     pos = ctx.positions[s]
     curve = lit.sigma_over_e(pos.e)          # fraction, at each bin's position
     peak, record["ratio"] = 0.0, {}
-    for i, k in enumerate(ctx.keys):
-        x, y, lo, hi, drawn, skipped = _points(pos, [r.sigma68 for r in ctx.per_bin[s][k]], i, len(ctx.keys),
+    for i, k in enumerate(DRAWN):
+        x, y, lo, hi, drawn, skipped = _points(pos, [r.sigma68 for r in ctx.per_bin[s][k]], i, len(DRAWN),
                                                scale=1.0, den=curve)
         _errorbar(bot, k, x, y, lo, hi)
         if hi.size:
@@ -472,7 +467,7 @@ def add_numbers(ctx: Context, nb: numbers.Numbers, record: dict | None = None) -
                definition="S = sqrt(χ²/ν); S > 5 is a misfit.", **common)
     # disclosures
     for s in SUBSETS:
-        for k in ctx.keys:
+        for k in DRAWN:
             skipped = [b for b, r in enumerate(ctx.per_bin[s][k]) if not r.sigma68.drawable]
             nb.add(SLIDE, f"not_drawn.{sname}.{s}.{k}", f"{sname} {_label(k)} ({s}): bins not drawn", len(skipped),
                    definition="5-GeV/c bins with N < 20 (or none), left out of the plot, the fit and the ratio.",
@@ -488,8 +483,8 @@ def add_numbers(ctx: Context, nb: numbers.Numbers, record: dict | None = None) -
     nb.add(SLIDE, f"dodge.{sname}", f"{sname} marker dodge", style.DODGE_GEV, unit=" GeV/c",
            definition="markers of different series are offset by ±0.6 GeV/c along p; fits use the exact bin "
                       "positions ⟨1/√p⟩⁻² of the column's showers.", species=sname)
-    nb.add(SLIDE, f"literature_ratio.{sname}", f"{sname} σ/E ÷ literature curve", None,
-           note="no interval reported for the literature curve; the ratio's interval is the σ68 interval divided "
+    nb.add(SLIDE, f"literature_ratio.{sname}", f"{sname} σ/E ÷ reference curve", None,
+           note="no interval reported for the reference curve; the ratio's interval is the σ68 interval divided "
                 "by the curve value at the bin's position. Contained showers only.", species=sname)
 
 

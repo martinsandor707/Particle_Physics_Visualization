@@ -14,19 +14,20 @@ series            colour                 marker        why
 hw#1              ``#d95f02`` orange     square        ColorBrewer Dark2 (3.8:1)
 ePIC 7            ``#1b9e77`` green      diamond       Dark2 (3.4:1)
 energy sum ÷ SF   ``#3d3d3d`` dark grey  dot, dashed   the sum's physics calibration (10.6:1), :data:`SF_STYLE`
-Tamás's sum       ``#666666`` grey       open circle   Dark2's grey (5.7:1), :data:`SUM_STYLE`
 ================  =====================  ============  ==========================================================
 
-The networks' series are labelled with their method, "network, 60 layers" (:func:`network_label`), and both sums say
-"(no ML)" (Novitzky's question of 2026-12-12: which curves are networks). The two greys are 14.2 CIEDE2000 apart, the
-figures' closest pair, and are told apart by the marker's fill as well. A lighter grey for Tamás's sum would sit at the
-green's lightness: ``#8c8c8c`` is 6.8 from it under deuteranopia.
+The networks' series are labelled with their method, "network, 60 layers" (:func:`network_label`), and the sum says
+"(no ML)" (Novitzky's question of 2026-12-12: which curves are networks). Tamás's calibrated sum (:data:`SUM_STYLE`)
+is in the numbers only: no figure draws it since Martin's decision of 2026-12-13.
 
 Tamás's grey ``#a3a29b`` (2.5:1) and green ``#1baf7a`` (2.8:1) are below CLAUDE.md's 3:1 and are replaced. The
-literature curves are ink, dotted, with no markers, and labelled at their right end (:func:`draw_literature`): the
-dashboard's print colours for them sit 8.8 (π± brown against hw#1, protanopia) and 12.2 (e± purple against 60 layers,
-deuteranopia) CIEDE2000 from a neighbour, ink at least 28.7 from every series. ``tests/test_style.py`` measures the
-pairs again under normal vision, deuteranopia and protanopia (``ai4eic/colour.py``).
+reference curves (:data:`LITERATURE`) are ink, dotted, with no markers, and labelled at their right end
+(:func:`draw_literature`): the dashboard's print colours for its π± and e± curves sit 8.8 (brown against hw#1,
+protanopia) and 12.2 (purple against 60 layers, deuteranopia) CIEDE2000 from a neighbour. The figures' closest pair is
+ink against the sampling-fraction sum's dark grey (14.9, dotted against dashed); among the series it is hw#1 against
+ePIC 7 under protanopia (18.8, told apart by marker), and ink is at least 41.1 from every readout.
+``tests/test_style.py`` measures the pairs again under normal vision, deuteranopia and protanopia
+(``ai4eic/colour.py``).
 """
 
 from __future__ import annotations
@@ -95,8 +96,8 @@ READOUT_STYLE: dict[str, SeriesStyle] = {
     "hw1": SeriesStyle("hw1", "hw#1 (13 ch)", "#d95f02", "s", "-"),
     "epic7": SeriesStyle("epic7", "ePIC 7 ch", "#1b9e77", "D", "-"),
 }
-#: Tamás's calibrated energy sum (his ``evis`` rule, cross-fitted): kept beside the physics sum for continuity with
-#: slide 6's right side, drawn as open circles with no fit.
+#: Tamás's calibrated energy sum (his ``evis`` rule, cross-fitted), as slide 6's right side and table use it: its
+#: label names it in the numbers; no figure draws it (Martin, 2026-12-13).
 SUM_STYLE = SeriesStyle("sum", "energy sum, Tamás's calibration (no ML)", "#666666", "o", "none")
 #: The energy sum divided by the sampling fraction (``stats.SamplingFraction``): every figure's no-ML baseline.
 SF_STYLE = SeriesStyle("sf", "energy sum ÷ sampling fraction (no ML)", "#3d3d3d", "o", "--")
@@ -117,7 +118,7 @@ class Literature:
     label: str
     a: float        # stochastic term, fraction × √GeV
     b: float        # constant term, fraction
-    equation: str   # as the deck's ECCE figure's legend prints it
+    equation: str   # as the source figure's legend prints it
 
     def sigma_over_e(self, e_gev):
         import numpy as np
@@ -125,27 +126,32 @@ class Literature:
         return np.sqrt(self.a ** 2 / e + self.b ** 2)
 
 
-#: Transcribed from the deck's ECCE figure (Dual-Readout Inlay, 2.55 < η < 3.98); no uncertainty reported.
+#: The reference curves (the code keeps the name "literature" from the ECCE curves they replace). Transcribed from the
+#: legend of Martin's figure "σ/E összehasonlítás részecskénként" (σ/E per particle; filled and solid: the first seed,
+#: open and dashed: the second), its first seed's fits "π± S1: 38.9/√E ⊕ 6.0 %" and "e± S1: 21.4/√E ⊕ 4.2 %"; no
+#: uncertainty reported. They replace the ECCE dual-readout curves 27.2/√E ⊕ 1.0 and 14.0/√E ⊕ 0.4 everywhere in the
+#: deck (Martin, 2026-12-13).
 LITERATURE: dict[str, Literature] = {
-    "pi": Literature("pi", "π±", 0.272, 0.010, "σ/E = 27.2/√E ⊕ 1.0"),
-    "e": Literature("e", "e±", 0.140, 0.004, "σ/E = 14.0/√E ⊕ 0.4"),
+    "pi": Literature("pi", "π±", 0.389, 0.060, "σ/E = 38.9/√E ⊕ 6.0"),
+    "e": Literature("e", "e±", 0.214, 0.042, "σ/E = 21.4/√E ⊕ 4.2"),
 }
 SPECIES_LITERATURE = {"proton": "pi", "pion": "pi", "electron": "e"}
 #: A species with no curve of its own names the curve that stands in for it (Novitzky, 2026-12-12, slide 22).
-LITERATURE_STAND_IN = {"proton": "hadron reference: π±\n(ECCE, no proton curve given)"}
+LITERATURE_STAND_IN = {"proton": "hadron reference: π±\n(no proton curve given)"}
 
 
 def literature_of(species: str) -> Literature:
-    """The literature curve a species' figures are drawn against."""
+    """The reference curve a species' figures are drawn against."""
     return LITERATURE[SPECIES_LITERATURE[species]]
 LITERATURE_STYLE = SeriesStyle("literature", "literature", INK, None, ":")
 SPECIES_LABEL = {"proton": "proton", "pion": "pion", "electron": "electron"}
 
 
 def figure_colours(*, with_sum: bool = True, with_literature: bool = True) -> list[str]:
+    """The colours that share a figure: the readouts, the sampling-fraction sum, the reference curves' ink."""
     cs = [s.colour for s in READOUT_STYLE.values()]
     if with_sum:
-        cs += [SF_STYLE.colour, SUM_STYLE.colour]
+        cs.append(SF_STYLE.colour)
     if with_literature:
         cs.append(LITERATURE_STYLE.colour)
     return cs

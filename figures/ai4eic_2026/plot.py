@@ -16,10 +16,10 @@ and writes:
 - ``out/plot.log``.
 
 Slide 11's D-frame pictures (F2) are drawn by the dashboard itself, from the sample extract.py wrote:
-``dashboard_look/render_dframe.py`` (README). F8 draws the energy-weighted Grad-CAM and Shap-CAM in the Local frame
-of the ``--f8-bin`` 10-GeV/c bin (40–50 by default): for single showers (the mean over the bin's selection and one
-shower, each in u–w with hw#1's and ePIC 7's channel boundaries, and in u–v) and for one A/B pair (u–w); the bin must
-be the one extract_extra.py extracted.
+``dashboard_look/render_dframe.py`` (README). F8 draws the hw#1 and ePIC 7 networks' energy-weighted Grad-CAM and
+Shap-CAM in the Local frame of the ``--f8-bin`` 10-GeV/c bin (40–50 by default), on the u–w (depth) view with each
+readout's own channel boundaries: for single showers (the mean over the bin's selection, and one shower) and for one
+A/B pair; the bin must be the one extract_extra.py extracted.
 
 Exit code 0 when every requested figure was drawn, 1 when one failed (the others and the numbers are still
 written), 2 when the aggregates cannot be read.

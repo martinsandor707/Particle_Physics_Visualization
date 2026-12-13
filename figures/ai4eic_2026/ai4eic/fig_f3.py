@@ -7,6 +7,13 @@ either the median |Ê − E|/E (``median_rel``, the default; showers with E ≤ 
 ``point()`` drops true ≤ 0) or the RMSE of Ê − E in GeV (``rmse``). Both showers of every pair are pooled in one
 series per readout: v3's A/B labels are arbitrary.
 
+**The classes** are D 0–20 mm (inseparable), 100–200 mm and 500–1000 mm (separated). The middle one was 20–50 mm,
+which draws almost what 0–20 mm does; Martin (2026-12-13) asked for a separation where the error has started to grow
+but the two showers are not yet inseparable. On the full run's proton pairs the median split error over all p is
+6.7–7.8% at 100–200 mm, against 14.9–15.7% at 0–20, 12.9–14.4% at 20–50 and 0.8% at 500–1000 mm (point estimates
+of ePIC 7, hw#1 and 60 layers). F6's closest panel is the same D class; F8's pair is picked at an entry separation of
+100–200 mm, a different distance (``f8_select``).
+
 **The card's payload is calosrv's.** Per class it is ``performance_bins.build`` over hand-made columns: one row per
 shower slot, its 5-GeV/c bin (0–5 … 75–80, p = 80 in the top bin), its true deposit and the three readouts' split
 deposits in the card's three frame series. The frames only carry the colours: ``lab`` (green) is ePIC 7, ``trans``
@@ -60,7 +67,7 @@ SLIDE_MAE = "14"
 #: The separation classes, [lo, hi) mm, in the order of the seed's class index.
 CLASSES: tuple[tuple[str, float, float], ...] = (
     ("d0-20", 0.0, 20.0),
-    ("d20-50", 20.0, 50.0),
+    ("d100-200", 100.0, 200.0),
     ("d500-1000", 500.0, 1000.0),
 )
 #: The card's frame series and the readout each carries (so the card's own colours come out right).
@@ -476,8 +483,10 @@ def payload_of(card: ClassCard, y_max: dict[str, dict[str, Any]], drawn: str) ->
         "replicates": stats.CLUSTER_REPLICATES,
         "seed": [42, 12, rows.index],
         "pigeonhole_seed": list(stats.pigeonhole_seed((42, 12, rows.index))),
-        "seed_rule": ("numpy SeedSequence((42, 12, class index)), class index 0, 1, 2 for d0-20, d20-50, "
-                      "d500-1000: each replicate resamples the class's pairs with replacement; SeedSequence((42, 12, "
+        "seed_rule": ("numpy SeedSequence((42, 12, class index)), class index "
+                      + ", ".join(str(i) for i in range(len(CLASSES))) + " for "
+                      + ", ".join(name for name, _, _ in CLASSES) + ": "
+                      "each replicate resamples the class's pairs with replacement; SeedSequence((42, 12, "
                       "class index, 99)): each replicate resamples the class's showers with replacement and weights "
                       "each pair by the product of its two showers' draws (the pigeonhole bootstrap). Every readout "
                       "and bin of the class reads the same resamples"),
@@ -577,8 +586,9 @@ def add_numbers(sp: aggregates.Species, cards: Sequence[ClassCard], nb: numbers.
     nan_d = int(np.count_nonzero(~np.isfinite(d)))
     outside = int(np.count_nonzero(np.isfinite(d) & ~in_class))
     nb.add(SLIDE, f"split_excluded_d.{sname}", f"{sname}: shower slots in no separation class", nan_d + outside,
-           n=sp.n_slots, definition="shower slots whose D is not finite, or lies outside [0, 20), [20, 50) and "
-                                    "[500, 1000) mm: not in F3.", nan_d=nan_d, outside_classes=outside, species=sname)
+           n=sp.n_slots, definition="shower slots whose D is not finite, or lies outside "
+                                    + ", ".join(f"[{lo:g}, {hi:g})" for _, lo, hi in CLASSES) + " mm: not in F3.",
+           nan_d=nan_d, outside_classes=outside, species=sname)
 
     # slide 11: the "4.3%" family
     shared = np.asarray(sp.pairs["n_shared_towers"]) > 0

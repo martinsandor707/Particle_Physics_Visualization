@@ -71,8 +71,8 @@ def test_drawn_bins_are_drawable(pion):
                 assert pion.ratio_sf[sub][k][b].drawable
 
 
-@pytest.mark.parametrize("key", ("sf", "sum"))
-def test_the_energy_sums_match_singles(pion, key):
+@pytest.mark.parametrize("key", fig_f1.DRAWN)
+def test_the_drawn_series_match_singles(pion, key):
     fig, rec = fig_f1.build_main(pion)
     for sub, col in rec["columns"].items():
         ref = singles.per_bin(pion.res[key], pion.ss.bins, pion.n_bins, singles.SERIES_CODE[key], sub,
@@ -80,6 +80,25 @@ def test_the_energy_sums_match_singles(pion, key):
         s = col["series"][key]
         assert np.allclose(s["y"], [ref[b].sigma68.value * 100 for b in s["drawn"]])
         assert np.allclose(s["hi"], [ref[b].sigma68.hi * 100 for b in s["drawn"]])
+
+
+def test_tamas_sum_is_in_the_numbers_only(pion):
+    """Martin, 2026-12-13: Tamás's calibrated sum is drawn on no F1 figure; its σ68, medians and gains stay in the
+    numbers, which slide 6's table quotes."""
+    from matplotlib.text import Text
+
+    assert "sum" not in fig_f1.DRAWN and "sum" in pion.keys
+    for builder in ("build_main", "build_vs_literature"):
+        fig, rec = getattr(fig_f1, builder)(pion)
+        assert not any("Tamás" in t.get_text() for t in fig.findobj(Text)), builder
+        for col in _panels(rec):
+            assert "sum" not in col["series"] and "sum" not in col["ratio"], builder
+            assert "sum" not in col.get("fits", {}), builder
+    nb = numbers.Numbers()
+    fig_f1.add_numbers(pion, nb)
+    keys = {i.key for i in nb.items}
+    assert "sigma68.pion.sum.0-80" in keys and "gain.pion.60.0-80" in keys
+    assert not any(k.startswith("not_drawn.") and k.endswith(".sum") for k in keys)
 
 
 def test_the_sampling_fraction_sum_is_the_energy_sum_over_f(pion):
