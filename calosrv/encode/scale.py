@@ -4,17 +4,15 @@ Per-cell summed energies span roughly fifteen decades, so a linear ramp is
 useless: essentially every cell renders as the bottom colour except the few
 brightest. The density panels therefore use ``log10``.
 
-**The decade floor.** ``calodash/constants.py`` sets ``COLOR_FLOOR_GEV = 1e-6``
-with the reasoning recorded in its docstring: without a floor, most of the
-colour ramp is spent on cells around a tenth of a milli-electronvolt that carry
-no physics. The same reasoning generalises here as a *relative* floor of six
-decades below the brightest cell, which adapts to datasets at other energy
-scales instead of hard-coding one detector's numbers. Cells below the floor are
-folded into the lowest colour code, and the count of them is reported. The
-canonical panels' relative ramp (three decades, :func:`relative_log_scale`) is
-the one exception: there sub-floor bins get a code of their own and are not
-drawn, because folding them into the opaque bottom colour painted the whole
-crop as a dark rectangle around the showers.
+**The decade floor.** Without a floor, most of the colour ramp is spent on
+cells around a tenth of a milli-electronvolt that carry no physics. The floor is
+*relative*, six decades below the brightest cell, so that it adapts to datasets
+at other energy scales instead of hard-coding one detector's numbers. Cells
+below the floor are folded into the lowest colour code, and the count of them is
+reported. The canonical panels' relative ramp (three decades,
+:func:`relative_log_scale`) is the one exception: there sub-floor bins get a code
+of their own and are not drawn, because folding them into the opaque bottom
+colour painted the whole crop as a dark rectangle around the showers.
 
 **Locking the ramp is a scientific-integrity feature, not a convenience.** If
 ``vmax`` is recomputed from each selection, then a selection carrying one tenth

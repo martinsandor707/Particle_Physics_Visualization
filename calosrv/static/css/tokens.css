@@ -1,7 +1,4 @@
-/* Scientific dark theme, CLAUDE.md section 2.
-   These tokens are the same palette the batch dashboard uses
-   (calodash/constants.py THEME), so a screenshot from either half of this
-   repository sits beside the other without a visible seam. */
+/* Scientific dark theme, CLAUDE.md section 2. */
 
 :root {
   /* Tells the engine to draw the parts of native controls that CSS cannot

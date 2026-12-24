@@ -11,12 +11,6 @@ then a sparse middle, then a broad well-separated population out to 5308 mm (p75
 is 1995 mm). Without the overflow slice, about 47% of events would silently
 vanish from the panel. Keeping it means the well-separated population is visible
 as what it is - the reference against which the overlapping cases are read.
-
-Note on ``calodash/constants.py``: its ``D_BINS_MM = (0, 50, 100, 150, 200)``
-came from reading the notebook's centimetre values as millimetres. The numbers
-happen to be right for the overlap regime, but the derivation was not, and its
-upper edge of 200 mm silently discards the well-separated majority. That module
-is not imported here for exactly this reason.
 """
 
 from __future__ import annotations

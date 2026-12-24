@@ -1,17 +1,17 @@
 # Particle Physics Visualization
 
 Diagnostic tooling for calorimeter shower reconstruction on overlapping two-particle
-events. The repository holds two complementary architectures; pick one by dataset size.
+events.
 
-| | **`calosrv/`** — out-of-core server | **`calodash/`** — batch compiler |
-|---|---|---|
-| Deliverable | Dockerised FastAPI + DuckDB service | one standalone `.html` file |
-| Dataset size | unbounded (tested at 24 GB / 24.2 M rows × 99 columns; the 10× tables are supported as dataset folders, not yet ingested at full size) | fits in browser memory |
-| Aggregation | server-side in DuckDB | at build time, in pandas |
-| Frontend | Apache ECharts, vendored | Plotly, embedded |
-| Entry point | `docker compose up --build` | `uv run build_dashboard.py` |
+| **`calosrv/`** | Out-of-core server |
+|---|---|
+| Deliverable | Dockerised FastAPI + DuckDB service |
+| Dataset size | unbounded (tested at 24 GB / 24.2 M rows × 99 columns; the 10× tables are supported as dataset folders, not yet ingested at full size) |
+| Aggregation | server-side in DuckDB |
+| Frontend | Apache ECharts, vendored |
+| Entry point | `docker compose up --build` |
 
-Both honour the same scientific-integrity rules — see [CLAUDE.md](CLAUDE.md).
+It honours the scientific-integrity rules in [CLAUDE.md](CLAUDE.md).
 
 ---
 
@@ -3579,7 +3579,7 @@ drawer. If no slice reaches N = 15 the axis is labelled
 *provisional*; if nothing estimable is drawn at all the density axis is left
 unlabelled rather than showing a 0–1 grid nothing is measured against.
 
-Widths are the unbiased sample estimator (`ddof = 1`) in both architectures; the
+Widths are the unbiased sample estimator (`ddof = 1`); the
 population form understates σ by 18% at N = 3 and below 0.3% above a few hundred
 events. `calosrv` also reports a `ddof = 0` width so the reference notebook stays
 directly comparable.
@@ -3675,9 +3675,7 @@ empty-bin comb.
 > button is flagged and its drawer names it, as does the ⓘ beside Spatial
 > Resolution. Switching to Continuous Field merges the staggered pairs: the same
 > selection at R = 150 measures +0.05 with 90% occupancy, and at R = 104 it is
-> +0.85 with 94%. This is the same effect `calodash/constants.py` documented for
-> the batch pipeline, where a 50.5 mm transverse bin was chosen for exactly this
-> reason.
+> +0.85 with 94%.
 
 **Continuous Field** builds a uniform grid at resolution R: `R_x = R`,
 `R_y = round(R · n_y / n_x)`, and `R_z` **locked** to the native sampling layers,
@@ -6728,11 +6726,3 @@ Three structural rules the layout exists to enforce:
   deliberately — for the single schema, and to split its scan in two — and the
   golden passed unregenerated both times. A change that moves the lab picture
   must move `tests/golden/lab_demo.json` on purpose.
-
-### The legacy batch compiler
-
-`build_dashboard.py` and `calodash/` are untouched and still work. The two
-packages deliberately share no imports: the estimators `calosrv` needs are
-re-implemented so neither path can break the other.
-`calosrv/stats/gaussian.py` documents where it must stay numerically identical to
-`calodash/stats.py`.

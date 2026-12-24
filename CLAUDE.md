@@ -9,19 +9,11 @@ You are a Quantitative Visualization Architect and Scientific Communication Expe
 
 * **Supported Languages**: Python (3.10+) or JavaScript/TypeScript (Node.js).
 
-### 1.1 Two sanctioned architectures
+### 1.1 The architecture
 
-This repository contains two complementary halves. **Choose by dataset size**; do not convert one into the other without being asked.
-
-**A. Batch compilation to disk** — `build_dashboard.py` + the `calodash/` package.
-  - Scripts must execute non-interactively via CLI (`argparse` in Python, `process.argv` in Node.js) with explicit fallback default paths.
-  - Output is a standalone `.html` file written directly to disk (e.g. `fig.write_html('dashboard.html')`), exiting cleanly with code `0`.
-  - All filtering, spatial slicing, and UI reactivity run entirely client-side.
-  - **Use when** the dataset fits comfortably in browser memory (roughly < 50,000 records after binning), or when the deliverable must be a single file that can be emailed and opened offline.
-
-**B. Out-of-core client–server service** — the `calosrv/` package, packaged in Docker.
+**Out-of-core client–server service** — the `calosrv/` package, packaged in Docker.
   - A FastAPI + DuckDB service performs every spatial transformation, dynamic binning and statistical reduction **server-side**, returning only pre-aggregated visual payloads (< 100 KB) to an Apache ECharts frontend.
-  - **Use when** the dataset cannot be shipped to a browser at all. The production file `hits_all_models.csv` is 24 GB / 24,161,893 hit rows across 20,325 events, with 99 columns: three coordinate frames and three networks' predictions and per-hit Grad-CAM / Shap-CAM maps; no client-side architecture can open it, which is why this half exists. It replaces `hits_with_gradcam_v37.csv` (7.4 GB, 29 columns), whose schema is retired; figures below credited to production v37 were measured on that file, whose lattice and incident kinematics the new one shares.
+  - **Why a server:** the dataset cannot be shipped to a browser at all. The production file `hits_all_models.csv` is 24 GB / 24,161,893 hit rows across 20,325 events, with 99 columns: three coordinate frames and three networks' predictions and per-hit Grad-CAM / Shap-CAM maps; no client-side architecture can open it, which is why the service exists. It replaces `hits_with_gradcam_v37.csv` (7.4 GB, 29 columns), whose schema is retired; figures below credited to production v37 were measured on that file, whose lattice and incident kinematics the new one shares.
   - **The data arrive as Parquet.** Every CSV left the repository on 2026-10-27. The production data are now ZSTD-compressed Parquet: `ingest/hits_all_models.parquet` (2.9 GB, level 3), converted from the CSV above. The suite and the image seed from `hits_all_models_dummy.parquet`.
   - **The 10× tables arrive as dataset folders, and are read in place** (`ingest/dataset_folder.py`, `db/archive.py`; implemented 2026-11-30 from `calosrv_changes_10x.md`).
     - **What arrives.** One folder per table, `ingest/<dataset>/part-NNNNN.parquet` plus `_manifest.json`, written by `tools/pack_hits.py` (a tracked copy of the packer, v1.3): 1.66 × 10⁹ to 2.21 × 10⁹ hits, 101 to 134 GB as packaged, against 1.5 to 2.0 TB of CSV. A folder is one source and one experiment named after the folder. The manifest is the only list of parts and nothing globs the folder, because `hf-sync` never deletes and a table packaged again with fewer parts can leave a stale part beside the listed ones; a folder is ingested only when it is complete and settled, and a part still arriving is reported `incomplete`, never queued.
@@ -43,18 +35,15 @@ This repository contains two complementary halves. **Choose by dataset size**; d
     - A background job reproduces the notebooks' analyses and stores the results in DuckDB: the hold-out predictions, the 5-fold refit, the thresholded classification, the depth-3 surrogate tree and the gain importance.
     - `/api/xgboost` serves pre-aggregated views of them under the same 100 KB rule.
   - The frontend must **never** receive raw hit-point arrays.
-  - Rationale is recorded here because a previous revision of this file prohibited FastAPI outright. That prohibition was written for architecture A and is retained as a constraint *on* A: a batch compiler must not acquire a server. It does not apply to B.
 
-* **Still Prohibited in Both**:
+* **Prohibited**:
   - **NEVER** use reactive application frameworks that own the UI loop: Streamlit, Dash, Gradio, Shiny, Panel, Voila.
-  - **NEVER** put heavy per-request computation in the browser for architecture B, or a server behind architecture A.
+  - **NEVER** put heavy per-request computation in the browser.
 * **Approved Visualization Engines**:
   - **Python**: Plotly, Altair, Bokeh, or direct HTML/JS compilation.
   - **JavaScript/TypeScript**: Apache ECharts, D3.js, Observable Plot.
   - Third-party JS must be **vendored**, not loaded from a CDN, so the interface works offline and air-gapped.
 * **Localization**: All user-facing text, plot axes, labels, tooltips, data tables, and legends must be in **English only**.
-
-Sections 2 through 5 below apply **identically to both architectures**.
 
 ---
 
@@ -136,7 +125,7 @@ Sections 2 through 5 below apply **identically to both architectures**.
     - **Without a histogram**, the curve keeps unit area.
     - **Why:** a unit-area curve over a histogram of every event overstated the core's density by 1.32× on the XGBoost momentum residuals, where 47 of 62 events are in the core.
     - **Disclosure:** the curve's tooltip names its area, and the drawers say so.
-  - Widths are the unbiased sample estimator, $\text{ddof} = 1$, in **both** architectures. The population form understates $\sigma$ by $\sqrt{1 - 1/N}$: 18% at $N = 3$, 6% at $N = 8$, below 0.3% above a few hundred events — so nothing at the scale the reference notebook worked at moves, and the small slices stop being quietly optimistic. `calosrv` additionally reports a $\text{ddof} = 0$ width so the notebook stays directly comparable, and a test asserts the two halves never quote different $\sigma$ for one sample.
+  - Widths are the unbiased sample estimator, $\text{ddof} = 1$. The population form understates $\sigma$ by $\sqrt{1 - 1/N}$: 18% at $N = 3$, 6% at $N = 8$, below 0.3% above a few hundred events — so nothing at the scale the reference notebook worked at moves, and the small slices stop being quietly optimistic. `calosrv` additionally reports a $\text{ddof} = 0$ width so the notebook stays directly comparable, and a test pins both widths against numpy (`tests/test_encode_and_safety.py`).
 * **Never Average a Circular Quantity**:
   - Azimuth $\phi$ wraps, so its arithmetic mean is meaningless. Measured on the production file, the mean resultant length $\bar R$ of `incoming_phi_A` is 0.012 over the full dataset, 0.042 for a 122-event momentum window, and 0.178 even for 7 events: the direction is near-uniform at every selection size reachable through the filters.
   - Therefore **never draw a single "average trajectory"**. It would point in an arbitrary direction while looking authoritative. Draw the individual per-event trajectories when few enough to read (≤ 50 events), and otherwise state $\bar R$ on the panel and draw nothing.
@@ -301,14 +290,15 @@ Sections 2 through 5 below apply **identically to both architectures**.
 
 * **Configurable CLI Interface**:
   ```bash
-  python build_dashboard.py --input data.csv --output dashboard.html
+  docker compose exec calorimeter-dashboard \
+      python -m calosrv.ingest --input /app/ingest/hits_all_models.parquet --table all_models
   ```
 * **Validation & Hygiene**:
   - Detect and sanitize missing or unphysical values (`NaN`, `null`, `inf`, negative energies).
   - Explicitly parse and cast numeric types.
   - Verify physical unit consistency (e.g., spatial coordinates in mm, particle energies in GeV).
 * **Scale Handling**:
-  - For large datasets exceeding browser memory limits (>50,000 records), implement spatial binning, density grids, or LTTB (Largest-Triangle-Three-Buckets) downsampling during the build phase.
+  - For large datasets exceeding browser memory limits (>50,000 records), implement spatial binning, density grids, or LTTB (Largest-Triangle-Three-Buckets) downsampling on the server.
   - Ensure client-side UI filtering latency remains below 50ms.
 * **Missing Column Handling**:
   - Never fabricate unverified inference outputs with arbitrary random numbers.

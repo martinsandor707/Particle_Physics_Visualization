@@ -11,10 +11,9 @@ a literal integer comparison on the stored layer index, which DuckDB's zone maps
 can use, rather than a window function computing ``min(z)`` per event over 22.5
 million rows.
 
-This differs from ``calodash/geometry.py``, which recentres each event on its own
-first hit layer. That choice is correct for the shower-local frame the batch
-dashboard works in, and wrong here: these projections are in the global detector
-frame, where the entrance plane is a fixed piece of hardware.
+Events are deliberately not recentred on their own first hit layer. That belongs
+to a shower-local frame, and these projections are in the global detector frame,
+where the entrance plane is a fixed piece of hardware.
 """
 
 from __future__ import annotations

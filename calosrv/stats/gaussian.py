@@ -22,8 +22,7 @@ N = 8, 0.3% at N = 200. The divergence is confined to exactly the regime this
 module now reports on, so continuity with the large-N figures already published
 is preserved while the small slices stop being quietly optimistic.
 ``sigma_population`` (``ddof = 0``) is computed alongside and shipped, so the
-bit-identical comparison with ``calodash/stats.py`` and the reference notebook
-remains available; ``calodash/stats.py`` quotes the same ``ddof = 1`` width.
+bit-identical comparison with the reference notebook remains available.
 
 *The iterated core fit.* Re-taking the moments inside ``mu +/- 2.5 sigma`` is the
 standard calorimetric response measurement. It is still pure moments - no

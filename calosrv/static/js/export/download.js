@@ -2,8 +2,7 @@
  *
  * The object URL is revoked on a later task rather than immediately: Firefox
  * resolves the download asynchronously after the synthetic click, and revoking
- * in the same tick races it and produces an empty file. The same caveat is
- * recorded against the CSV export in the batch dashboard.
+ * in the same tick races it and produces an empty file.
  */
 
 /** Delay before the object URL is released, in milliseconds. */
