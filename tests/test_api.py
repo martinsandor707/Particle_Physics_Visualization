@@ -735,7 +735,7 @@ def test_energy_benchmarks_are_marked_and_carry_no_curve(client):
 
 
 def test_energy_payload_stays_within_the_budget(client):
-    """Architecture B ships pre-aggregated payloads under 100 KB (CLAUDE.md 1.1).
+    """The server architecture ships payloads under 100 KB (CLAUDE.md 1.1).
 
     Each series used to carry its own copy of the 200-point curve grid and the
     120-point bin centres, identical across all twenty by construction; only the

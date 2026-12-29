@@ -17,8 +17,7 @@ __pycache__/
 .pytest_cache/
 tests/
 
-# Large artefacts of the batch pipeline; the server does not use them.
-dashboard.html
+# Large artefacts the server does not use.
 *.png
 *.jpg
 *.ipynb

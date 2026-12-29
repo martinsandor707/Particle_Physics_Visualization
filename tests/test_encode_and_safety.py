@@ -8,7 +8,6 @@ import math
 import numpy as np
 import pytest
 
-from calodash import stats as calodash_stats
 from calosrv.db import naming
 from calosrv.encode import quantize, scale as scale_mod, topk
 from calosrv.encode.matrix import encode_matrix
@@ -361,22 +360,6 @@ def test_gaussian_moments_match_numpy():
     assert fit.sigma_population == pytest.approx(float(sample.std(ddof=0)))
     assert fit.sigma_core == pytest.approx(2.0, rel=0.02)
     assert fit.non_gaussian is False
-
-
-def test_ddof_matches_calodash_on_both_widths():
-    """The two architectures must not quote different sigma for one sample.
-
-    calosrv and calodash/stats.py both moved to ddof = 1 together; the ddof = 0
-    form survives here only so the reference notebook stays comparable.
-    """
-    rng = np.random.default_rng(17)
-    sample = rng.normal(5.0, 1.5, size=400)
-    fit = gaussian.fit_gaussian(sample)
-    band = calodash_stats.summarise_band(
-        "band", sample, sample, float(sample.min()), float(sample.max())
-    )
-    assert fit.sigma == pytest.approx(band.sigma)
-    assert fit.sigma_population == pytest.approx(float(sample.std(ddof=0)))
 
 
 def test_core_debias_is_not_applied_when_nothing_was_truncated():

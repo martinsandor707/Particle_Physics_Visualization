@@ -13,11 +13,9 @@ physics.
 Measured on the production dataset, adjacent native x columns alternate between
 46.2% and 42.3% occupancy, and the lag-1 autocorrelation of the detrended column
 profile is -0.25. The result is a fine vertical comb that a physicist could
-reasonably read as detector structure, and which ``calodash/constants.py``
-already documented for the batch pipeline - its solution was a 50.5 mm transverse
-bin, chosen to stay commensurate with the lattice rather than beat against it.
+reasonably read as detector structure.
 
-Area-weighted splatting has the same effect and is measurable: the same
+Area-weighted splatting to a coarser grid removes it, and measurably: the same
 selection rendered at R = 150 has a lag-1 of +0.05 and 90% occupancy; at R = 104
 it is +0.85 and 94%. So the honest presentation is to show the comb when the
 user has asked for hardware truth, say plainly what it is, and name the control

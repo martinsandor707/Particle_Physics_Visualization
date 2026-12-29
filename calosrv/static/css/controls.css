@@ -1,6 +1,4 @@
-/* Sidebar controls: dual-ended range sliders, radio groups, KPI cards.
-   The dual-slider construction is carried over from the batch dashboard so the
-   two interfaces feel identical to use. */
+/* Sidebar controls: dual-ended range sliders, radio groups, KPI cards. */
 
 .control { margin-bottom: 16px; }
 .control.is-disabled { opacity: 0.45; pointer-events: none; }

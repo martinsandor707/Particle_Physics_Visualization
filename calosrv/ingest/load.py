@@ -81,11 +81,10 @@ def check_append_collision(
 ) -> None:
     """Reject an append whose event numbers overlap what is already there.
 
-    Ported from ``calodash/ingest.py``, which enforces the same rule in the
-    batch pipeline. Two files that each number their events from zero are the
-    normal case, not an exotic one, and merging them fuses distinct physics
-    events into one: every per-event aggregate downstream - reconstructed
-    energy, hit multiplicity, the centroids - would then describe a chimera.
+    Two files that each number their events from zero are the normal case, not
+    an exotic one, and merging them fuses distinct physics events into one:
+    every per-event aggregate downstream - reconstructed energy, hit
+    multiplicity, the centroids - would then describe a chimera.
 
     The caller can override by supplying an explicit ``event_offset``, which
     shifts the incoming numbers clear of the existing range. ``incoming`` is the

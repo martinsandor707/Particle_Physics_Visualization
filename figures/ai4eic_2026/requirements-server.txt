@@ -1,0 +1,5 @@
+# extract.py and ai4eic/sample.py where uv is missing: python -m venv <env> && <env>/bin/pip install -r this file.
+# The versions the test suite ran with (2026-12-11), also tested on Python 3.13.
+numpy==2.4.6
+pyarrow==26.0.1
+duckdb==1.5.5

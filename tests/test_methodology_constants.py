@@ -122,4 +122,6 @@ def test_the_prose_sources_state_the_value(ledger):
         assert snippet in text, f"{name}: {path} no longer says {snippet!r}"
         values = entry["value"] if isinstance(entry["value"], list) else [entry["value"]]
         for value in values:
-            assert _spelt(value) in snippet, f"{name}: {snippet!r} does not state {value!r}"
+            # As a whole number: 6 is not stated by "60 layers", nor 20 by "20.5 mm".
+            stated = rf"(?<![0-9.]){re.escape(_spelt(value))}(?![0-9]|\.[0-9]*[1-9])"
+            assert re.search(stated, snippet), f"{name}: {snippet!r} does not state {value!r}"

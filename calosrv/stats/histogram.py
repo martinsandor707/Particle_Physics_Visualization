@@ -5,9 +5,9 @@ panel overlays predicted against true energies for the same events, and two
 histograms on different bin edges cannot be compared bin by bin no matter how
 similar they look.
 
-``density=True`` normalisation matches ``calodash/stats.py`` and the reference
-notebook, and it is what makes the bars directly comparable with the fitted
-Gaussian curve, which is a probability density.
+``density=True`` normalisation matches the reference notebook, and it is what
+makes the bars directly comparable with the fitted Gaussian curve, which is a
+probability density.
 """
 
 from __future__ import annotations

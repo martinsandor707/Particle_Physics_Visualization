@@ -86,10 +86,9 @@ class ExperimentExistsError(ConflictError):
 class EventRangeCollisionError(ConflictError):
     """Appending a file whose ``event_number`` range overlaps the target table.
 
-    Ported from ``calodash/ingest.py``, which rejects the same situation in the
-    batch pipeline. Merging two files that both number events from zero silently
-    fuses distinct physics events into one, and every per-event aggregate
-    downstream then describes something that never happened.
+    Merging two files that both number events from zero silently fuses distinct
+    physics events into one, and every per-event aggregate downstream then
+    describes something that never happened.
     """
 
     error_type = "event-range-collision"

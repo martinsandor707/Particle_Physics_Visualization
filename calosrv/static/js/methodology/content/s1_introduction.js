@@ -2,9 +2,9 @@
  * this scale, and the article's map. Content model and rules: index.js.
  *
  * Sources: calosrv/grid/lattice.py and db/ddl.py (the lattice), README
- * "Expected schema" and "Step 3" (the files), CLAUDE.md §1.1 (architecture B),
- * reference_ipynb_notebooks/02_notebook_visualizations_two_page_roadmap.md
- * (the detector's name). */
+ * "Expected schema" and "Step 3" (the files), CLAUDE.md §1.1 (the server
+ * architecture), reference_ipynb_notebooks/
+ * 02_notebook_visualizations_two_page_roadmap.md (the detector's name). */
 
 import { C } from '../constants.js';
 
